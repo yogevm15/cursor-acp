@@ -652,6 +652,223 @@ describe("CursorSdkRunner", () => {
 		expect(result.resultEvent).toMatchObject({ subtype: "cancelled", is_error: false });
 	});
 
+	it("waits for the SDK run before it steers, and stops steering when the run ends", async () => {
+		let resolveAgent!: (agent: ReturnType<typeof sdkAgent>) => void;
+		sdkMocks.agentCreate.mockReturnValue(
+			new Promise<ReturnType<typeof sdkAgent>>((resolve) => {
+				resolveAgent = resolve;
+			}),
+		);
+		let finishStream!: () => void;
+		const streamFinished = new Promise<void>((resolve) => {
+			finishStream = resolve;
+		});
+		const run = {
+			...sdkRun(),
+			steer: vi.fn(async () => "complete_delivered" as const),
+			async *stream() {
+				await streamFinished;
+				yield* [];
+			},
+		};
+		const agent = { agentId: "agent-real", close: vi.fn(), send: vi.fn(async () => run) };
+		const runner = new CursorSdkRunner("test-key", logger);
+		const prompt = runner.startPrompt({ workspace: "/tmp/project", prompt: "hello" });
+
+		const steered = prompt.steer?.("also this");
+		resolveAgent(agent);
+		await expect(steered).resolves.toBe("complete_delivered");
+		expect(run.steer).toHaveBeenCalledWith("also this");
+
+		finishStream();
+		await prompt.completed;
+		await expect(prompt.steer?.("too late")).resolves.toBe("revert_to_followup");
+		expect(run.steer).toHaveBeenCalledOnce();
+	});
+
+	it("expires a run that an earlier process left active, then sends", async () => {
+		const run = sdkRun();
+		const agent = {
+			agentId: "agent-saved",
+			close: vi.fn(),
+			send: vi
+				.fn()
+				.mockRejectedValueOnce(new Error("Agent agent-saved already has active run"))
+				.mockResolvedValueOnce(run),
+		};
+		sdkMocks.agentResume.mockResolvedValue(agent);
+		const runner = new CursorSdkRunner("test-key", logger);
+
+		const result = await runner.startPrompt({
+			workspace: "/tmp/project",
+			backendSessionId: "agent-saved",
+			prompt: "hello",
+		}).completed;
+
+		expect(result.exitCode).toBe(0);
+		expect(agent.send).toHaveBeenNthCalledWith(
+			2,
+			"hello",
+			expect.objectContaining({ local: { force: true } }),
+		);
+	});
+
+	it("checks a model against the current model list when the SDK list is out of date", async () => {
+		const agent = sdkAgent("agent-new");
+		let catalogDuringRetry: string | undefined;
+		sdkMocks.agentCreate
+			.mockRejectedValueOnce(
+				new Error(
+					"Cannot use this model: brand-new. Available models: gpt-5.2. Use Cursor.models.list() to discover valid selections.",
+				),
+			)
+			.mockImplementationOnce(async () => {
+				catalogDuringRetry = process.env.CURSOR_SDK_LOCAL_MODEL_CATALOG_JSON;
+				return agent;
+			});
+		sdkMocks.modelList.mockResolvedValue([
+			{ id: "gpt-5.2", displayName: "GPT-5.2" },
+			{
+				id: "brand-new",
+				displayName: "Brand New",
+				variants: [
+					{
+						params: [{ id: "context", value: "1m" }],
+						displayName: "1M",
+						isMaxMode: true,
+					},
+				],
+			},
+		]);
+		const runner = new CursorSdkRunner("test-key", logger);
+
+		const result = await runner.startPrompt({
+			workspace: "/tmp/project",
+			modelId: "brand-new",
+			prompt: "hello",
+		}).completed;
+
+		expect(result.exitCode).toBe(0);
+		expect(JSON.parse(catalogDuringRetry!)).toEqual([
+			{ id: "gpt-5.2" },
+			{
+				id: "brand-new",
+				variants: [{ params: [{ id: "context", value: "1m" }], isMaxMode: true }],
+			},
+		]);
+		expect(process.env.CURSOR_SDK_LOCAL_MODEL_CATALOG_JSON).toBeUndefined();
+	});
+
+	it("does not retry a model that the current model list does not have", async () => {
+		const error = new Error(
+			"Cannot use this model: retired. Available models: gpt-5.2. Use Cursor.models.list() to discover valid selections.",
+		);
+		sdkMocks.agentCreate.mockRejectedValue(error);
+		sdkMocks.modelList.mockResolvedValue([{ id: "gpt-5.2", displayName: "GPT-5.2" }]);
+		const runner = new CursorSdkRunner("test-key", logger);
+
+		const result = await runner.startPrompt({
+			workspace: "/tmp/project",
+			modelId: "retired",
+			prompt: "hello",
+		}).completed;
+
+		expect(sdkMocks.agentCreate).toHaveBeenCalledOnce();
+		expect(result.resultEvent).toMatchObject({ is_error: true });
+	});
+
+	it("shares one model list request between sessions that open together", async () => {
+		sdkMocks.modelList.mockResolvedValue([{ id: "gpt-5.2", displayName: "GPT-5.2" }]);
+		const runner = new CursorSdkRunner("test-key", logger);
+
+		const [first, second] = await Promise.all([runner.listModels(), runner.listModels()]);
+		await runner.listModels();
+
+		expect(sdkMocks.modelList).toHaveBeenCalledOnce();
+		expect(first).toEqual(second);
+		expect(first.map((model) => model.modelId)).toEqual(["auto", "gpt-5.2"]);
+	});
+
+	it("does not keep a failed model list request", async () => {
+		sdkMocks.modelList
+			.mockRejectedValueOnce(new Error("offline"))
+			.mockResolvedValueOnce([{ id: "gpt-5.2", displayName: "GPT-5.2" }]);
+		const runner = new CursorSdkRunner("test-key", logger);
+
+		await expect(runner.listModels()).rejects.toThrow("offline");
+		await expect(runner.listModels()).resolves.toHaveLength(2);
+	});
+
+	it("does not blame Auto Review for an unfinished tool call in Yolo mode", async () => {
+		const agent = sdkAgent("agent-real", [
+			{
+				type: "tool_call",
+				agent_id: "agent-real",
+				run_id: "run-1",
+				call_id: "call-1",
+				name: "shell",
+				args: { command: "ls" },
+				status: "running",
+			},
+		]);
+		sdkMocks.agentCreate.mockResolvedValue(agent);
+		const runner = new CursorSdkRunner("test-key", logger);
+
+		const result = await runner.startPrompt({
+			workspace: "/tmp/project",
+			prompt: "list",
+			reviewPolicy: "run-everything",
+		}).completed;
+
+		const completed = result.events.find(
+			(event) => event.type === "tool_call" && event.subtype === "completed",
+		);
+		expect(JSON.stringify(completed)).toContain("The tool call ended without a result");
+		expect(JSON.stringify(completed)).not.toContain("rejected");
+	});
+
+	it("cancels the SDK run when reporting its events fails", async () => {
+		const run = sdkRun([
+			{
+				type: "assistant",
+				agent_id: "agent-real",
+				run_id: "run-1",
+				message: { role: "assistant", content: [{ type: "text", text: "hi" }] },
+			},
+		]);
+		sdkMocks.agentCreate.mockResolvedValue({
+			agentId: "agent-real",
+			close: vi.fn(),
+			send: vi.fn(async () => run),
+		});
+		const runner = new CursorSdkRunner("test-key", logger);
+
+		const result = await runner.startPrompt({
+			workspace: "/tmp/project",
+			prompt: "hello",
+			onEvent: (event) => {
+				if (event.type === "assistant") {
+					throw new Error("client gone");
+				}
+			},
+		}).completed;
+
+		expect(run.cancel).toHaveBeenCalledOnce();
+		expect(result.exitCode).toBe(1);
+	});
+
+	it("closes the SDK agent of a closed chat", async () => {
+		const agent = sdkAgent("agent-real");
+		sdkMocks.agentCreate.mockResolvedValue(agent);
+		const runner = new CursorSdkRunner("test-key", logger);
+		await runner.startPrompt({ workspace: "/tmp/project", prompt: "hello" }).completed;
+
+		await runner.closeChat("agent-real");
+		await runner.dispose();
+
+		expect(agent.close).toHaveBeenCalledOnce();
+	});
+
 	it("drains final SDK events after cancellation before completing", async () => {
 		let finishCancellation: (() => void) | undefined;
 		const cancellation = new Promise<void>((resolve) => {

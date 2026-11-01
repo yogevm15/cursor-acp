@@ -5,10 +5,12 @@ import path from "node:path";
 import {
 	availableSlashCommands,
 	handleSlashCommand,
+	isBuiltInSlashCommand,
 	loadCustomSlashCommands,
 	normalizeSlashCommandName,
 	parseModelListOutput,
 	resolveCustomSlashCommandPrompt,
+	resolveSkillSlashCommandPrompt,
 } from "../slash-commands.js";
 
 const mockAuth = {
@@ -27,6 +29,33 @@ const mockAuth = {
 };
 
 describe("slash commands", () => {
+	it("knows which commands the adapter answers itself", () => {
+		expect(isBuiltInSlashCommand("model")).toBe(true);
+		expect(isBuiltInSlashCommand("/Mode")).toBe(true);
+		expect(isBuiltInSlashCommand("review")).toBe(false);
+		expect(isBuiltInSlashCommand("worktree")).toBe(false);
+	});
+
+	it("adds the arguments of a skill command after the skill", () => {
+		const skills = [
+			{
+				name: "deploy",
+				description: "Deploy",
+				template: "Deploy the service.",
+				sourcePath: "/skills/deploy/SKILL.md",
+				origin: "user" as const,
+			},
+		];
+
+		expect(resolveSkillSlashCommandPrompt("deploy", "  to staging ", skills)).toBe(
+			"Deploy the service.\n\nto staging",
+		);
+		expect(resolveSkillSlashCommandPrompt("skill:deploy", "", skills)).toBe(
+			"Deploy the service.",
+		);
+		expect(resolveSkillSlashCommandPrompt("missing", "x", skills)).toBeNull();
+	});
+
 	it("parses model output", () => {
 		const parsed = parseModelListOutput(
 			`Available models\nauto - Auto\ngpt-5.2 - GPT-5.2 (current)`,

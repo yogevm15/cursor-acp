@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type {
@@ -21,7 +21,7 @@ import {
 } from "../cursor-native-acp-client.js";
 import { CursorAcpAgent } from "../cursor-acp-agent.js";
 import type { CursorAcpClient } from "../cursor-acp-client.js";
-import type { RunPromptOptions } from "../cursor-cli-runner.js";
+import type { CursorStreamEvent, RunPromptOptions } from "../cursor-cli-runner.js";
 import type { SteerOutcome } from "../cursor-runner.js";
 import {
 	findHistoryForkPoint,
@@ -35,6 +35,7 @@ import type { CursorModelDescriptor } from "../slash-commands.js";
 import {
 	agentTestAccess,
 	ensureNativeBackend,
+	getSessionState,
 	initRequest,
 	newSessionRequest,
 } from "./test-support.js";
@@ -257,6 +258,10 @@ function createAgentTestHarness(
 		promptRetryDelaysMs?: number[];
 		forkChat?: TestCliRunner["forkChat"];
 		getChatCost?: TestCliRunner["getChatCost"];
+		closeChat?: TestCliRunner["closeChat"];
+		dispose?: TestCliRunner["dispose"];
+		/** The login check waits for this promise. */
+		authStatusBlocker?: Promise<void>;
 	} = {},
 ) {
 	const backends: FakeNativeBackend[] = [];
@@ -278,6 +283,8 @@ function createAgentTestHarness(
 		},
 		...(backendOptions.forkChat ? { forkChat: backendOptions.forkChat } : {}),
 		...(backendOptions.getChatCost ? { getChatCost: backendOptions.getChatCost } : {}),
+		...(backendOptions.closeChat ? { closeChat: backendOptions.closeChat } : {}),
+		...(backendOptions.dispose ? { dispose: backendOptions.dispose } : {}),
 		async listModels() {
 			return (
 				backendOptions.models ?? [
@@ -324,6 +331,7 @@ function createAgentTestHarness(
 	const agent = new CursorAcpAgent(client, {
 		auth: {
 			async status() {
+				await backendOptions.authStatusBlocker;
 				return { loggedIn: true as const, account: "u@e", raw: "" };
 			},
 			async ensureLoggedIn() {
@@ -419,6 +427,70 @@ async function startNativeBackend(agent: CursorAcpAgent, sessionId: string): Pro
 
 async function waitForScheduledUpdates(): Promise<void> {
 	await new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+function assistantText(text: string): CursorStreamEvent {
+	return { type: "assistant", message: { content: [{ type: "text", text }] } };
+}
+
+function thinkingText(text: string): CursorStreamEvent {
+	return { type: "thinking", subtype: "delta", text };
+}
+
+function shellToolCall(callId: string, subtype: "started" | "completed"): CursorStreamEvent {
+	return {
+		type: "tool_call",
+		subtype,
+		call_id: callId,
+		tool_call: {
+			shellToolCall: {
+				args: { command: "ls" },
+				...(subtype === "completed" ? { result: { success: { stdout: "a.txt" } } } : {}),
+			},
+		},
+	};
+}
+
+function successResult() {
+	return {
+		events: [],
+		resultEvent: { type: "result", subtype: "success", is_error: false },
+		stderr: "",
+		exitCode: 0,
+	};
+}
+
+function isAgentText(text: string): (notification: SessionNotification) => boolean {
+	return (notification) =>
+		notification.update.sessionUpdate === "agent_message_chunk" &&
+		notification.update.content.type === "text" &&
+		notification.update.content.text === text;
+}
+
+/** The ACP `messageId` of each text and thought chunk, as `kind:text:id`. */
+function chunkMessageIds(updates: SessionNotification[]): Array<[string, string, string]> {
+	return updates.flatMap((notification): Array<[string, string, string]> => {
+		const update = notification.update;
+		if (
+			(update.sessionUpdate === "agent_message_chunk" ||
+				update.sessionUpdate === "agent_thought_chunk") &&
+			update.content.type === "text"
+		) {
+			return [[update.sessionUpdate, update.content.text, update.messageId ?? ""]];
+		}
+		return [];
+	});
+}
+
+/** The user and assistant entries of a session history file, as `role: text`. */
+async function historyLines(cwd: string, sessionId: string): Promise<string[]> {
+	const content = await readFile(sessionFilePath(cwd, sessionId), "utf8");
+	return content
+		.trim()
+		.split("\n")
+		.map((line) => JSON.parse(line) as { type: string; message?: { content: string } })
+		.filter((entry) => entry.type === "user" || entry.type === "assistant")
+		.map((entry) => `${entry.type}: ${entry.message?.content ?? ""}`);
 }
 
 const originalCursorAcpConfigDir = process.env.CURSOR_ACP_CONFIG_DIR;
@@ -845,24 +917,25 @@ describe("CursorAcpAgent", () => {
 			}),
 		);
 
-		const newSessionPromise = agent.newSession({
-			cwd: "/tmp",
-			mcpServers: [],
-		});
+		// An empty workspace, because session setup scans the workspace for skills.
+		const cwd = await mkdtemp(path.join(os.tmpdir(), "cursor-acp-warmup-"));
+		try {
+			const newSessionPromise = agent.newSession({ cwd, mcpServers: [] });
 
-		await new Promise((resolve) => setTimeout(resolve, 0));
+			await expect(
+				Promise.race([
+					newSessionPromise.then((session) => session.models?.currentModelId),
+					new Promise((resolve) => setTimeout(() => resolve("blocked"), 1_000)),
+				]),
+			).resolves.toBe("auto");
+			expect(backends).toHaveLength(0);
 
-		await expect(
-			Promise.race([
-				newSessionPromise.then((session) => session.models?.currentModelId),
-				new Promise((resolve) => setTimeout(() => resolve("blocked"), 20)),
-			]),
-		).resolves.toBe("auto");
-		expect(backends).toHaveLength(0);
-
-		unblockWarmup();
-		await newSessionPromise;
-		await waitForScheduledUpdates();
+			unblockWarmup();
+			await newSessionPromise;
+			await waitForScheduledUpdates();
+		} finally {
+			await rm(cwd, { recursive: true, force: true });
+		}
 	});
 
 	it("prefers CLI model ids over native config-style model ids to avoid duplicates", async () => {
@@ -2512,9 +2585,10 @@ describe("CursorAcpAgent", () => {
 			options: {
 				clientCapabilities?: ClientCapabilities;
 				steer?: (text: string) => Promise<SteerOutcome>;
+				harness?: Parameters<typeof createAgentTestHarness>[0];
 			} = {},
 		) {
-			const harness = createAgentTestHarness();
+			const harness = createAgentTestHarness(options.harness);
 			if (options.steer) {
 				harness.setSteerHandler(options.steer);
 			}
@@ -2616,14 +2690,15 @@ describe("CursorAcpAgent", () => {
 			).toBe(true);
 		});
 
-		it("declares steering support to JetBrains Air in agentInfo", async () => {
+		it("declares steering support in the top-level initialize _meta", async () => {
 			const { agent } = createAgentTestHarness();
 			const enabled = await agent.initialize(initRequest());
 			process.env.CURSOR_ACP_STEERING = "0";
 			const disabled = await agent.initialize(initRequest());
 
-			expect(enabled.agentInfo?._meta).toEqual({ steering: { supported: true } });
-			expect(disabled.agentInfo?._meta).toBeUndefined();
+			expect(enabled._meta).toEqual({ steering: { supported: true } });
+			expect(enabled.agentInfo?._meta).toBeUndefined();
+			expect(disabled._meta).toBeUndefined();
 		});
 
 		it("injects a _session/steering message into the running turn", async () => {
@@ -2649,24 +2724,86 @@ describe("CursorAcpAgent", () => {
 			expect(legacyPromptCalls.map((call) => call.promptText)).toEqual(["run something"]);
 		});
 
-		it("answers method not found so Air queues a message that cannot join the turn", async () => {
+		it("runs a steered message that the SDK did not take as a run of the same turn", async () => {
+			const { agent, session, first, releaseNext, legacyPromptCalls } =
+				await startBlockedTurn({ steer: async () => "revert_to_followup" });
+
+			await expect(
+				agent.extMethod("_session/steering", {
+					sessionId: session.sessionId,
+					prompt: [{ type: "text", text: "later" }],
+				}),
+			).resolves.toEqual({ outcome: "injected" });
+			await releaseNext();
+			await releaseNext();
+
+			await expect(first).resolves.toMatchObject({ stopReason: "end_turn" });
+			expect(legacyPromptCalls.map((call) => call.promptText)).toEqual([
+				"run something",
+				"later",
+			]);
+		});
+
+		it("gives a steered message with an image a run of its own", async () => {
+			const steered: string[] = [];
+			const { agent, session, first, releaseNext, legacyPromptCalls } =
+				await startBlockedTurn({
+					steer: async (text) => {
+						steered.push(text);
+						return "complete_delivered";
+					},
+				});
+
+			await expect(
+				agent.extMethod("_session/steering", {
+					sessionId: session.sessionId,
+					prompt: [
+						{ type: "text", text: "look at this" },
+						{ type: "image", data: "aGk=", mimeType: "image/png" },
+					],
+				}),
+			).resolves.toEqual({ outcome: "injected" });
+			await releaseNext();
+			await releaseNext();
+
+			await expect(first).resolves.toMatchObject({ stopReason: "end_turn" });
+			expect(steered).toEqual([]);
+			expect(legacyPromptCalls[1]?.promptText).toContain("look at this");
+		});
+
+		it("answers method not found for an adapter command or when no turn runs", async () => {
 			const { agent, session, first, releaseNext } = await startBlockedTurn({
-				steer: async () => "revert_to_followup",
+				steer: async () => "complete_delivered",
 			});
-			const steering = (text: string) =>
+			const steering = (text: string, meta?: Record<string, unknown>) =>
 				agent.extMethod("_session/steering", {
 					sessionId: session.sessionId,
 					prompt: [{ type: "text", text }],
+					...(meta ? { _meta: meta } : {}),
 				});
 
-			await expect(steering("later")).rejects.toMatchObject({ code: -32601 });
 			await expect(steering("/model gpt-5.2")).rejects.toMatchObject({ code: -32601 });
 			await releaseNext();
 			await first;
 			await expect(steering("after the turn")).rejects.toMatchObject({ code: -32601 });
+			await expect(
+				steering("after the turn", { steering: { idleBehavior: "promptRequired" } }),
+			).resolves.toEqual({ outcome: "promptRequired", reason: "noRunningTurn" });
 		});
 
-		it("queues the prompt as a follow-up turn when steering is not possible", async () => {
+		it("rejects a steering request for an unknown session", async () => {
+			const { agent } = createAgentTestHarness();
+			await agent.initialize(initRequest());
+
+			await expect(
+				agent.extMethod("_session/steering", {
+					sessionId: "missing",
+					prompt: [{ type: "text", text: "hi" }],
+				}),
+			).rejects.toMatchObject({ code: -32602 });
+		});
+
+		it("joins a prompt to the running turn when the SDK cannot steer", async () => {
 			const { agent, session, first, releaseNext, legacyPromptCalls } =
 				await startBlockedTurn();
 
@@ -2678,14 +2815,161 @@ describe("CursorAcpAgent", () => {
 			expect(legacyPromptCalls).toHaveLength(1);
 
 			await releaseNext();
-			await first;
 			await releaseNext();
 
-			await expect(second).resolves.toMatchObject({ stopReason: "end_turn" });
+			await expect(first).resolves.toMatchObject({ stopReason: "end_turn" });
+			await expect(second).resolves.toEqual({ stopReason: "end_turn" });
 			expect(legacyPromptCalls.map((call) => call.promptText)).toEqual([
 				"run something",
 				"second",
 			]);
+		});
+
+		it("runs an adapter command sent during a turn as the next turn", async () => {
+			const { agent, client, session, first, releaseNext, legacyPromptCalls } =
+				await startBlockedTurn();
+
+			const command = agent.prompt({
+				sessionId: session.sessionId,
+				prompt: [{ type: "text", text: "/mode yolo" }],
+			});
+			await new Promise((resolve) => setTimeout(resolve, 0));
+			await releaseNext();
+
+			await expect(first).resolves.toMatchObject({ stopReason: "end_turn" });
+			await expect(command).resolves.toEqual({ stopReason: "end_turn" });
+			expect(legacyPromptCalls).toHaveLength(1);
+			expect(
+				client.updates.some(
+					(u) =>
+						u.update.sessionUpdate === "agent_message_chunk" &&
+						u.update.content.type === "text" &&
+						u.update.content.text === "Mode set to Yolo",
+				),
+			).toBe(true);
+		});
+
+		it("injects a steering message that arrives while the turn checks the login", async () => {
+			let releaseLogin!: () => void;
+			const loginChecked = new Promise<void>((resolve) => {
+				releaseLogin = resolve;
+			});
+			const steered: string[] = [];
+			const harness = createAgentTestHarness({ authStatusBlocker: loginChecked });
+			harness.setSteerHandler(async (text) => {
+				steered.push(text);
+				return "complete_delivered";
+			});
+			await harness.agent.initialize(initRequest());
+			const session = await harness.agent.newSession(newSessionRequest({ cwd: "/tmp" }));
+
+			const turn = harness.agent.prompt({
+				sessionId: session.sessionId,
+				prompt: [{ type: "text", text: "first" }],
+			});
+			await expect(
+				harness.agent.extMethod("_session/steering", {
+					sessionId: session.sessionId,
+					prompt: [{ type: "text", text: "also this" }],
+				}),
+			).resolves.toEqual({ outcome: "injected" });
+			releaseLogin();
+
+			await expect(turn).resolves.toMatchObject({ stopReason: "end_turn" });
+			expect(harness.legacyPromptCalls.map((call) => call.promptText)).toEqual([
+				"first",
+				"also this",
+			]);
+			expect(steered).toEqual([]);
+		});
+
+		it("saves the history of a steered turn in the order shown", async () => {
+			const harness = createAgentTestHarness();
+			harness.setSteerHandler(async () => "complete_delivered");
+			await harness.agent.initialize(initRequest());
+			const session = await harness.agent.newSession(newSessionRequest({ cwd: "/tmp" }));
+			let deliver!: () => void;
+			const delivered = new Promise<void>((resolve) => {
+				deliver = resolve;
+			});
+			harness.setLegacyPromptHandler(async (_prompt, { onEvent }) => {
+				await onEvent?.(assistantText("Working on it."));
+				await delivered;
+				await onEvent?.(assistantText("Done, and that too."));
+				return successResult();
+			});
+
+			const turn = harness.agent.prompt({
+				sessionId: session.sessionId,
+				prompt: [{ type: "text", text: "do it" }],
+			});
+			while (!harness.client.updates.some(isAgentText("Working on it."))) {
+				await new Promise((resolve) => setTimeout(resolve, 0));
+			}
+			await harness.agent.extMethod("_session/steering", {
+				sessionId: session.sessionId,
+				prompt: [{ type: "text", text: "and that" }],
+			});
+			deliver();
+			await turn;
+
+			expect(await historyLines("/tmp", session.sessionId)).toEqual([
+				"user: do it",
+				"assistant: Working on it.",
+				"user: and that",
+				"assistant: Done, and that too.",
+			]);
+		});
+
+		it("cancels the running turn of a session that is resumed again", async () => {
+			const { agent, session, first, releaseNext } = await startBlockedTurn();
+			const previous = getSessionState(agent, session.sessionId);
+
+			const resumed = agent.resumeSession({
+				sessionId: session.sessionId,
+				cwd: "/tmp",
+				mcpServers: [],
+			});
+			while (!previous.cancelled) {
+				await new Promise((resolve) => setTimeout(resolve, 0));
+			}
+			await releaseNext();
+			await resumed;
+
+			await expect(first).resolves.toMatchObject({ stopReason: "cancelled" });
+		});
+
+		it("cancels running turns and frees the runner before the process exits", async () => {
+			const dispose = vi.fn(async () => undefined);
+			const { agent, first, releaseNext } = await startBlockedTurn({ harness: { dispose } });
+
+			const disposing = agent.dispose();
+			await releaseNext();
+			await disposing;
+
+			await expect(first).resolves.toMatchObject({ stopReason: "cancelled" });
+			expect(dispose).toHaveBeenCalledOnce();
+		});
+
+		it("cancels the turn and frees the Cursor agent on session/close", async () => {
+			const closeChat = vi.fn(async () => undefined);
+			const { agent, session, first, releaseNext } = await startBlockedTurn({
+				harness: { closeChat },
+			});
+
+			const closing = agent.closeSession({ sessionId: session.sessionId });
+			await releaseNext();
+			await expect(closing).resolves.toEqual({});
+
+			await expect(first).resolves.toMatchObject({ stopReason: "cancelled" });
+			expect(closeChat).toHaveBeenCalledWith("legacy-chat-1");
+			await expect(
+				agent.prompt({
+					sessionId: session.sessionId,
+					prompt: [{ type: "text", text: "hi" }],
+				}),
+			).rejects.toThrow(/Session not found/);
+			await expect(agent.cancel({ sessionId: session.sessionId })).resolves.toBeUndefined();
 		});
 
 		it("cancels queued follow-up prompts on session/cancel", async () => {
@@ -2755,40 +3039,49 @@ describe("CursorAcpAgent", () => {
 		await promptPromise;
 	});
 
-	it("replays stored history when resuming and creates a fresh native backend", async () => {
-		const tempRoot = await mkdtemp(path.join(os.tmpdir(), "cursor-acp-agent-"));
-		process.env.CURSOR_ACP_CONFIG_DIR = tempRoot;
+	it("does not replay stored history when resuming", async () => {
+		const { agent, backends, client } = createAgentTestHarness();
+		await recordUserMessage("/tmp/project", "session-1", "hello");
+		await recordAssistantMessage("/tmp/project", "session-1", "world");
+		await agent.initialize(initRequest());
 
-		try {
-			const { agent, backends, client } = createAgentTestHarness();
+		await agent.resumeSession({ sessionId: "session-1", cwd: "/tmp/project", mcpServers: [] });
+		await waitForScheduledUpdates();
 
-			await recordUserMessage("/tmp/project", "session-1", "hello");
-			await recordAssistantMessage("/tmp/project", "session-1", "world");
+		expect(backends).toHaveLength(0);
+		expect(
+			client.updates.filter(
+				(u) =>
+					u.update.sessionUpdate === "user_message_chunk" ||
+					u.update.sessionUpdate === "agent_message_chunk",
+			),
+		).toEqual([]);
+		expect(client.updates.map((u) => u.update.sessionUpdate)).toContain(
+			"available_commands_update",
+		);
+	});
 
-			await agent.initialize(
-				initRequest({
-					protocolVersion: 1,
-					clientCapabilities: {},
-				}),
-			);
-			await agent.resumeSession({
-				sessionId: "session-1",
-				cwd: "/tmp/project",
-				mcpServers: [],
-			});
-			await waitForScheduledUpdates();
+	it("replays stored history before it answers session/load", async () => {
+		const { agent, client } = createAgentTestHarness();
+		await recordUserMessage("/tmp/project", "session-1", "hello");
+		await recordAssistantMessage("/tmp/project", "session-1", "world", ["step-1", "step-2"]);
+		await agent.initialize(initRequest());
 
-			expect(backends).toHaveLength(0);
-			expect(
-				client.updates.filter((u) => u.update?.sessionUpdate === "user_message_chunk"),
-			).toHaveLength(1);
-			expect(
-				client.updates.filter((u) => u.update?.sessionUpdate === "agent_message_chunk"),
-			).toHaveLength(1);
-		} finally {
-			delete process.env.CURSOR_ACP_CONFIG_DIR;
-			await rm(tempRoot, { recursive: true, force: true });
-		}
+		await agent.loadSession({ sessionId: "session-1", cwd: "/tmp/project", mcpServers: [] });
+		const beforeResponse = client.updates.map((u) => u.update);
+		await waitForScheduledUpdates();
+
+		expect(beforeResponse).toEqual([
+			{ sessionUpdate: "user_message_chunk", content: { type: "text", text: "hello" } },
+			{
+				sessionUpdate: "agent_message_chunk",
+				content: { type: "text", text: "world" },
+				messageId: "step-2",
+			},
+		]);
+		expect(client.updates.slice(2).map((u) => u.update.sessionUpdate)).toContain(
+			"available_commands_update",
+		);
 	});
 
 	describe("saved Cursor agents", () => {
@@ -2898,10 +3191,14 @@ describe("CursorAcpAgent", () => {
 			expect(forked.configOptions?.find((option) => option.id === "model")).toMatchObject({
 				currentValue: "gpt-5.2",
 			});
-			const replayed = client.updates.filter((u) => u.sessionId === forked.sessionId);
-			expect(replayed.map((u) => u.update.sessionUpdate)).toEqual(
-				expect.arrayContaining(["user_message_chunk", "agent_message_chunk"]),
-			);
+			const forkUpdates = client.updates.filter((u) => u.sessionId === forked.sessionId);
+			expect(forkUpdates.map((u) => u.update.sessionUpdate)).toEqual([
+				"available_commands_update",
+			]);
+			expect(await historyLines("/tmp/fork", forked.sessionId)).toEqual([
+				"user: What is 2+2?",
+				"assistant: 4",
+			]);
 			expect(noticeTitles(client.updates, forked.sessionId)).toEqual([]);
 			expect(
 				await readSessionMeta(sessionFilePath("/tmp/fork", forked.sessionId)),
@@ -3010,6 +3307,97 @@ describe("CursorAcpAgent", () => {
 			);
 		});
 
+		it("gives each step of a reply its own message id, so clients keep the order", async () => {
+			const { agent, client, setLegacyPromptHandler } = createAgentTestHarness();
+			await agent.initialize(initRequest());
+			const session = await agent.newSession(newSessionRequest({ cwd: "/tmp/project" }));
+			setLegacyPromptHandler(async (_prompt, { onEvent }) => {
+				await onEvent?.(thinkingText("Plan"));
+				await onEvent?.(assistantText("I will list the files."));
+				await onEvent?.(shellToolCall("call-1", "started"));
+				await onEvent?.(shellToolCall("call-1", "completed"));
+				await onEvent?.(thinkingText("Read"));
+				await onEvent?.(assistantText("There is "));
+				await onEvent?.(assistantText("one file."));
+				await onEvent?.(thinkingText("Check"));
+				await onEvent?.(assistantText("Done."));
+				return successResult();
+			});
+			await agent.prompt({
+				sessionId: session.sessionId,
+				prompt: [{ type: "text", text: "list" }],
+			});
+
+			const chunks = chunkMessageIds(client.updates);
+			expect(chunks.map(([kind, text]) => `${kind}: ${text}`)).toEqual([
+				"agent_thought_chunk: Plan",
+				"agent_message_chunk: I will list the files.",
+				"agent_thought_chunk: Read",
+				"agent_message_chunk: There is ",
+				"agent_message_chunk: one file.",
+				"agent_thought_chunk: Check",
+				"agent_message_chunk: Done.",
+			]);
+			const ids = chunks.map(([, , id]) => id);
+			expect(new Set(ids).size).toBe(3);
+			// A step is the thought and text before a tool call.
+			expect(ids[1]).toBe(ids[0]);
+			// The tool call starts a new step.
+			expect(ids[2]).not.toBe(ids[1]);
+			expect([ids[3], ids[4]]).toEqual([ids[2], ids[2]]);
+			// A thought after text starts a new step too.
+			expect(ids[5]).not.toBe(ids[4]);
+			expect(ids[6]).toBe(ids[5]);
+
+			expect(await historyLines("/tmp/project", session.sessionId)).toEqual([
+				"user: list",
+				"assistant: I will list the files.\n\nThere is one file.\n\nDone.",
+			]);
+			const filePath = sessionFilePath("/tmp/project", session.sessionId);
+			for (const id of [ids[1]!, ids[4]!, ids[6]!]) {
+				expect(await findHistoryForkPoint(filePath, session.sessionId, id)).toEqual({
+					messageCount: 2,
+					latest: true,
+				});
+			}
+		});
+
+		it("saves the reply of a cancelled turn", async () => {
+			const { agent, client, setLegacyPromptHandler } = createAgentTestHarness();
+			await agent.initialize(initRequest());
+			const session = await agent.newSession(newSessionRequest({ cwd: "/tmp/project" }));
+			let release!: () => void;
+			const released = new Promise<void>((resolve) => {
+				release = resolve;
+			});
+			setLegacyPromptHandler(async (_prompt, { onEvent }) => {
+				await onEvent?.(assistantText("Half of the answer"));
+				await released;
+				return {
+					events: [],
+					resultEvent: { type: "result", subtype: "cancelled", is_error: false },
+					stderr: "",
+					exitCode: 0,
+				};
+			});
+
+			const turn = agent.prompt({
+				sessionId: session.sessionId,
+				prompt: [{ type: "text", text: "go" }],
+			});
+			while (!client.updates.some(isAgentText("Half of the answer"))) {
+				await new Promise((resolve) => setTimeout(resolve, 0));
+			}
+			await agent.cancel({ sessionId: session.sessionId });
+			release();
+
+			await expect(turn).resolves.toMatchObject({ stopReason: "cancelled" });
+			expect(await historyLines("/tmp/project", session.sessionId)).toEqual([
+				"user: go",
+				"assistant: Half of the answer",
+			]);
+		});
+
 		function airFork(messageId: string) {
 			return { jetbrains: { air: { fork: { version: 1, messageId } } } };
 		}
@@ -3034,15 +3422,10 @@ describe("CursorAcpAgent", () => {
 			await waitForScheduledUpdates();
 
 			expect(forkChat).not.toHaveBeenCalled();
-			const replayed = client.updates.filter(
-				(u) =>
-					u.sessionId === forked.sessionId &&
-					(u.update.sessionUpdate === "user_message_chunk" ||
-						u.update.sessionUpdate === "agent_message_chunk"),
-			);
-			expect(
-				replayed.map((u) => (u.update as { content: { text: string } }).content.text),
-			).toEqual(["What is 2+2?", "4"]);
+			expect(await historyLines("/tmp/fork", forked.sessionId)).toEqual([
+				"user: What is 2+2?",
+				"assistant: 4",
+			]);
 			expect(noticeTitles(client.updates, forked.sessionId)).toEqual([
 				"Cursor context not copied",
 			]);

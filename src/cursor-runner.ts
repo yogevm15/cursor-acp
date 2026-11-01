@@ -47,7 +47,10 @@ export type SteerOutcome = "complete_delivered" | "revert_to_followup";
 export interface CursorPromptRun {
 	completed: Promise<RunPromptResult>;
 	cancel: () => void;
-	/** Adds text to the running turn. Runners without steering omit this. */
+	/**
+	 * Adds text to the running turn. A call before the backend run has started waits for
+	 * it. Runners without steering omit this.
+	 */
 	steer?: (text: string) => Promise<SteerOutcome>;
 }
 
@@ -81,4 +84,8 @@ export interface CursorRunner {
 	 * report it. Runners without cost data omit this.
 	 */
 	getChatCost?(backendSessionId: string): Promise<ChatCost | undefined>;
+	/** Frees what the runner keeps open for a backend chat. The chat stays resumable. */
+	closeChat?(backendSessionId: string): Promise<void>;
+	/** Frees everything that the runner keeps open, before the process exits. */
+	dispose?(): Promise<void>;
 }

@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 import type { SessionNotification } from "@agentclientprotocol/sdk";
-import { type CachedToolUse, mapCursorEventToAcp } from "../cursor-event-mapper.js";
+import {
+	type CachedToolUse,
+	mapCursorEventToAcp,
+	terminalOutputMode,
+} from "../cursor-event-mapper.js";
+import { sdkMessageToCursorStreamEvent } from "../cursor-sdk-event-adapter.js";
 
 type ToolCallNotificationUpdate = Extract<
 	SessionNotification["update"],
@@ -9,6 +14,7 @@ type ToolCallNotificationUpdate = Extract<
 	_meta?: {
 		terminal_info?: Record<string, unknown>;
 		terminal_output?: Record<string, unknown>;
+		terminal_exit?: Record<string, unknown>;
 	};
 };
 
@@ -30,7 +36,7 @@ describe("cursor event mapper", () => {
 		]);
 	});
 
-	it("maps tool start and completion", () => {
+	it("maps tool start and completion for a client with terminal output", () => {
 		const cache: Record<string, CachedToolUse> = {};
 
 		const started = mapCursorEventToAcp(
@@ -44,7 +50,7 @@ describe("cursor event mapper", () => {
 					},
 				},
 			},
-			{ sessionId: "s1", toolUseCache: cache },
+			{ sessionId: "s1", toolUseCache: cache, terminalOutput: "terminal" },
 		);
 
 		expect(started.notifications[0].update.sessionUpdate).toBe("tool_call");
@@ -73,7 +79,7 @@ describe("cursor event mapper", () => {
 					},
 				},
 			},
-			{ sessionId: "s1", toolUseCache: cache },
+			{ sessionId: "s1", toolUseCache: cache, terminalOutput: "terminal" },
 		);
 
 		expect(completed.notifications[0].update.sessionUpdate).toBe("tool_call_update");
@@ -114,7 +120,7 @@ describe("cursor event mapper", () => {
 		expect(update.status).toBe("failed");
 	});
 
-	it("includes terminal cwd and description on shell tool start", () => {
+	it("includes terminal cwd on shell tool start", () => {
 		const cache: Record<string, CachedToolUse> = {};
 
 		const started = mapCursorEventToAcp(
@@ -124,15 +130,11 @@ describe("cursor event mapper", () => {
 				call_id: "call_2",
 				tool_call: {
 					shellToolCall: {
-						args: {
-							command: "npm test",
-							description: "Run the test suite",
-							cd: "/workspace/app",
-						},
+						args: { command: "npm test", workingDirectory: "/workspace/app" },
 					},
 				},
 			},
-			{ sessionId: "s1", toolUseCache: cache },
+			{ sessionId: "s1", toolUseCache: cache, terminalOutput: "terminal" },
 		);
 
 		const update = started.notifications[0].update as ToolCallNotificationUpdate;
@@ -140,6 +142,174 @@ describe("cursor event mapper", () => {
 		expect(update._meta?.terminal_info).toEqual({
 			terminal_id: "cursor-shell-call_2",
 			cwd: "/workspace/app",
+		});
+	});
+
+	function shellRun(context: { terminalOutput?: "terminal" | "delta" }) {
+		const cache: Record<string, CachedToolUse> = {};
+		const started = mapCursorEventToAcp(
+			{
+				type: "tool_call",
+				subtype: "started",
+				call_id: "call_3",
+				tool_call: { shellToolCall: { args: { command: "ls", description: "List" } } },
+			},
+			{ sessionId: "s1", toolUseCache: cache, ...context },
+		);
+		const completed = mapCursorEventToAcp(
+			{
+				type: "tool_call",
+				subtype: "completed",
+				call_id: "call_3",
+				tool_call: {
+					shellToolCall: {
+						args: { command: "ls" },
+						result: { success: { exitCode: 0, stdout: "a.txt\nb.txt\n" } },
+					},
+				},
+			},
+			{ sessionId: "s1", toolUseCache: cache, ...context },
+		);
+		return {
+			started: started.notifications.map((n) => n.update as ToolCallNotificationUpdate),
+			completed: completed.notifications.map((n) => n.update as ToolCallNotificationUpdate),
+		};
+	}
+
+	it("shows shell output in a code block for a client without terminal output", () => {
+		const { started, completed } = shellRun({});
+
+		expect(started[0]?._meta?.terminal_info).toBeUndefined();
+		expect(started[0]?.content).toEqual([
+			{ type: "content", content: { type: "text", text: "List" } },
+		]);
+		expect(completed).toHaveLength(1);
+		expect(completed[0]?.content).toEqual([
+			{ type: "content", content: { type: "text", text: "```console\na.txt\nb.txt\n```" } },
+		]);
+		expect(completed[0]?.rawOutput).toBe("a.txt\nb.txt\n");
+	});
+
+	it("streams shell output as a terminal delta for JetBrains Air", () => {
+		const { started, completed } = shellRun({ terminalOutput: "delta" });
+
+		expect(started[0]?._meta?.terminal_info).toEqual({ terminal_id: "cursor-shell-call_3" });
+		expect(started[0]?.content).toEqual([
+			{ type: "content", content: { type: "text", text: "List" } },
+		]);
+		expect(completed[0]?._meta).toEqual({
+			terminal_output_delta: { terminal_id: "cursor-shell-call_3", data: "a.txt\nb.txt\n" },
+		});
+		expect(completed[1]?.content).toBeUndefined();
+		expect(completed[1]?.rawOutput).toBeUndefined();
+		expect(completed[1]?._meta?.terminal_exit).toEqual({
+			terminal_id: "cursor-shell-call_3",
+			exit_code: 0,
+			signal: null,
+		});
+	});
+
+	it("reads the client terminal mode from the client capabilities", () => {
+		expect(terminalOutputMode({ terminal_output_delta: true })).toBe("delta");
+		expect(terminalOutputMode({ terminal_output: true })).toBe("terminal");
+		expect(terminalOutputMode({})).toBeUndefined();
+		expect(terminalOutputMode(undefined)).toBeUndefined();
+	});
+
+	it("shows SDK results of edits, searches, and todos", () => {
+		const run = (name: string, args: Record<string, unknown>, value: unknown) => {
+			const [event] = sdkMessageToCursorStreamEvent({
+				type: "tool_call",
+				agent_id: "a",
+				run_id: "r",
+				call_id: `${name}_1`,
+				name,
+				args,
+				status: "completed",
+				result: { status: "success", value },
+			} as Parameters<typeof sdkMessageToCursorStreamEvent>[0]);
+			return mapCursorEventToAcp(event!, { sessionId: "s1", toolUseCache: {} }).notifications;
+		};
+
+		const [edit] = run(
+			"edit",
+			{ path: "/w/notes.txt" },
+			{
+				linesAdded: 1,
+				linesRemoved: 1,
+				diffString:
+					"--- a//w/notes.txt\n+++ b//w/notes.txt\n@@ -1,3 +1,3 @@\n alpha\n-beta\n+BETA\n gamma",
+			},
+		);
+		expect((edit!.update as ToolCallNotificationUpdate).content).toEqual([
+			{
+				type: "diff",
+				path: "/w/notes.txt",
+				oldText: "alpha\nbeta\ngamma",
+				newText: "alpha\nBETA\ngamma",
+			},
+		]);
+
+		const [created] = run(
+			"edit",
+			{ path: "/w/new.txt" },
+			{ diffString: "--- /dev/null\n+++ b//w/new.txt\n@@ -1,0 +1 @@\n+hello" },
+		);
+		expect((created!.update as ToolCallNotificationUpdate).content).toEqual([
+			{ type: "diff", path: "/w/new.txt", oldText: null, newText: "hello" },
+		]);
+
+		const [grep] = run(
+			"grep",
+			{ pattern: "beta", path: "/w" },
+			{
+				workspaceResults: {
+					"/w": {
+						type: "content",
+						output: { matches: [{ file: "notes.txt", lineNumber: 2, line: "beta" }] },
+					},
+				},
+			},
+		);
+		const grepUpdate = grep?.update as ToolCallNotificationUpdate;
+		const [grepStart] = mapCursorEventToAcp(
+			{
+				type: "tool_call",
+				subtype: "started",
+				call_id: "grep_2",
+				tool_call: { grepToolCall: { args: { pattern: "beta", path: "/w" } } },
+			},
+			{ sessionId: "s1", toolUseCache: {} },
+		).notifications;
+		expect(grepStart?.update).toMatchObject({ kind: "search", title: 'Grep "beta" in /w' });
+		expect(grepUpdate.content).toEqual([
+			{ type: "content", content: { type: "text", text: "```\nnotes.txt:2: beta\n```" } },
+		]);
+
+		const [glob] = run("glob", { globPattern: "*.txt" }, { files: ["a.txt", "b.txt"] });
+		expect((glob!.update as ToolCallNotificationUpdate).content).toEqual([
+			{ type: "content", content: { type: "text", text: "```\na.txt\nb.txt\n```" } },
+		]);
+
+		const [, plan] = run(
+			"updateTodos",
+			{},
+			{
+				todos: [
+					{ content: "Read", status: "completed" },
+					{ content: "Edit", status: "inProgress" },
+					{ content: "Skip", status: "cancelled" },
+				],
+				totalCount: 3,
+			},
+		);
+		expect(plan?.update).toEqual({
+			sessionUpdate: "plan",
+			entries: [
+				{ content: "Read", priority: "medium", status: "completed" },
+				{ content: "Edit", priority: "medium", status: "in_progress" },
+				{ content: "Skip", priority: "medium", status: "completed" },
+			],
 		});
 	});
 
@@ -219,13 +389,8 @@ describe("cursor event mapper", () => {
 				todos: [{ content: "Inspect repo", status: "TODO_STATUS_PENDING" }],
 			},
 		});
-		expect(
-			todoUpdate.content?.[0] &&
-				"content" in todoUpdate.content[0] &&
-				todoUpdate.content[0].content.type === "text"
-				? todoUpdate.content[0].content.text
-				: "",
-		).toContain("todos");
+		// The plan update shows the todos, so the tool call does not repeat them.
+		expect(todoUpdate.content).toEqual([]);
 
 		expect(done.notifications[1]).toEqual({
 			sessionId: "s1",

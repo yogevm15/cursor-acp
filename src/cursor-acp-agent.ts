@@ -4,6 +4,8 @@ import {
 	AvailableCommand,
 	CancelNotification,
 	ClientCapabilities,
+	CloseSessionRequest,
+	CloseSessionResponse,
 	ForkSessionRequest,
 	ForkSessionResponse,
 	InitializeRequest,
@@ -39,6 +41,7 @@ import {
 	looseSessionDefaults,
 	type LooseSessionDefaults,
 } from "./acp-request-extensions.js";
+import { AssistantReply } from "./assistant-reply.js";
 import { CursorAuth, CursorAuthClient } from "./auth.js";
 import type { CursorAcpClient } from "./cursor-acp-client.js";
 import {
@@ -47,7 +50,12 @@ import {
 	toAcpUsage,
 	turnUsageFromEvent,
 } from "./context-usage.js";
-import { CachedToolUse, mapCursorEventToAcp, RejectedToolCall } from "./cursor-event-mapper.js";
+import {
+	CachedToolUse,
+	mapCursorEventToAcp,
+	RejectedToolCall,
+	terminalOutputMode,
+} from "./cursor-event-mapper.js";
 import {
 	CreateNativeSessionOptions,
 	CursorNativeAcpClient,
@@ -55,7 +63,13 @@ import {
 	NativeSessionBackend,
 	NativeSessionCallbacks,
 } from "./cursor-native-acp-client.js";
-import type { ChatCost, CursorPromptRun, CursorRunner, RunPromptOptions } from "./cursor-runner.js";
+import type {
+	ChatCost,
+	CursorPromptRun,
+	CursorRunner,
+	RunPromptOptions,
+	RunPromptResult,
+} from "./cursor-runner.js";
 import { CursorSdkRunner } from "./cursor-sdk-runner.js";
 import type {
 	ExtendedNewSessionResponse,
@@ -103,6 +117,7 @@ import {
 	CustomSlashCommand,
 	CursorModelDescriptor,
 	handleSlashCommand,
+	isBuiltInSlashCommand,
 	loadCustomSlashCommands,
 	mergeAvailableSlashCommands,
 	normalizeSlashCommandName,
@@ -162,6 +177,12 @@ import { setTimeout as sleep } from "node:timers/promises";
 const DEFAULT_PROMPT_RETRY_DELAYS_MS = Array.from({ length: 30 }, () => 1_000);
 /** Cursor reports cost some seconds after a turn ends, so the cost is read again later. */
 const DEFAULT_COST_REFRESH_DELAYS_MS = [0, 10_000, 30_000];
+/** How long a successful login check is kept, so a prompt does not wait for it each time. */
+const LOGIN_CHECK_TTL_MS = 5 * 60_000;
+/** The SDK settles steer calls when its run ends; this only limits a wait that does not end. */
+const STEER_SETTLE_TIMEOUT_MS = 5_000;
+/** How long the adapter waits for cancelled runs to end before the process exits. */
+const SHUTDOWN_TIMEOUT_MS = 3_000;
 
 function markdownEscape(text: string): string {
 	let fence = "```";
@@ -527,6 +548,41 @@ function airForkMessageId(meta: ForkSessionRequest["_meta"]): string | undefined
 	return fork.messageId.trim().replace(/:segment:\d+$/, "") || undefined;
 }
 
+/** Puts the ACP `messageId` of the current reply step on a text or thought chunk. */
+function withReplyMessageId(
+	notification: SessionNotification,
+	reply: AssistantReply,
+): SessionNotification {
+	const update = notification.update;
+	if (update.sessionUpdate === "agent_message_chunk" && update.content.type === "text") {
+		return {
+			...notification,
+			update: { ...update, messageId: reply.text(update.content.text) },
+		};
+	}
+	if (update.sessionUpdate === "agent_thought_chunk") {
+		return { ...notification, update: { ...update, messageId: reply.thought() } };
+	}
+	return notification;
+}
+
+/** True while a turn runs, also between its Cursor runs. */
+function isBusy(session: SessionState): boolean {
+	return Boolean(session.activeTurn || session.activePrompt || session.activeRun);
+}
+
+/** The running turn, when a message sent now can still join it. */
+function steerableTurn(session: SessionState): PromptTurn | undefined {
+	const turn = session.activeTurn;
+	return turn && !turn.closed && !session.cancelled ? turn : undefined;
+}
+
+/** `_meta.steering.idleBehavior` of a steering request. */
+function steeringIdleBehavior(meta: unknown): string | undefined {
+	const steering = isObject(meta) && isObject(meta.steering) ? meta.steering : undefined;
+	return typeof steering?.idleBehavior === "string" ? steering.idleBehavior : undefined;
+}
+
 function promptResponse(
 	stopReason: PromptResponse["stopReason"],
 	usage: Usage | undefined,
@@ -542,6 +598,39 @@ interface ActivePromptState {
 interface ActiveRunState {
 	cancel: () => void;
 	steer?: CursorPromptRun["steer"];
+}
+
+/** A user message. `text` goes to Cursor; `historyText` is what the user typed. */
+interface UserMessage {
+	text: string;
+	historyText: string;
+	images?: RunPromptOptions["images"];
+}
+
+/** A message sent into a running turn. */
+interface SteeredMessage {
+	message: UserMessage;
+	/**
+	 * `pending` while the SDK steer call runs, `delivered` when the running Cursor run took
+	 * the message, `run` when the message needs a run of its own, and `taken` when it got one.
+	 */
+	state: "pending" | "delivered" | "run" | "taken";
+	/** Settles when the SDK steer call has an outcome. */
+	settled?: Promise<void>;
+}
+
+/**
+ * One `session/prompt` turn. A message sent into the turn joins the running Cursor run
+ * when the SDK can steer it. Otherwise it gets a run of its own before the turn ends.
+ */
+interface PromptTurn {
+	reply: AssistantReply;
+	/** Messages sent into the turn, in the order they arrived. */
+	steered: SteeredMessage[];
+	/** Set when the turn runs no more messages; a message sent then waits for the next turn. */
+	closed: boolean;
+	/** Settles when the turn has ended. */
+	done: Promise<PromptResponse>;
 }
 
 interface PromptAttemptResult {
@@ -568,11 +657,14 @@ export interface SessionState {
 	/** Estimated tokens in the context window after the last completed turn. */
 	contextTokensUsed?: number;
 	lastAgentModeId: AgentSessionModeId;
+	/** Set by `session/cancel` for the current turn; a new turn clears it. */
 	cancelled: boolean;
 	activePrompt?: ActivePromptState;
 	activeRun?: ActiveRunState;
-	/** The current `session/prompt` turn, including its Auto-review retry. */
-	activeTurn?: Promise<PromptResponse>;
+	/** The current `session/prompt` turn, from its first moment, including all of its runs. */
+	activeTurn?: PromptTurn;
+	/** Keeps writes to the session history in order. */
+	historyWrites?: Promise<void>;
 	/** Incremented by `session/cancel`, so queued follow-up prompts know they were cancelled. */
 	cancelGeneration: number;
 	/** Aborted by `session/cancel` to stop waiting before an automatic retry. */
@@ -644,6 +736,8 @@ export class CursorAcpAgent implements Agent {
 	private readonly nativeCommand?: string;
 	private readonly promptRetryDelaysMs: readonly number[];
 	private readonly costRefreshDelaysMs: readonly number[];
+	/** Time until which the last successful login check is valid. */
+	private loggedInUntil = 0;
 
 	constructor(
 		private readonly client: CursorAcpClient,
@@ -706,6 +800,7 @@ export class CursorAcpAgent implements Agent {
 					},
 					fork: {},
 					resume: {},
+					close: {},
 					list: {},
 					additionalDirectories: {},
 				},
@@ -714,10 +809,11 @@ export class CursorAcpAgent implements Agent {
 				name: packageJson.name,
 				title: "Cursor SDK",
 				version: adapterVersion(),
-				// JetBrains Air sends `_session/steering` only to agents that declare this.
-				...(isSteeringEnabled() ? { _meta: { steering: { supported: true } } } : {}),
 			},
 			authMethods,
+			// JetBrains Air and AI Assistant read this top-level flag and then send messages
+			// that the user sends during a turn as `_session/steering` requests.
+			...(isSteeringEnabled() ? { _meta: { steering: { supported: true } } } : {}),
 		};
 	}
 
@@ -811,10 +907,8 @@ export class CursorAcpAgent implements Agent {
 		const session = this.requireSession(sessionId);
 		await this.persistSessionMeta(session);
 
+		// Like `session/resume`, a fork does not replay the history: the client has it.
 		return await this.withDeferredSessionNotifications(session, async () => {
-			if (filePath) {
-				await this.replayStoredSessionHistory(session, filePath);
-			}
 			if (historyPromptPrefix) {
 				await this.emitNotice(
 					session,
@@ -869,22 +963,10 @@ export class CursorAcpAgent implements Agent {
 			costChatIds: meta.backendSessionIds,
 		});
 
+		// Unlike `session/load`, `session/resume` does not replay the history.
 		const session = this.requireSession(params.sessionId);
 		this.scheduleCostRefresh(session, [0]);
-
-		return await this.withDeferredSessionNotifications(session, async () => {
-			const notificationStartIndex = session.pendingNotifications.length;
-			if (
-				filePath &&
-				!this.hasConversationHistoryNotifications(
-					session.pendingNotifications.slice(notificationStartIndex),
-				)
-			) {
-				await this.replayStoredSessionHistory(session, filePath);
-			}
-
-			return this.buildResumeResponse(session, response);
-		});
+		return this.buildResumeResponse(session, response);
 	}
 
 	/** Compatibility alias for callers that still use the pre-1.9 `unstable_` name. */
@@ -985,16 +1067,10 @@ export class CursorAcpAgent implements Agent {
 		const session = this.requireSession(params.sessionId);
 		this.scheduleCostRefresh(session, [0]);
 
+		// The history goes out before the response, as `session/load` requires. Commands and
+		// notices follow the response, so they do not interleave with the history.
 		return await this.withDeferredSessionNotifications(session, async () => {
-			const notificationStartIndex = session.pendingNotifications.length;
-			if (
-				!this.hasConversationHistoryNotifications(
-					session.pendingNotifications.slice(notificationStartIndex),
-				)
-			) {
-				await this.replayStoredSessionHistory(session, filePath);
-			}
-
+			await this.replayStoredSessionHistory(session, filePath);
 			return {
 				modes: availableModes(session.modeId),
 				models: session.nativeSessionModels ?? response.models,
@@ -1008,118 +1084,260 @@ export class CursorAcpAgent implements Agent {
 
 	async authenticate(params: AuthenticateRequest): Promise<void> {
 		if (params.methodId !== "cursor_login" && params.methodId !== "cursor-login") {
-			throw RequestError.invalidParams(`Unsupported auth method: ${params.methodId}`);
+			throw RequestError.invalidParams(
+				{ methodId: params.methodId },
+				`Unsupported auth method: ${params.methodId}`,
+			);
 		}
 
+		this.loggedInUntil = 0;
 		const status = await this.auth.ensureLoggedIn();
 		if (!status.loggedIn) {
 			throw RequestError.authRequired();
 		}
 	}
 
-	async prompt(params: PromptRequest): Promise<PromptResponse> {
-		const session = this.requireSession(params.sessionId);
-		let promptText = promptToCursorText(params);
-		const promptImages = promptToCursorImages(params);
-
-		const slash = parseLeadingSlashCommand(promptText);
-		if (slash.hasSlash) {
-			if (!this.hasNativeSlashCommand(session, slash.command)) {
-				const handled = await handleSlashCommand(slash.command, slash.args, {
-					session,
-					auth: this.auth,
-					listModels: async () => await this.runner.listModels(),
-					availableCommands: this.availableCommandsForSession(session),
-					onModeChanged: async (modeId) => {
-						await this.applySessionMode(session, modeId);
-					},
-					onModelChanged: async (modelId) => {
-						session.modelId = modelId;
-						session.configuredModelId = modelId;
-						this.syncModelParameters(session);
-						await this.applyNativeModelIfConnected(session);
-						await this.persistSessionMeta(session);
-					},
-				});
-
-				if (handled.handled) {
-					if (session.cancelled) {
-						return { stopReason: "cancelled" };
-					}
-
-					if (handled.responseText) {
-						const messageId = randomUUID();
-						await this.client.sessionUpdate({
-							sessionId: session.sessionId,
-							update: {
-								sessionUpdate: "agent_message_chunk",
-								content: {
-									type: "text",
-									text: handled.responseText,
-								},
-								messageId,
-							},
-						});
-						await recordAssistantMessage(
-							session.cwd,
-							session.sessionId,
-							handled.responseText,
-							messageId,
-						);
-					}
-
-					return { stopReason: "end_turn" };
-				}
-
-				const customPrompt =
-					resolveCustomSlashCommandPrompt(
-						slash.command,
-						slash.args,
-						session.customSlashCommands,
-					) ?? resolveSkillSlashCommandPrompt(slash.command, session.customSkills);
-				if (customPrompt) {
-					promptText = customPrompt;
-				}
-			}
+	/** A successful check is kept for some minutes; a sign-in failure clears it. */
+	private async requireLogin(): Promise<void> {
+		if (Date.now() < this.loggedInUntil) {
+			return;
 		}
-
 		const status = await this.auth.status();
 		if (!status.loggedIn) {
 			throw RequestError.authRequired();
 		}
+		this.loggedInUntil = Date.now() + LOGIN_CHECK_TTL_MS;
+	}
 
-		if (session.activeTurn || session.activePrompt || session.activeRun) {
-			if (!isSteeringEnabled() || !session.activeTurn) {
-				throw RequestError.invalidParams(
-					undefined,
-					"Cannot send a prompt while another prompt is in progress",
-				);
-			}
+	async prompt(params: PromptRequest): Promise<PromptResponse> {
+		const session = this.requireSession(params.sessionId);
+		const text = promptToCursorText(params);
+		const message: UserMessage = {
+			text,
+			historyText: text,
+			images: promptToCursorImages(params),
+		};
+		if (session.activeTurn) {
+			return await this.promptDuringTurn(session, message);
+		}
+		return await this.runTurn(session, message);
+	}
 
-			const steered = await this.steerActiveTurn(session, promptText, promptImages);
-			if (steered) {
-				return steered;
-			}
-
-			const generation = session.cancelGeneration;
-			await this.emitNotice(
-				session,
-				"info",
-				"Message queued",
-				"The message runs after the current turn ends.",
+	/**
+	 * A prompt sent during a turn joins that turn. An adapter command waits until the turn
+	 * has ended, because it needs an idle session.
+	 */
+	private async promptDuringTurn(
+		session: SessionState,
+		message: UserMessage,
+	): Promise<PromptResponse> {
+		if (!isSteeringEnabled()) {
+			throw RequestError.invalidParams(
+				undefined,
+				"Cannot send a prompt while another prompt is in progress",
 			);
-			while (session.activeTurn) {
-				await session.activeTurn.catch(() => undefined);
-			}
-			if (session.cancelGeneration !== generation) {
-				return { stopReason: "cancelled" };
-			}
 		}
 
-		const turn = this.runPromptTurn(session, promptText, promptImages);
+		const turn = steerableTurn(session);
+		const steered = turn && this.steerableMessage(session, message);
+		if (turn && steered) {
+			await this.steerTurn(session, turn, steered);
+			await this.emitNotice(session, "info", "Message added to the running turn");
+			const result = await turn.done;
+			return { stopReason: result.stopReason };
+		}
+
+		const generation = session.cancelGeneration;
+		await this.emitNotice(
+			session,
+			"info",
+			"Message queued",
+			"The message runs after the current turn ends.",
+		);
+		while (session.activeTurn) {
+			await session.activeTurn.done.catch(() => undefined);
+		}
+		if (session.cancelGeneration !== generation) {
+			return { stopReason: "cancelled" };
+		}
+		return await this.runTurn(session, message);
+	}
+
+	/**
+	 * Handles `_session/steering`, the steering extension of JetBrains Air and AI Assistant: a
+	 * message sent into the running turn. Without a running turn, the answer is
+	 * `promptRequired` if the client asks for it, else "method not found". For both answers,
+	 * the client sends the message as the next turn. Air also stops sending steering requests
+	 * on that connection after "method not found".
+	 */
+	private async handleSteeringRequest(
+		method: string,
+		params: Record<string, unknown>,
+	): Promise<Record<string, unknown>> {
+		if (
+			typeof params.sessionId !== "string" ||
+			params.sessionId.length === 0 ||
+			!Array.isArray(params.prompt) ||
+			params.prompt.length === 0
+		) {
+			throw RequestError.invalidParams(
+				undefined,
+				"Steering needs a sessionId and a non-empty prompt",
+			);
+		}
+		if (!isSteeringEnabled()) {
+			throw RequestError.methodNotFound(method);
+		}
+		const request = { sessionId: params.sessionId, prompt: params.prompt } as PromptRequest;
+		const session = this.requireSession(request.sessionId);
+		const text = promptToCursorText(request);
+		const message: UserMessage = {
+			text,
+			historyText: text,
+			images: promptToCursorImages(request),
+		};
+		const turn = steerableTurn(session);
+		const steered = turn && this.steerableMessage(session, message);
+		if (turn && steered) {
+			await this.steerTurn(session, turn, steered);
+			return { outcome: "injected" };
+		}
+		if (!turn && steeringIdleBehavior(params._meta) === "promptRequired") {
+			return { outcome: "promptRequired", reason: "noRunningTurn" };
+		}
+		throw RequestError.methodNotFound(method);
+	}
+
+	/**
+	 * The message to send into a running turn, with a custom command or skill expanded.
+	 * `undefined` for an adapter command such as `/model`, which needs an idle session.
+	 */
+	private steerableMessage(session: SessionState, message: UserMessage): UserMessage | undefined {
+		const slash = parseLeadingSlashCommand(message.text);
+		if (!slash.hasSlash || this.hasNativeSlashCommand(session, slash.command)) {
+			return message;
+		}
+		if (isBuiltInSlashCommand(slash.command)) {
+			return undefined;
+		}
+		return this.withExpandedSlashCommand(session, message);
+	}
+
+	private withExpandedSlashCommand(session: SessionState, message: UserMessage): UserMessage {
+		const slash = parseLeadingSlashCommand(message.text);
+		if (!slash.hasSlash) {
+			return message;
+		}
+		const expanded =
+			resolveCustomSlashCommandPrompt(
+				slash.command,
+				slash.args,
+				session.customSlashCommands,
+			) ?? resolveSkillSlashCommandPrompt(slash.command, slash.args, session.customSkills);
+		return expanded ? { ...message, text: expanded } : message;
+	}
+
+	/**
+	 * Sends a message into the running turn. The SDK delivers it into the running Cursor run
+	 * at the next model step; when it cannot, the message gets a run of its own before the
+	 * turn ends. The reply so far and the message go to the history in the order shown.
+	 */
+	private async steerTurn(
+		session: SessionState,
+		turn: PromptTurn,
+		message: UserMessage,
+	): Promise<void> {
+		const replyPart = turn.reply.take();
+		const steer = message.images?.length ? undefined : session.activeRun?.steer;
+		const entry: SteeredMessage = { message, state: steer ? "pending" : "run" };
+		turn.steered.push(entry);
+		if (steer) {
+			entry.settled = steer(message.text).then(
+				(outcome) => {
+					if (entry.state === "pending") {
+						entry.state = outcome === "complete_delivered" ? "delivered" : "run";
+					}
+				},
+				(error: unknown) => {
+					this.logger.warn?.(
+						"[cursor-acp] Steering failed; the message gets a run of its own",
+						error,
+					);
+					if (entry.state === "pending") {
+						entry.state = "run";
+					}
+				},
+			);
+		}
+
+		await this.recordHistory(session, async () => {
+			if (replyPart?.text) {
+				await recordAssistantMessage(
+					session.cwd,
+					session.sessionId,
+					replyPart.text,
+					replyPart.messageIds,
+				);
+			}
+			await recordUserMessage(session.cwd, session.sessionId, message.historyText);
+		});
+	}
+
+	/**
+	 * Waits for the steer calls of a run that has ended. The SDK settles them when its run
+	 * ends; one that has no outcome after the wait gets a run of its own.
+	 */
+	private async settlePendingSteers(turn: PromptTurn): Promise<void> {
+		const pending = turn.steered.filter((entry) => entry.state === "pending");
+		if (pending.length === 0) {
+			return;
+		}
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		await Promise.race([
+			Promise.all(pending.map((entry) => entry.settled)),
+			new Promise<void>((resolve) => {
+				timer = setTimeout(resolve, STEER_SETTLE_TIMEOUT_MS);
+			}),
+		]);
+		clearTimeout(timer);
+		for (const entry of pending) {
+			if (entry.state === "pending") {
+				entry.state = "run";
+			}
+		}
+	}
+
+	/** Takes the steered messages that need a run of their own, joined into one message. */
+	private takeFollowUp(turn: PromptTurn): UserMessage | undefined {
+		const entries = turn.steered.filter((entry) => entry.state === "run");
+		if (entries.length === 0) {
+			return undefined;
+		}
+		for (const entry of entries) {
+			entry.state = "taken";
+		}
+		const images = entries.flatMap((entry) => entry.message.images ?? []);
+		return {
+			text: entries.map((entry) => entry.message.text).join("\n\n"),
+			historyText: entries.map((entry) => entry.message.historyText).join("\n\n"),
+			...(images.length > 0 ? { images } : {}),
+		};
+	}
+
+	/** Runs a turn. The session counts as busy from the first moment, before any wait. */
+	private async runTurn(session: SessionState, message: UserMessage): Promise<PromptResponse> {
+		let settle!: (result: Promise<PromptResponse>) => void;
+		const done = new Promise<PromptResponse>((resolve) => {
+			settle = resolve;
+		});
+		void done.catch(() => undefined);
+		const turn: PromptTurn = { reply: new AssistantReply(), steered: [], closed: false, done };
 		session.activeTurn = turn;
+		session.cancelled = false;
+		const result = this.executeTurn(session, turn, message);
+		settle(result);
 		try {
-			return await turn;
+			return await result;
 		} finally {
 			if (session.activeTurn === turn) {
 				session.activeTurn = undefined;
@@ -1128,143 +1346,197 @@ export class CursorAcpAgent implements Agent {
 		}
 	}
 
-	/** Returns the turn result when the running turn accepted the text, else `undefined`. */
-	private async steerActiveTurn(
+	private async executeTurn(
 		session: SessionState,
-		promptText: string,
-		promptImages: RunPromptOptions["images"],
-	): Promise<PromptResponse | undefined> {
-		const turn = session.activeTurn;
-		if (!turn || !(await this.injectIntoActiveTurn(session, promptText, promptImages))) {
-			return undefined;
+		turn: PromptTurn,
+		message: UserMessage,
+	): Promise<PromptResponse> {
+		try {
+			const cursorMessage = await this.runSlashCommand(session, message);
+			let stopReason: PromptResponse["stopReason"] = "end_turn";
+			let usage: Usage | undefined;
+			if (cursorMessage) {
+				await this.requireLogin();
+				await this.recordUserText(session, message);
+				({ stopReason, usage } = await this.runWithApproval(session, turn, cursorMessage));
+			}
+			for (
+				let followUp = this.takeFollowUp(turn);
+				followUp && !session.cancelled && stopReason !== "cancelled";
+				followUp = this.takeFollowUp(turn)
+			) {
+				const result = await this.runWithApproval(session, turn, followUp);
+				stopReason = result.stopReason;
+				usage = addAcpUsage(usage, result.usage);
+			}
+			return promptResponse(session.cancelled ? "cancelled" : stopReason, usage);
+		} finally {
+			// Before the first wait: after the last follow-up check, nothing can join the turn.
+			turn.closed = true;
+			await this.recordReplyPart(session, turn);
 		}
-		const result = await turn;
-		return { stopReason: result.stopReason };
 	}
 
-	/** Adds the text to the running Cursor run. Returns `false` when the run did not take it. */
-	private async injectIntoActiveTurn(
-		session: SessionState,
-		promptText: string,
-		promptImages: RunPromptOptions["images"],
-	): Promise<boolean> {
-		const steer = session.activeRun?.steer;
-		if (!session.activeTurn || !steer || promptImages?.length) {
-			return false;
-		}
-
-		try {
-			if ((await steer(promptText)) !== "complete_delivered") {
-				return false;
-			}
-		} catch (error) {
-			this.logger.warn?.("[cursor-acp] Steering failed; queueing the prompt", error);
-			return false;
-		}
-
-		await recordUserMessage(session.cwd, session.sessionId, promptText);
-		await this.emitNotice(session, "info", "Message added to the running turn");
-		return true;
+	private async recordUserText(session: SessionState, message: UserMessage): Promise<void> {
+		await this.recordHistory(session, async () => {
+			await recordUserMessage(session.cwd, session.sessionId, message.historyText);
+		});
 	}
 
 	/**
-	 * Handles the `_session/steering` extension of JetBrains Air: a message sent during a turn.
-	 * When the message cannot join the running turn, the answer is "method not found",
-	 * because that is the answer for which Air queues the message for the next turn.
+	 * Runs an adapter command such as `/model` and answers it. Returns the message to send
+	 * to Cursor instead, with a custom command or skill expanded, or `undefined` when the
+	 * adapter answered.
 	 */
-	private async handleSteeringRequest(
-		method: string,
-		params: Record<string, unknown>,
-	): Promise<Record<string, unknown>> {
-		if (typeof params.sessionId !== "string" || !Array.isArray(params.prompt)) {
-			throw RequestError.invalidParams(undefined, "Steering needs a sessionId and a prompt");
-		}
-		const request = { sessionId: params.sessionId, prompt: params.prompt } as PromptRequest;
-		const session = this.requireSession(request.sessionId);
-		const promptText = promptToCursorText(request);
-		if (
-			isSteeringEnabled() &&
-			!parseLeadingSlashCommand(promptText).hasSlash &&
-			(await this.injectIntoActiveTurn(session, promptText, promptToCursorImages(request)))
-		) {
-			return { outcome: "injected" };
-		}
-		throw RequestError.methodNotFound(method);
-	}
-
-	private async runPromptTurn(
+	private async runSlashCommand(
 		session: SessionState,
-		promptText: string,
-		promptImages: RunPromptOptions["images"],
-	): Promise<PromptResponse> {
-		session.cancelled = false;
-		await recordUserMessage(session.cwd, session.sessionId, promptText);
-		// One ID for the whole reply, so that a retry continues the same message.
-		const messageId = randomUUID();
-		const firstAttempt = await this.runPromptAttemptWithRetries(
-			session,
-			promptText,
-			promptImages,
-			false,
-			messageId,
-		);
-
-		if (firstAttempt.stopReason === "cancelled" || session.cancelled) {
-			return { stopReason: "cancelled" };
+		message: UserMessage,
+	): Promise<UserMessage | undefined> {
+		const slash = parseLeadingSlashCommand(message.text);
+		if (!slash.hasSlash || this.hasNativeSlashCommand(session, slash.command)) {
+			return message;
 		}
 
-		if (
-			firstAttempt.stopReason === "end_turn" &&
-			(session.modeId === "default" || session.modeId === "auto-review") &&
-			firstAttempt.rejectedToolCalls.length > 0
-		) {
-			await this.emitNotice(
-				session,
-				"warning",
-				"Auto-review stopped a tool call",
-				firstAttempt.rejectedToolCalls[0]!.title,
-			);
-			const approved = await this.requestPermissionToRetry(
-				session.sessionId,
-				firstAttempt.rejectedToolCalls[0]!,
-			);
-
-			if (session.cancelled) {
-				return { stopReason: "cancelled" };
-			}
-
-			if (approved === "allow_always") {
-				this.setSessionModeState(session, "yolo");
+		const handled = await handleSlashCommand(slash.command, slash.args, {
+			session,
+			auth: this.auth,
+			listModels: async () => await this.runner.listModels(),
+			availableCommands: this.availableCommandsForSession(session),
+			onModeChanged: async (modeId) => {
+				await this.applySessionMode(session, modeId);
+			},
+			onModelChanged: async (modelId) => {
+				session.modelId = modelId;
+				session.configuredModelId = modelId;
+				this.syncModelParameters(session);
+				await this.applyNativeModelIfConnected(session);
 				await this.persistSessionMeta(session);
-				await this.client.sessionUpdate({
-					sessionId: session.sessionId,
-					update: {
-						sessionUpdate: "current_mode_update",
-						currentModeId: session.modeId,
-					},
-				});
-			}
+			},
+			onLoginChanged: () => {
+				this.loggedInUntil = 0;
+			},
+		});
+		if (!handled.handled) {
+			return this.withExpandedSlashCommand(session, message);
+		}
 
-			if (approved === "allow_once" || approved === "allow_always") {
-				const retry = await this.runPromptAttemptWithRetries(
-					session,
-					promptText,
-					promptImages,
-					true,
+		await this.recordUserText(session, message);
+		if (handled.responseText && !session.cancelled) {
+			const messageId = randomUUID();
+			await this.client.sessionUpdate({
+				sessionId: session.sessionId,
+				update: {
+					sessionUpdate: "agent_message_chunk",
+					content: {
+						type: "text",
+						text: handled.responseText,
+					},
+					messageId,
+				},
+			});
+			await this.recordHistory(session, async () => {
+				await recordAssistantMessage(
+					session.cwd,
+					session.sessionId,
+					handled.responseText!,
 					messageId,
 				);
-				return promptResponse(
-					retry.stopReason,
-					addAcpUsage(firstAttempt.usage, retry.usage),
-				);
-			}
+			});
+		}
+		return undefined;
+	}
+
+	/**
+	 * Runs one message. When Auto-review stopped a tool call, the client is asked for
+	 * approval, and an approved message runs again without Auto-review.
+	 */
+	private async runWithApproval(
+		session: SessionState,
+		turn: PromptTurn,
+		message: UserMessage,
+	): Promise<{ stopReason: PromptResponse["stopReason"]; usage?: Usage }> {
+		await this.requireLogin();
+		const first = await this.runPromptAttemptWithRetries(session, turn, message, false);
+		if (first.stopReason === "cancelled" || session.cancelled) {
+			return { stopReason: "cancelled", usage: first.usage };
 		}
 
-		return promptResponse(firstAttempt.stopReason, firstAttempt.usage);
+		const rejected = first.rejectedToolCalls[0];
+		if (
+			first.stopReason !== "end_turn" ||
+			!rejected ||
+			(session.modeId !== "default" && session.modeId !== "auto-review")
+		) {
+			return first;
+		}
+
+		await this.emitNotice(
+			session,
+			"warning",
+			"Auto-review stopped a tool call",
+			rejected.title,
+		);
+		const approved = await this.requestPermissionToRetry(session.sessionId, rejected);
+		if (session.cancelled) {
+			return { stopReason: "cancelled", usage: first.usage };
+		}
+		if (approved === "reject") {
+			return first;
+		}
+		if (approved === "allow_always") {
+			this.setSessionModeState(session, "yolo");
+			await this.persistSessionMeta(session);
+			await this.client.sessionUpdate({
+				sessionId: session.sessionId,
+				update: {
+					sessionUpdate: "current_mode_update",
+					currentModeId: session.modeId,
+				},
+			});
+		}
+
+		const retry = await this.runPromptAttemptWithRetries(session, turn, message, true);
+		return { stopReason: retry.stopReason, usage: addAcpUsage(first.usage, retry.usage) };
+	}
+
+	/** Writes to the session history in call order. */
+	private async recordHistory(session: SessionState, write: () => Promise<void>): Promise<void> {
+		const result = (session.historyWrites ?? Promise.resolve()).then(write);
+		session.historyWrites = result.catch(() => undefined);
+		await result;
+	}
+
+	/** Saves the reply text that is not in the history yet, also when the turn failed. */
+	private async recordReplyPart(session: SessionState, turn: PromptTurn): Promise<void> {
+		const part = turn.reply.take();
+		if (!part?.text) {
+			return;
+		}
+		try {
+			await this.recordHistory(session, async () => {
+				await recordAssistantMessage(
+					session.cwd,
+					session.sessionId,
+					part.text,
+					part.messageIds,
+				);
+			});
+		} catch (error) {
+			this.logger.error(
+				"[cursor-acp] Unable to save the reply to the session history",
+				error,
+			);
+		}
 	}
 
 	async cancel(params: CancelNotification): Promise<void> {
-		const session = this.requireSession(params.sessionId);
+		const session = this.sessions[params.sessionId];
+		if (session) {
+			await this.cancelSession(session);
+		}
+	}
+
+	private async cancelSession(session: SessionState): Promise<void> {
 		session.cancelled = true;
 		session.cancelGeneration += 1;
 		session.retryWait?.abort();
@@ -1272,13 +1544,56 @@ export class CursorAcpAgent implements Agent {
 		await session.nativeClient?.cancel();
 	}
 
+	/** Cancels the turn of a session and waits a short time for it to end. */
+	private async stopSession(session: SessionState): Promise<void> {
+		const turn = session.activeTurn;
+		if (!turn) {
+			return;
+		}
+		await this.cancelSession(session);
+		await Promise.race([
+			turn.done.catch(() => undefined),
+			sleep(SHUTDOWN_TIMEOUT_MS, undefined, { ref: false }),
+		]);
+	}
+
+	/** Stops the session and frees its Cursor agent. A later resume or load restores it. */
+	async closeSession(params: CloseSessionRequest): Promise<CloseSessionResponse> {
+		const session = this.sessions[params.sessionId];
+		if (!session) {
+			return {};
+		}
+		delete this.sessions[params.sessionId];
+		await this.stopSession(session);
+		await session.nativeClient?.close();
+		if (session.backendSessionId) {
+			try {
+				await this.runner.closeChat?.(session.backendSessionId);
+			} catch (error) {
+				this.logger.warn?.("[cursor-acp] Unable to close the Cursor agent", error);
+			}
+		}
+		return {};
+	}
+
+	/** Cancels every running turn, so that saved agents do not keep a run that never ends. */
+	async dispose(): Promise<void> {
+		const sessions = Object.values(this.sessions);
+		await Promise.all(sessions.map(async (session) => await this.stopSession(session)));
+		await Promise.all(sessions.map(async (session) => await session.nativeClient?.close()));
+		await this.runner.dispose?.();
+	}
+
 	async unstable_setSessionModel(
 		params: LegacySetSessionModelRequest,
 	): Promise<LegacySetSessionModelResponse | void> {
 		const session = this.requireSession(params.sessionId);
 		return await this.withSessionConfigMutation(session, async () => {
-			if (session.activePrompt || session.activeRun) {
-				throw RequestError.invalidParams("Cannot change model during an active prompt");
+			if (isBusy(session)) {
+				throw RequestError.invalidParams(
+					undefined,
+					"Cannot change model during an active prompt",
+				);
 			}
 
 			session.modelId = normalizeModelId(params.modelId);
@@ -1301,6 +1616,7 @@ export class CursorAcpAgent implements Agent {
 				: params.value;
 		if (typeof value !== "string") {
 			throw RequestError.invalidParams(
+				undefined,
 				`Invalid value for config option ${params.configId}: ${String(params.value)}`,
 			);
 		}
@@ -1359,7 +1675,7 @@ export class CursorAcpAgent implements Agent {
 		const refresh = previous.then(async () => {
 			for (const delayMs of delaysMs) {
 				if (delayMs > 0) {
-					await sleep(delayMs);
+					await sleep(delayMs, undefined, { ref: false });
 				}
 				if (this.sessions[session.sessionId] !== session) {
 					return;
@@ -1408,15 +1724,18 @@ export class CursorAcpAgent implements Agent {
 		if (configId === "mode") {
 			const modeId = normalizeModeId(value);
 			if (!modeId) {
-				throw RequestError.invalidParams(`Invalid mode: ${value}`);
+				throw RequestError.invalidParams(undefined, `Invalid mode: ${value}`);
 			}
 			await this.applySessionMode(session, modeId);
 			return { configOptions: this.buildConfigOptions(session) };
 		}
 
 		if (configId === "model") {
-			if (session.activePrompt || session.activeRun) {
-				throw RequestError.invalidParams("Cannot change model during an active prompt");
+			if (isBusy(session)) {
+				throw RequestError.invalidParams(
+					undefined,
+					"Cannot change model during an active prompt",
+				);
 			}
 			session.modelId = normalizeModelId(value);
 			session.configuredModelId = session.modelId;
@@ -1427,21 +1746,28 @@ export class CursorAcpAgent implements Agent {
 		}
 
 		if (configId === FAST_PARAM_ID) {
-			if (session.activePrompt || session.activeRun) {
-				throw RequestError.invalidParams("Cannot change fast mode during an active prompt");
+			if (isBusy(session)) {
+				throw RequestError.invalidParams(
+					undefined,
+					"Cannot change fast mode during an active prompt",
+				);
 			}
 			const fastParameter = getFastParameterForModel(session.modelCatalog, session.modelId);
 			if (!fastParameter) {
 				throw RequestError.invalidParams(
+					undefined,
 					"Fast mode is not supported for the current model",
 				);
 			}
 			if (!fastParameter.values.some((option) => option.value === value)) {
-				throw RequestError.invalidParams(`Invalid fast mode: ${value}`);
+				throw RequestError.invalidParams(undefined, `Invalid fast mode: ${value}`);
 			}
 			const nextModelId = applyFastValue(session.modelCatalog, session.modelId, value);
 			if (!nextModelId) {
-				throw RequestError.invalidParams(`No model variant for fast mode: ${value}`);
+				throw RequestError.invalidParams(
+					undefined,
+					`No model variant for fast mode: ${value}`,
+				);
 			}
 			session.modelId = nextModelId;
 			session.configuredModelId = nextModelId;
@@ -1454,8 +1780,9 @@ export class CursorAcpAgent implements Agent {
 		}
 
 		if (configId === THINKING_PARAM_ID) {
-			if (session.activePrompt || session.activeRun) {
+			if (isBusy(session)) {
 				throw RequestError.invalidParams(
+					undefined,
 					"Cannot change thinking level during an active prompt",
 				);
 			}
@@ -1465,15 +1792,19 @@ export class CursorAcpAgent implements Agent {
 			);
 			if (!getThinkingParameterForModel(session.modelCatalog, session.modelId)) {
 				throw RequestError.invalidParams(
+					undefined,
 					"Thinking level is not supported for the current model",
 				);
 			}
 			if (!isValidThinkingLevel(parameterModel, value)) {
-				throw RequestError.invalidParams(`Invalid thinking level: ${value}`);
+				throw RequestError.invalidParams(undefined, `Invalid thinking level: ${value}`);
 			}
 			const nextModelId = applyThinkingValue(session.modelCatalog, session.modelId, value);
 			if (!nextModelId) {
-				throw RequestError.invalidParams(`No model variant for thinking level: ${value}`);
+				throw RequestError.invalidParams(
+					undefined,
+					`No model variant for thinking level: ${value}`,
+				);
 			}
 			session.modelId = nextModelId;
 			session.configuredModelId = nextModelId;
@@ -1486,8 +1817,9 @@ export class CursorAcpAgent implements Agent {
 		}
 
 		if (configId === CONTEXT_PARAM_ID) {
-			if (session.activePrompt || session.activeRun) {
+			if (isBusy(session)) {
 				throw RequestError.invalidParams(
+					undefined,
 					"Cannot change context window during an active prompt",
 				);
 			}
@@ -1497,15 +1829,19 @@ export class CursorAcpAgent implements Agent {
 			);
 			if (!getContextParameterForModel(session.modelCatalog, session.modelId)) {
 				throw RequestError.invalidParams(
+					undefined,
 					"Context window selection is not supported for the current model",
 				);
 			}
 			if (!isValidContextValue(parameterModel, value)) {
-				throw RequestError.invalidParams(`Invalid context window: ${value}`);
+				throw RequestError.invalidParams(undefined, `Invalid context window: ${value}`);
 			}
 			const nextModelId = applyContextValue(session.modelCatalog, session.modelId, value);
 			if (!nextModelId) {
-				throw RequestError.invalidParams(`No model variant for context window: ${value}`);
+				throw RequestError.invalidParams(
+					undefined,
+					`No model variant for context window: ${value}`,
+				);
 			}
 			session.modelId = nextModelId;
 			session.configuredModelId = nextModelId;
@@ -1517,7 +1853,7 @@ export class CursorAcpAgent implements Agent {
 			return { configOptions: this.buildConfigOptions(session) };
 		}
 
-		throw RequestError.invalidParams(`Unknown config option: ${configId}`);
+		throw RequestError.invalidParams(undefined, `Unknown config option: ${configId}`);
 	}
 
 	private async withSessionConfigMutation<T>(
@@ -1590,7 +1926,7 @@ export class CursorAcpAgent implements Agent {
 		const session = this.requireSession(params.sessionId);
 		const modeId = normalizeModeId(params.modeId);
 		if (!modeId) {
-			throw RequestError.invalidParams(`Invalid mode: ${params.modeId}`);
+			throw RequestError.invalidParams(undefined, `Invalid mode: ${params.modeId}`);
 		}
 
 		await this.applySessionMode(session, modeId);
@@ -1621,6 +1957,11 @@ export class CursorAcpAgent implements Agent {
 		costChatIds?: string[];
 		warmNativeBackend?: boolean;
 	}): Promise<ExtendedNewSessionResponse> {
+		const previous = this.sessions[params.sessionId];
+		if (previous) {
+			// The new state replaces the old one, so a turn of the old one would have no owner.
+			await this.stopSession(previous);
+		}
 		const modeId = params.preferredModeId ?? this.defaultModeId ?? DEFAULT_MODE_ID;
 		const configuredModelId = params.preferredModelId ?? this.defaultModelId;
 		const configuredThinkingLevel = params.preferredThinkingLevel ?? this.defaultThinkingLevel;
@@ -2077,14 +2418,7 @@ export class CursorAcpAgent implements Agent {
 		};
 	}
 
-	private hasConversationHistoryNotifications(notifications: SessionNotification[]): boolean {
-		return notifications.some(
-			(notification) =>
-				notification.update.sessionUpdate === "user_message_chunk" ||
-				notification.update.sessionUpdate === "agent_message_chunk",
-		);
-	}
-
+	/** Sends the stored history now, also while other session updates wait for a response. */
 	private async replayStoredSessionHistory(
 		session: SessionState,
 		filePath: string,
@@ -2093,7 +2427,7 @@ export class CursorAcpAgent implements Agent {
 			sessionId: session.sessionId,
 			filePath,
 			sendNotification: async (notification) => {
-				await this.emitOrQueueNotification(session, notification);
+				await this.client.sessionUpdate(notification);
 			},
 		});
 	}
@@ -2143,7 +2477,10 @@ export class CursorAcpAgent implements Agent {
 
 	private async restartBackend(session: SessionState): Promise<void> {
 		if (session.activePrompt) {
-			throw RequestError.invalidParams("Cannot restart backend during an active prompt");
+			throw RequestError.invalidParams(
+				undefined,
+				"Cannot restart backend during an active prompt",
+			);
 		}
 
 		session.nativeStartPromise = undefined;
@@ -2541,20 +2878,20 @@ export class CursorAcpAgent implements Agent {
 
 	private async runPromptAttempt(
 		session: SessionState,
+		turn: PromptTurn,
 		promptText: string,
 		images: RunPromptOptions["images"],
 		forceRetry: boolean,
-		messageId: string,
 	): Promise<PromptAttemptResult> {
 		const rejectedToolCalls: RejectedToolCall[] = [];
 		const toolUseCache: Record<string, CachedToolUse> = {};
 		const modeSettings = this.modeToRunnerOptions(session, forceRetry);
-		const assistantTextChunks: string[] = [];
 		let usage: Usage | undefined;
 		let toolsRan = false;
 
 		await this.ensureLegacyBackendSessionId(session);
 
+		turn.reply.endStep();
 		const run = this.runner.startPrompt({
 			workspace: session.cwd,
 			workspaceRoots: session.workspaceRoots,
@@ -2573,6 +2910,7 @@ export class CursorAcpAgent implements Agent {
 			onEvent: async (event) => {
 				if (event.type === "tool_call") {
 					toolsRan = true;
+					turn.reply.endStep();
 				}
 				// Any model output means the model received the history; a retry must not resend it.
 				if (event.type !== "system" && event.type !== "result") {
@@ -2605,10 +2943,13 @@ export class CursorAcpAgent implements Agent {
 					sessionId: session.sessionId,
 					toolUseCache,
 					logger: this.logger,
-					messageId,
+					terminalOutput: terminalOutputMode(this.clientCapabilities?._meta),
 				});
 
-				if (mapped.backendSessionId) {
+				if (
+					mapped.backendSessionId &&
+					mapped.backendSessionId !== session.backendSessionId
+				) {
 					session.backendSessionId = mapped.backendSessionId;
 					session.costChatIds.add(mapped.backendSessionId);
 					await this.persistSessionMeta(session);
@@ -2627,13 +2968,7 @@ export class CursorAcpAgent implements Agent {
 				}
 
 				for (const notification of mapped.notifications) {
-					if (
-						notification.update.sessionUpdate === "agent_message_chunk" &&
-						notification.update.content?.type === "text"
-					) {
-						assistantTextChunks.push(notification.update.content.text);
-					}
-					await this.client.sessionUpdate(notification);
+					await this.client.sessionUpdate(withReplyMessageId(notification, turn.reply));
 				}
 
 				if (this.clientCapabilities?.subagents != null) {
@@ -2647,75 +2982,53 @@ export class CursorAcpAgent implements Agent {
 
 		session.activeRun = run;
 
+		let completed: RunPromptResult;
 		try {
-			const completed = await run.completed;
-			session.activeRun = undefined;
-			await this.stopRunningSubagents(session);
-
-			if (session.cancelled) {
-				return {
-					stopReason: "cancelled",
-					rejectedToolCalls,
-				};
-			}
-
-			const resultEvent = completed.resultEvent;
-			if (!resultEvent) {
-				throw RequestError.internalError(undefined, "Cursor did not emit a result event");
-			}
-
-			const subtype = typeof resultEvent.subtype === "string" ? resultEvent.subtype : "";
-			const isError = resultEvent.is_error === true;
-			if (isError && subtype !== "transport_error" && rejectedToolCalls.length > 0) {
-				return { stopReason: "end_turn", rejectedToolCalls, usage };
-			}
-
-			if (subtype === "success" && !isError) {
-				session.historyPromptPrefix = undefined;
-				if (assistantTextChunks.length > 0) {
-					await recordAssistantMessage(
-						session.cwd,
-						session.sessionId,
-						assistantTextChunks.join(""),
-						messageId,
-					);
-				}
-				return {
-					stopReason: "end_turn",
-					rejectedToolCalls,
-					usage,
-				};
-			}
-
-			if (
-				subtype.includes("max_turn") ||
-				subtype.includes("max_budget") ||
-				subtype.includes("max_structured")
-			) {
-				return {
-					stopReason: "max_turn_requests",
-					rejectedToolCalls,
-					usage,
-				};
-			}
-
-			throw new CursorRunError(failureFromResultEvent(resultEvent), toolsRan);
+			completed = await run.completed;
 		} catch (error) {
-			session.activeRun = undefined;
-			await this.stopRunningSubagents(session);
+			await this.endRun(session, turn);
 			if (session.cancelled) {
-				return {
-					stopReason: "cancelled",
-					rejectedToolCalls,
-				};
+				return { stopReason: "cancelled", rejectedToolCalls, usage };
 			}
-
-			if (error instanceof RequestError || error instanceof CursorRunError) {
-				throw error;
-			}
-
 			throw new CursorRunError(failureFromThrown(error), toolsRan);
 		}
+		await this.endRun(session, turn);
+		if (session.cancelled) {
+			return { stopReason: "cancelled", rejectedToolCalls, usage };
+		}
+
+		const resultEvent = completed.resultEvent;
+		if (!resultEvent) {
+			throw RequestError.internalError(undefined, "Cursor did not emit a result event");
+		}
+
+		const subtype = typeof resultEvent.subtype === "string" ? resultEvent.subtype : "";
+		const isError = resultEvent.is_error === true;
+		if (isError && subtype !== "transport_error" && rejectedToolCalls.length > 0) {
+			return { stopReason: "end_turn", rejectedToolCalls, usage };
+		}
+
+		if (subtype === "success" && !isError) {
+			session.historyPromptPrefix = undefined;
+			return { stopReason: "end_turn", rejectedToolCalls, usage };
+		}
+
+		if (
+			subtype.includes("max_turn") ||
+			subtype.includes("max_budget") ||
+			subtype.includes("max_structured")
+		) {
+			return { stopReason: "max_turn_requests", rejectedToolCalls, usage };
+		}
+
+		throw new CursorRunError(failureFromResultEvent(resultEvent), toolsRan);
+	}
+
+	/** Clears the run of the session, after it has ended, and settles what depended on it. */
+	private async endRun(session: SessionState, turn: PromptTurn): Promise<void> {
+		session.activeRun = undefined;
+		await this.stopRunningSubagents(session);
+		await this.settlePendingSteers(turn);
 	}
 
 	/**
@@ -2724,21 +3037,20 @@ export class CursorAcpAgent implements Agent {
 	 */
 	private async runPromptAttemptWithRetries(
 		session: SessionState,
-		promptText: string,
-		images: RunPromptOptions["images"],
+		turn: PromptTurn,
+		message: UserMessage,
 		forceRetry: boolean,
-		messageId: string,
 	): Promise<PromptAttemptResult> {
 		let toolsRan = false;
 		for (let retries = 0; ; retries++) {
-			const attemptPrompt = toolsRan ? continuationPrompt(promptText) : promptText;
+			const attemptPrompt = toolsRan ? continuationPrompt(message.text) : message.text;
 			try {
 				return await this.runPromptAttempt(
 					session,
+					turn,
 					attemptPrompt,
-					images,
+					message.images,
 					forceRetry,
-					messageId,
 				);
 			} catch (error) {
 				if (!(error instanceof CursorRunError)) {
@@ -2807,6 +3119,9 @@ export class CursorAcpAgent implements Agent {
 		retries: number,
 	): Promise<RequestError> {
 		const { failure } = error;
+		if (failure.kind === "auth") {
+			this.loggedInUntil = 0;
+		}
 		const modelName =
 			findParameterModelInCatalog(session.modelCatalog, session.modelId)?.name ??
 			session.modelId ??
@@ -3148,7 +3463,7 @@ export class CursorAcpAgent implements Agent {
 	private requireSession(sessionId: string): SessionState {
 		const session = this.sessions[sessionId];
 		if (!session) {
-			throw RequestError.invalidParams("Session not found");
+			throw RequestError.invalidParams({ sessionId }, `Session not found: ${sessionId}`);
 		}
 
 		return session;

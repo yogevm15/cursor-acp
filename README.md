@@ -19,18 +19,21 @@ This is an `ai-assisted` personal project aimed at bringing Cursor's agent into 
 - **Smart Auto Review by default**: New sessions create local SDK agents with `local.autoReview: true`. Cursor's classifier runs approved calls and fails closed on the rest.
 - **ACP permission fallback**: A call stopped by Auto Review is surfaced to the client. “Allow once” retries that turn with Auto Review disabled; “Always allow” switches the session to Yolo.
 - **Correct SDK mode lifecycle**: Auto Review is an agent-level SDK option. Switching review policy closes and resumes the same SDK agent with the new policy; the SDK's unrelated crash-recovery `force` flag is never used as an approval bypass.
-- **Stable prompt lifecycle**: Standalone Cursor transport diagnostics fail the ACP turn instead of being treated as successful replies. Cancellation drains final SDK events and retires an unresponsive agent after a bounded wait.
+- **Stable prompt lifecycle**: Standalone Cursor transport diagnostics fail the ACP turn instead of being treated as successful replies. Cancellation drains final SDK events and retires an unresponsive agent after a bounded wait. When the client closes the connection or stops the adapter (SIGTERM or SIGINT), the adapter cancels the running turns before it exits, so the saved agents do not keep a run that never ends. If an earlier process was killed during a run, the next prompt of that session expires the old run and continues.
+- **Message order**: Each step of a reply gets its own ACP `messageId`. A step ends at a tool call, at a message sent into the running turn, and when a thought follows text. Clients that join chunks by `messageId`, such as JetBrains Air, then show the text and the tool calls in the order they happened.
 - **Automatic retry for temporary failures**: When Cursor rate-limits a run or the connection drops, the adapter retries once a second, up to 30 times, and sends a notice when it starts retrying. Cancel stops the wait. If tools already ran, the retry asks the model to check the current state and continue instead of resending the prompt. Usage-limit, sign-in, and conversation-length errors are not retried. Each of these errors says what happened and whether earlier edits were kept, and the raw SDK error (code, request id, model) is logged to stderr.
 - **Model parameters**: Canonical SDK model IDs, thinking/reasoning/effort levels, fast values, context window sizes, and variants flow into SDK model selections. The adapter keeps the catalog's original parameter ids.
+- **New models**: The SDK checks a model against a model list that it reads once per process. When Cursor adds a model after the adapter started, the adapter checks the model against the current list instead, so the new model works without a restart. Sessions that open within 30 s share one model list request.
 - **Context window and token usage**: Models with an SDK `context` parameter (for example `272k` / `1m`) get a **Context** selector. After each turn, the adapter returns the turn's token counts in the ACP prompt response (`usage`) and sends a `usage_update` with the tokens in context and the window size.
 - **Session cost**: After each turn, and when a session is resumed or loaded, the adapter reads the billed cost of each SDK agent of the session (`Agent.getUsage`) and sends the total in `usage_update.cost`. `amount` is the amount Cursor charged, in USD (0 for usage included in your plan). `_meta.rawCostUsd` is the undiscounted model token cost. Cursor reports cost some seconds after a turn, so the adapter reads it again 10 s and 30 s after the turn. If the model has no `context` parameter, the update has `size: 0` (window size unknown). Cursor makes this data available only on some accounts. On other accounts the SDK returns `feature_unavailable`, and the adapter sends no cost.
 - **MCP and images**: ACP-provided stdio/HTTP/SSE MCP servers and image chunks are forwarded to the SDK.
+- **Tool calls**: Each SDK tool gets a title and an ACP kind, for example `Grep "beta" in src` as a search or `Delete a.txt` as a delete. A file edit shows its diff, and search, list, and lint results show as text. Shell output goes to the client terminal view when the client advertises `_meta.terminal_output` (Zed) or `_meta.terminal_output_delta` (JetBrains Air), and else to a code block. A todo list becomes an ACP plan.
 - **Agent, Plan, and Ask**: Plan uses the SDK's `plan` send mode. Ask creates a no-tools SDK agent.
 
 ### Wrapper compatibility
 
-- **ACP session lifecycle**: Supports `new`, `resume`, and `fork` session operations
-- **Session persistence & history replay**: Stores visible history locally and replays it on resume, load, and fork. Resume and load continue the saved local SDK agent, so the model keeps the full earlier context. If that agent is not in the SDK store, the adapter starts a new agent and sends a notice.
+- **ACP session lifecycle**: Supports `new`, `load`, `resume`, `fork`, and `close` session operations. `session/close` cancels the running turn and frees the session's SDK agent; a later `session/resume` or `session/load` restores the session.
+- **Session persistence & history replay**: Stores the visible history locally: the user messages, including messages sent into a running turn, and the assistant replies, also the part of a reply before a cancel or an error. `session/load` replays this history before it answers, as the protocol requires. `session/resume` and `session/fork` do not replay it, because the client already has it. Resume and load continue the saved local SDK agent, so the model keeps the full earlier context. If that agent is not in the SDK store, the adapter starts a new agent and sends a notice.
 - **Session fork**: `session/fork` copies the source session's local SDK agent (its conversation checkpoint and record) to a new agent, and copies the visible history and the mode, model, and parameter settings. If the source is in a turn, the fork starts from the last finished turn. If the agent cannot be copied, the first prompt of the fork carries the visible history (the newest 100,000 characters) and the adapter sends a notice. The SDK has no fork API, so the copy uses the SDK's public `LocalAgentStore` interface.
 - **Session listing**: Lists past local sessions with optional cwd filtering and pagination
 - **Model listing and selection**: `/model` and ACP config options use the SDK catalog.
@@ -85,7 +88,7 @@ The same notice is linked from [`docs/breaking-changes.md`](docs/breaking-change
 | `/logout`  | Sign out of Cursor                               |
 | `/version` | Show adapter version, build time, and start time |
 
-Project and user slash commands/skills discovered by the adapter are added to the ACP command list. Skills are found in every `.cursor/skills` and `.agents/skills` directory in the workspace, including nested ones (hidden directories and `node_modules` are skipped). A skill nearer to the workspace root overrides a nested skill with the same name.
+Project and user slash commands/skills discovered by the adapter are added to the ACP command list. Skills are found in every `.cursor/skills` and `.agents/skills` directory in the workspace, including nested ones (hidden directories and `node_modules` are skipped). A skill nearer to the workspace root overrides a nested skill with the same name. Text after a skill command, as in `/deploy to staging`, goes to the model after the skill.
 
 ## Installation
 
@@ -219,9 +222,13 @@ The mode picker lists **Auto-review**, **Yolo**, **Ask**, and **Plan**. Model-sp
 
 ### Prompts during a running turn
 
-When you send a prompt while a turn is running, the adapter adds the text to the running turn (Cursor SDK steering). If the running turn cannot take the text, for example because the prompt has images, the prompt waits and runs as the next turn. `session/cancel` also cancels waiting prompts. Set `CURSOR_ACP_STEERING=0` to reject prompts during a running turn instead.
+When you send a prompt while a turn is running, the message joins that turn. The Cursor SDK delivers the text into the running Cursor run at the next model step (Cursor SDK steering). When the SDK cannot take the message, for example because it has images, the message gets a Cursor run of its own after the current run, in the same turn. An adapter command such as `/model` or `/mode` needs an idle session, so it waits and runs as the next turn. `session/cancel` also cancels waiting prompts. Set `CURSOR_ACP_STEERING=0` to reject prompts during a running turn instead.
 
-JetBrains Air does not send a second `session/prompt` during a turn. It uses its own extension instead. The adapter declares `agentInfo._meta.steering.supported` in the `initialize` response, so Air enables **Send now** for queued messages. Air then sends `_session/steering` with `{ sessionId, prompt }`. If the running turn takes the text, the adapter answers `{ "outcome": "injected" }`. If not (no running turn, a slash command, images, or a turn that waits for approval), the adapter answers "method not found", and Air sends the message as the next turn.
+JetBrains Air and JetBrains AI Assistant do not send a second `session/prompt` during a turn. They use the `_session/steering` extension instead:
+
+1. The adapter declares `_meta.steering.supported` at the top level of the `initialize` response. The clients then enable **Send now** for queued messages.
+2. The client sends `_session/steering` with `{ sessionId, prompt }`. While a turn runs, the adapter answers `{ "outcome": "injected" }` at once, and the message joins the turn as described above.
+3. Without a running turn, or for an adapter command, the adapter answers "method not found", and the client sends the message as the next turn. A client that sends `_meta.steering.idleBehavior: "promptRequired"` gets `{ "outcome": "promptRequired", "reason": "noRunningTurn" }` instead when no turn runs.
 
 ### Client capabilities
 
@@ -297,6 +304,7 @@ src/
 ├── index.ts              # CLI entry point
 ├── lib.ts                # Library exports
 ├── cursor-acp-agent.ts   # ACP lifecycle, persistence, and permissions
+├── assistant-reply.ts    # ACP message ids for each step of a reply
 ├── cursor-runner.ts      # Prompt execution interface
 ├── cursor-sdk-runner.ts  # Cursor SDK implementation
 ├── model-id.ts           # SDK model ids, thinking/reasoning/effort, fast, and context variants

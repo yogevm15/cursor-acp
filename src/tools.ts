@@ -21,14 +21,15 @@ export interface ShellToolPresentation {
 	cwd?: string;
 }
 
-export function markdownEscape(text: string): string {
+/** A Markdown code block with a fence longer than any fence in `text`. */
+export function markdownEscape(text: string, language = ""): string {
 	let fence = "```";
 	for (const [m] of text.matchAll(/^```+/gm)) {
 		while (m.length >= fence.length) {
 			fence += "`";
 		}
 	}
-	return `${fence}\n${text}${text.endsWith("\n") ? "" : "\n"}${fence}`;
+	return `${fence}${language}\n${text}${text.endsWith("\n") ? "" : "\n"}${fence}`;
 }
 
 export function extractCursorToolPayload(toolCall: unknown): CursorToolPayload | null {
@@ -60,6 +61,20 @@ export function extractCursorToolPayload(toolCall: unknown): CursorToolPayload |
 
 export function baseToolName(name: string): string {
 	return name.endsWith("ToolCall") ? name.slice(0, -"ToolCall".length) : name;
+}
+
+function stringArg(value: unknown): string | undefined {
+	return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
+}
+
+function stringArrayArg(value: unknown): string[] {
+	return Array.isArray(value)
+		? value.filter((item): item is string => typeof item === "string" && item.length > 0)
+		: [];
+}
+
+function quoted(text: string): string {
+	return `"${text.length > 80 ? `${text.slice(0, 77)}...` : text}"`;
 }
 
 function extractText(value: unknown): string | null {
@@ -145,12 +160,16 @@ function extractTextFromRecord(record: Record<string, unknown>): string | null {
 }
 
 function textContent(text: string): ToolCallContent[] {
+	const shown =
+		text.length > MAX_RESULT_TEXT_CHARS
+			? `${text.slice(0, MAX_RESULT_TEXT_CHARS)}\n... ${text.length - MAX_RESULT_TEXT_CHARS} more characters`
+			: text;
 	return [
 		{
 			type: "content",
 			content: {
 				type: "text",
-				text: markdownEscape(text),
+				text: markdownEscape(shown),
 			},
 		},
 	];
@@ -195,7 +214,7 @@ export function shellToolPresentation(
 ): ShellToolPresentation {
 	const command = typeof args.command === "string" ? args.command : "";
 	const description = typeof args.description === "string" ? args.description : "";
-	const cd = typeof args.cd === "string" && args.cd.length > 0 ? args.cd : undefined;
+	const cd = stringArg(args.workingDirectory) ?? stringArg(args.cd);
 
 	const content: ToolCallContent[] = [];
 	if (terminalId) {
@@ -272,6 +291,105 @@ export function toolInfoFromCursorToolCall(
 			};
 		}
 
+		case "readTodos":
+			return { kind: "think", title: "Read TODOs", content: [] };
+
+		case "grep": {
+			const pattern = stringArg(args.pattern);
+			const where = stringArg(args.path);
+			return {
+				kind: "search",
+				title: pattern ? `Grep ${quoted(pattern)}${where ? ` in ${where}` : ""}` : "Grep",
+				content: [],
+				...(where ? { locations: [{ path: where }] } : {}),
+			};
+		}
+
+		case "glob": {
+			const pattern = stringArg(args.globPattern) ?? stringArg(args.pattern);
+			const where = stringArg(args.targetDirectory);
+			return {
+				kind: "search",
+				title: pattern
+					? `Find ${quoted(pattern)}${where ? ` in ${where}` : ""}`
+					: "Find files",
+				content: [],
+				...(where ? { locations: [{ path: where }] } : {}),
+			};
+		}
+
+		case "ls": {
+			const where = stringArg(args.path);
+			return {
+				kind: "search",
+				title: where ? `List ${where}` : "List directory",
+				content: [],
+				...(where ? { locations: [{ path: where }] } : {}),
+			};
+		}
+
+		case "semSearch": {
+			const query = stringArg(args.query);
+			return {
+				kind: "search",
+				title: query ? `Search ${quoted(query)}` : "Search the codebase",
+				content: [],
+			};
+		}
+
+		case "delete": {
+			const path = stringArg(args.path);
+			return {
+				kind: "delete",
+				title: path ? `Delete ${path}` : "Delete",
+				content: [],
+				locations: path ? [{ path }] : [],
+			};
+		}
+
+		case "webSearch": {
+			const term = stringArg(args.searchTerm) ?? stringArg(args.query);
+			return {
+				kind: "fetch",
+				title: term ? `Search the web for ${quoted(term)}` : "Search the web",
+				content: [],
+			};
+		}
+
+		case "webFetch": {
+			const url = stringArg(args.url);
+			return { kind: "fetch", title: url ? `Fetch ${url}` : "Fetch", content: [] };
+		}
+
+		case "readLints": {
+			const paths = stringArrayArg(args.paths);
+			return {
+				kind: "read",
+				title: paths.length > 0 ? `Read lints of ${paths.join(", ")}` : "Read lints",
+				content: [],
+				locations: paths.map((path) => ({ path })),
+			};
+		}
+
+		case "mcp": {
+			const tool = stringArg(args.toolName) ?? stringArg(args.name);
+			const provider = stringArg(args.providerIdentifier);
+			return {
+				kind: "other",
+				title: tool ? (provider ? `${provider}: ${tool}` : tool) : "MCP tool",
+				content: [],
+			};
+		}
+
+		case "task":
+			return { kind: "think", title: stringArg(args.description) ?? "Subagent", content: [] };
+
+		case "generateImage":
+			return { kind: "other", title: "Generate image", content: [] };
+
+		case "applyAgentDiff":
+			return { kind: "edit", title: "Apply changes", content: [] };
+
 		default:
 			return {
 				kind: "other",
@@ -313,6 +431,10 @@ export function maybeDiffContentFromMutationResult(
 	}
 
 	if (diffString) {
+		const hunks = path ? diffContentFromUnifiedDiff(path, diffString) : [];
+		if (hunks.length > 0) {
+			return hunks;
+		}
 		return [
 			{
 				type: "content",
@@ -325,6 +447,48 @@ export function maybeDiffContentFromMutationResult(
 	}
 
 	return [];
+}
+
+/**
+ * ACP diff blocks for the hunks of a one-file unified diff, with the old and the new text
+ * of each hunk. A new file has no old text.
+ */
+export function diffContentFromUnifiedDiff(path: string, diff: string): ToolCallContent[] {
+	const lines = diff.split("\n");
+	const newFile = lines.some((line) => line === "--- /dev/null");
+	const blocks: ToolCallContent[] = [];
+	let hunk: { oldLines: string[]; newLines: string[] } | undefined;
+	const flush = () => {
+		if (hunk) {
+			blocks.push({
+				type: "diff",
+				path,
+				oldText: newFile ? null : hunk.oldLines.join("\n"),
+				newText: hunk.newLines.join("\n"),
+			});
+		}
+		hunk = undefined;
+	};
+	for (const [index, line] of lines.entries()) {
+		if (line.startsWith("@@")) {
+			flush();
+			hunk = { oldLines: [], newLines: [] };
+		} else if (line.startsWith("--- ") && lines[index + 1]?.startsWith("+++ ")) {
+			flush();
+		} else if (hunk && line.startsWith("-")) {
+			hunk.oldLines.push(line.slice(1));
+		} else if (hunk && line.startsWith("+")) {
+			hunk.newLines.push(line.slice(1));
+		} else if (hunk && line.startsWith(" ")) {
+			hunk.oldLines.push(line.slice(1));
+			hunk.newLines.push(line.slice(1));
+		} else if (hunk && line === "" && index < lines.length - 1) {
+			hunk.oldLines.push("");
+			hunk.newLines.push("");
+		}
+	}
+	flush();
+	return blocks;
 }
 
 /**
@@ -344,11 +508,13 @@ export function provisionalDiffContentFromFileToolArgs(
 
 	if (toolName === "write") {
 		const newText =
-			typeof args.contents === "string"
-				? args.contents
-				: typeof args.content === "string"
-					? args.content
-					: undefined;
+			typeof args.fileText === "string"
+				? args.fileText
+				: typeof args.contents === "string"
+					? args.contents
+					: typeof args.content === "string"
+						? args.content
+						: undefined;
 		if (newText === undefined) {
 			return [];
 		}
@@ -362,24 +528,156 @@ export function provisionalDiffContentFromFileToolArgs(
 	}
 
 	if (toolName === "edit") {
-		const oldText =
-			typeof args.old_string === "string"
-				? args.old_string
-				: typeof args.oldString === "string"
-					? args.oldString
-					: undefined;
-		const newText =
-			typeof args.new_string === "string"
-				? args.new_string
-				: typeof args.newString === "string"
-					? args.newString
-					: undefined;
+		if (Array.isArray(args.edits)) {
+			return args.edits.flatMap((edit): ToolCallContent[] =>
+				isObject(edit) &&
+				typeof edit.oldText === "string" &&
+				typeof edit.newText === "string"
+					? [{ type: "diff", path, oldText: edit.oldText, newText: edit.newText }]
+					: [],
+			);
+		}
+		const oldText = [args.oldText, args.old_string, args.oldString].find(
+			(value): value is string => typeof value === "string",
+		);
+		const newText = [args.newText, args.new_string, args.newString].find(
+			(value): value is string => typeof value === "string",
+		);
 		if (oldText !== undefined && newText !== undefined) {
 			return [{ type: "diff", path, oldText, newText }];
 		}
 	}
 
 	return [];
+}
+
+/** Keeps one tool result within a size that a client shows without delay. */
+const MAX_RESULT_TEXT_CHARS = 100_000;
+const MAX_RESULT_LINES = 500;
+
+function limitLines(lines: string[]): string {
+	return lines.length > MAX_RESULT_LINES
+		? [...lines.slice(0, MAX_RESULT_LINES), `... ${lines.length - MAX_RESULT_LINES} more`].join(
+				"\n",
+			)
+		: lines.join("\n");
+}
+
+function grepResultText(success: Record<string, unknown>): string | undefined {
+	if (!isObject(success.workspaceResults)) {
+		return undefined;
+	}
+	const lines: string[] = [];
+	for (const entry of Object.values(success.workspaceResults)) {
+		const output = isObject(entry) && isObject(entry.output) ? entry.output : undefined;
+		for (const match of Array.isArray(output?.matches) ? output.matches : []) {
+			if (isObject(match) && typeof match.file === "string") {
+				const lineNumber =
+					typeof match.lineNumber === "number" ? `:${match.lineNumber}` : "";
+				lines.push(
+					typeof match.line === "string"
+						? `${match.file}${lineNumber}: ${match.line}`
+						: match.file,
+				);
+			}
+		}
+		lines.push(...stringArrayArg(output?.files));
+		for (const count of Array.isArray(output?.counts) ? output.counts : []) {
+			if (isObject(count) && typeof count.file === "string") {
+				lines.push(`${count.file}: ${String(count.count)}`);
+			}
+		}
+	}
+	return lines.length > 0 ? limitLines(lines) : "No matches";
+}
+
+function lsTreeLines(node: unknown, depth: number, lines: string[]): void {
+	if (!isObject(node) || lines.length > MAX_RESULT_LINES) {
+		return;
+	}
+	const indent = "  ".repeat(depth);
+	for (const dir of Array.isArray(node.childrenDirs) ? node.childrenDirs : []) {
+		if (isObject(dir) && typeof dir.absPath === "string") {
+			lines.push(`${indent}${dir.absPath.split("/").filter(Boolean).pop() ?? dir.absPath}/`);
+			lsTreeLines(dir, depth + 1, lines);
+		}
+	}
+	for (const file of Array.isArray(node.childrenFiles) ? node.childrenFiles : []) {
+		if (isObject(file) && typeof file.name === "string") {
+			lines.push(`${indent}${file.name}`);
+		}
+	}
+}
+
+function lsResultText(success: Record<string, unknown>): string | undefined {
+	if (!isObject(success.directoryTreeRoot)) {
+		return undefined;
+	}
+	const lines: string[] = [];
+	lsTreeLines(success.directoryTreeRoot, 0, lines);
+	return lines.length > 0 ? limitLines(lines) : "Empty directory";
+}
+
+function lintResultText(success: Record<string, unknown>): string | undefined {
+	if (!Array.isArray(success.fileDiagnostics)) {
+		return undefined;
+	}
+	const lines: string[] = [];
+	for (const file of success.fileDiagnostics) {
+		if (!isObject(file) || typeof file.path !== "string") {
+			continue;
+		}
+		for (const diagnostic of Array.isArray(file.diagnostics) ? file.diagnostics : []) {
+			if (!isObject(diagnostic)) {
+				continue;
+			}
+			const range = isObject(diagnostic.range) ? diagnostic.range : undefined;
+			const start = isObject(range?.start) ? range.start : undefined;
+			const line = typeof start?.line === "number" ? `:${start.line + 1}` : "";
+			const severity =
+				typeof diagnostic.severity === "string" ? diagnostic.severity : "issue";
+			const message = typeof diagnostic.message === "string" ? diagnostic.message : "";
+			lines.push(`${file.path}${line}: ${severity}: ${message}`.trimEnd());
+		}
+	}
+	return lines.length > 0 ? limitLines(lines) : "No lint errors";
+}
+
+function mcpResultText(success: Record<string, unknown>): string | undefined {
+	if (!Array.isArray(success.content)) {
+		return undefined;
+	}
+	const texts = success.content.flatMap((item) =>
+		isObject(item) && isObject(item.text) && typeof item.text.text === "string"
+			? [item.text.text]
+			: [],
+	);
+	return texts.length > 0 ? texts.join("\n\n") : undefined;
+}
+
+/** Readable text for the result of a tool that returns structured data. */
+function structuredResultText(
+	toolName: string,
+	success: Record<string, unknown>,
+): string | undefined {
+	switch (toolName) {
+		case "grep":
+			return grepResultText(success);
+		case "glob": {
+			const files = stringArrayArg(success.files);
+			return files.length > 0 ? limitLines(files) : "No files";
+		}
+		case "ls":
+			return lsResultText(success);
+		case "readLints":
+			return lintResultText(success);
+		case "semSearch":
+			return typeof success.results === "string" ? success.results : undefined;
+		case "mcp":
+			return mcpResultText(success);
+		default:
+			return undefined;
+	}
 }
 
 function genericResultContent(result: Record<string, unknown> | undefined): ToolCallContent[] {
@@ -425,15 +723,7 @@ function genericResultContent(result: Record<string, unknown> | undefined): Tool
 		return textContent(topLevelText);
 	}
 
-	return [
-		{
-			type: "content",
-			content: {
-				type: "text",
-				text: markdownEscape(JSON.stringify(result, null, 2)),
-			},
-		},
-	];
+	return textContent(JSON.stringify(result, null, 2));
 }
 
 export function toolUpdateFromCursorToolResult(
@@ -467,10 +757,23 @@ export function toolUpdateFromCursorToolResult(
 			};
 		}
 
-		default:
+		case "task":
+		case "updateTodos":
+		case "readTodos":
+			// The subagent messages and the plan update show these results.
+			return { content: isObject(result?.success) ? [] : genericResultContent(result) };
+
+		default: {
+			const structured = isObject(result?.success)
+				? structuredResultText(toolName, result.success)
+				: undefined;
 			return {
-				content: genericResultContent(result),
+				content:
+					structured !== undefined
+						? textContent(structured)
+						: genericResultContent(result),
 			};
+		}
 	}
 }
 
@@ -481,11 +784,18 @@ export function isRejectedToolResult(result: Record<string, unknown> | undefined
 	return isObject(result.rejected);
 }
 
+/** The plan from the todo list in the result, or in the arguments when the result has none. */
 export function planEntriesFromCursorTodos(
 	result: Record<string, unknown> | undefined,
+	args: Record<string, unknown> = {},
 ): PlanEntry[] {
 	const success = result && isObject(result.success) ? result.success : null;
-	const todos = success && Array.isArray(success.todos) ? success.todos : [];
+	const todos =
+		success && Array.isArray(success.todos)
+			? success.todos
+			: Array.isArray(args.todos)
+				? args.todos
+				: [];
 
 	return todos
 		.filter((todo): todo is Record<string, unknown> => isObject(todo))
@@ -500,9 +810,13 @@ function mapTodoStatus(status: string): "pending" | "in_progress" | "completed" 
 	switch (status) {
 		case "TODO_STATUS_COMPLETED":
 		case "completed":
+		// ACP plans have no cancelled state, and a cancelled task needs no more work.
+		case "TODO_STATUS_CANCELLED":
+		case "cancelled":
 			return "completed";
 		case "TODO_STATUS_IN_PROGRESS":
 		case "in_progress":
+		case "inProgress":
 			return "in_progress";
 		case "TODO_STATUS_PENDING":
 		case "pending":

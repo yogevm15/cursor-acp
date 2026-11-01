@@ -1,4 +1,5 @@
 import type { SessionNotification } from "@agentclientprotocol/sdk";
+import { randomUUID } from "node:crypto";
 import type { CursorStreamEvent } from "./cursor-runner.js";
 import {
 	baseToolName,
@@ -29,7 +30,6 @@ export class SubagentTracker {
 	private readonly childByAgentId = new Map<string, string>();
 	/** Parent tool call ID to child session ID, for tasks that have not completed. */
 	private readonly running = new Map<string, string>();
-	private nextMessageNumber = 1;
 
 	constructor(private readonly parentSessionId: string) {}
 
@@ -167,7 +167,8 @@ export class SubagentTracker {
 		return { sessionId: this.parentSessionId, update };
 	}
 
+	/** Unique across adapter restarts too, because clients keep the IDs of a session. */
 	private messageId(): string {
-		return `${this.parentSessionId}:subagent-message:${this.nextMessageNumber++}`;
+		return `${this.parentSessionId}:subagent-message:${randomUUID()}`;
 	}
 }

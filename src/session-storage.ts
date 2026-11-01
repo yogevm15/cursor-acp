@@ -16,8 +16,10 @@ export interface SessionHistoryEntry {
 	timestamp: string;
 	sessionId: string;
 	cwd?: string;
-	/** The ACP `messageId` of an assistant reply; also the fork point that clients send. */
+	/** The ACP `messageId` of the last step of an assistant reply; replay sends this ID. */
 	messageId?: string;
+	/** The ACP `messageId` of each step of an assistant reply. A client forks at any of them. */
+	messageIds?: string[];
 	message: {
 		role: "user" | "assistant";
 		content: string | unknown[];
@@ -227,20 +229,23 @@ export async function recordUserMessage(
 }
 
 /**
- * Record an assistant message to the session history.
+ * Record an assistant message to the session history. `messageIds` are the ACP message IDs
+ * that streamed the message, oldest first.
  */
 export async function recordAssistantMessage(
 	cwd: string,
 	sessionId: string,
 	content: string | unknown[],
-	messageId?: string,
+	messageIds?: string | readonly string[],
 ): Promise<void> {
+	const ids = typeof messageIds === "string" ? [messageIds] : [...(messageIds ?? [])];
 	const entry: SessionHistoryEntry = {
 		type: "assistant",
 		timestamp: new Date().toISOString(),
 		sessionId,
 		cwd,
-		...(messageId ? { messageId } : {}),
+		...(ids.length > 0 ? { messageId: ids[ids.length - 1] } : {}),
+		...(ids.length > 1 ? { messageIds: ids } : {}),
 		message: {
 			role: "assistant",
 			content,
@@ -472,8 +477,10 @@ interface StoredHistoryMessage {
 	entry: SessionHistoryEntry;
 	role: "user" | "assistant";
 	text: string;
-	/** Set for assistant messages. */
+	/** Set for assistant messages: the ID that replay sends. */
 	messageId?: string;
+	/** Set for assistant messages: every ID that a client can fork at, `messageId` included. */
+	messageIds?: string[];
 }
 
 /**
@@ -548,7 +555,11 @@ function parseHistoryMessage(
 		typeof entry.messageId === "string" && entry.messageId
 			? entry.messageId
 			: `history-${index}`;
-	return { entry, role, text, messageId };
+	const stepIds = Array.isArray(entry.messageIds)
+		? entry.messageIds.filter((id): id is string => typeof id === "string" && id.length > 0)
+		: [];
+	const messageIds = stepIds.includes(messageId) ? stepIds : [...stepIds, messageId];
+	return { entry, role, text, messageId, messageIds };
 }
 
 async function readHistoryMessages(
@@ -606,9 +617,10 @@ export async function replaySessionHistory(options: ReplayOptions): Promise<void
 }
 
 /**
- * Finds the assistant message where a fork ends. Returns the number of history messages
- * up to and including it, and whether it is the last message, or `undefined` when the
- * history has no assistant message with this ID.
+ * Finds the assistant message where a fork ends; `messageId` can be the ID of any step of
+ * that message. Returns the number of history messages up to and including it, and whether
+ * it is the last message, or `undefined` when the history has no assistant message with
+ * this ID.
  */
 export async function findHistoryForkPoint(
 	filePath: string,
@@ -617,7 +629,7 @@ export async function findHistoryForkPoint(
 ): Promise<{ messageCount: number; latest: boolean } | undefined> {
 	const messages = await readHistoryMessages(filePath, sessionId);
 	for (let index = messages.length - 1; index >= 0; index--) {
-		if (messages[index]!.messageId === messageId) {
+		if (messages[index]!.messageIds?.includes(messageId)) {
 			return { messageCount: index + 1, latest: index === messages.length - 1 };
 		}
 	}
@@ -639,12 +651,13 @@ export async function copySessionHistory(options: {
 	const messages = await readHistoryMessages(options.sourceFilePath, options.sourceSessionId);
 	await ensureSessionDir(options.cwd);
 	const lines = messages.slice(0, options.messageCount).map(
-		({ entry, messageId }) =>
+		({ entry, messageId, messageIds }) =>
 			JSON.stringify({
 				...entry,
 				sessionId: options.sessionId,
 				cwd: options.cwd,
 				...(messageId ? { messageId } : {}),
+				...(messageIds && messageIds.length > 1 ? { messageIds } : {}),
 			}) + "\n",
 	);
 	await fs.promises.writeFile(sessionFilePath(options.cwd, options.sessionId), lines.join(""), {

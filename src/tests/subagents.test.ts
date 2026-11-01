@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import type { CursorStreamEvent } from "../cursor-runner.js";
 import { SubagentTracker } from "../subagents.js";
 
+const SUBAGENT_MESSAGE_ID = /^parent:subagent-message:[0-9a-f-]{36}$/;
+
 function taskStarted(callId: string, args: Record<string, unknown>): CursorStreamEvent {
 	return {
 		type: "tool_call",
@@ -49,7 +51,7 @@ describe("SubagentTracker", () => {
 				sessionId: "parent",
 				update: {
 					sessionUpdate: "session_message",
-					messageId: "parent:subagent-message:1",
+					messageId: expect.stringMatching(SUBAGENT_MESSAGE_ID),
 					senderSessionId: "parent",
 					recipientSessionId: "parent:subagent:call-1",
 					content: [{ type: "text", text: "Find the failing test" }],
@@ -74,7 +76,7 @@ describe("SubagentTracker", () => {
 			},
 			{
 				sessionUpdate: "session_message",
-				messageId: "parent:subagent-message:1",
+				messageId: expect.stringMatching(SUBAGENT_MESSAGE_ID),
 				senderSessionId: "parent:subagent:call-1",
 				recipientSessionId: "parent",
 				content: [{ type: "text", text: "Done" }],

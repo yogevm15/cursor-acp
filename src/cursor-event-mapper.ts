@@ -1,4 +1,4 @@
-import { SessionNotification } from "@agentclientprotocol/sdk";
+import { SessionNotification, ToolCallContent } from "@agentclientprotocol/sdk";
 import type { CursorStreamEvent } from "./cursor-runner.js";
 import { Logger, isObject, sanitizeToolCallId } from "./utils.js";
 import {
@@ -7,6 +7,7 @@ import {
 	extractToolResultOutputText,
 	isRejectedToolResult,
 	baseToolName,
+	markdownEscape,
 	planEntriesFromCursorTodos,
 	provisionalDiffContentFromFileToolArgs,
 	shellToolPresentation,
@@ -25,12 +26,28 @@ export interface RejectedToolCall {
 	rawInput: Record<string, unknown>;
 }
 
+/**
+ * How the client shows shell output: `terminal` for clients with the `terminal_output`
+ * extension (Zed), `delta` for clients with `terminal_output_delta` (JetBrains Air), and
+ * `undefined` for a code block in the tool call content.
+ */
+export type TerminalOutputMode = "terminal" | "delta" | undefined;
+
+export function terminalOutputMode(clientMeta: unknown): TerminalOutputMode {
+	if (!isObject(clientMeta)) {
+		return undefined;
+	}
+	if (clientMeta.terminal_output_delta === true) {
+		return "delta";
+	}
+	return clientMeta.terminal_output === true ? "terminal" : undefined;
+}
+
 export interface MappingContext {
 	sessionId: string;
 	toolUseCache: Record<string, CachedToolUse>;
 	logger?: Logger;
-	/** The ACP `messageId` of the assistant reply. */
-	messageId?: string;
+	terminalOutput?: TerminalOutputMode;
 }
 
 export interface MappingResult {
@@ -92,6 +109,34 @@ function assistantTextChunks(event: CursorStreamEvent): string[] {
 
 function shellTerminalId(toolCallId: string): string {
 	return `cursor-shell-${toolCallId}`;
+}
+
+/** A `delta` client gets the output from the terminal output delta, so no content. */
+function shellResultContent(
+	toolCallId: string,
+	terminal: TerminalOutputMode,
+	outputText: string | null,
+): { content?: ToolCallContent[] } {
+	if (terminal === "terminal") {
+		return { content: [{ type: "terminal", terminalId: shellTerminalId(toolCallId) }] };
+	}
+	if (terminal === "delta") {
+		return {};
+	}
+	const output = outputText?.trimEnd();
+	return {
+		content: [
+			{
+				type: "content",
+				content: {
+					type: "text",
+					text: output
+						? markdownEscape(output, "console")
+						: "Command completed with no output.",
+				},
+			},
+		],
+	};
 }
 
 function shellExitMeta(
@@ -178,7 +223,6 @@ export function mapCursorEventToAcp(
 						type: "text",
 						text,
 					},
-					...(context.messageId ? { messageId: context.messageId } : {}),
 				},
 			});
 		}
@@ -203,8 +247,12 @@ export function mapCursorEventToAcp(
 
 			const shortToolName = baseToolName(payload.toolName);
 			const isShellTool = shortToolName === "shell";
+			const terminal = isShellTool ? context.terminalOutput : undefined;
 			const shellPresentation = isShellTool
-				? shellToolPresentation(payload.args, shellTerminalId(toolCallId))
+				? shellToolPresentation(
+						payload.args,
+						terminal === "terminal" ? shellTerminalId(toolCallId) : undefined,
+					)
 				: null;
 			const info = isShellTool
 				? {
@@ -228,7 +276,7 @@ export function mapCursorEventToAcp(
 						cursorCli: {
 							toolName: payload.toolName,
 						},
-						...(isShellTool
+						...(terminal
 							? {
 									terminal_info: {
 										terminal_id: shellTerminalId(toolCallId),
@@ -253,54 +301,64 @@ export function mapCursorEventToAcp(
 			};
 
 			const result = payload.result;
-			const isShellTool = cached.payload.toolName === "shellToolCall";
-			const infoUpdate = toolUpdateFromCursorToolResult(
-				cached.payload.toolName,
-				cached.payload.args,
-				result,
-				isShellTool ? shellTerminalId(toolCallId) : undefined,
-			);
+			const isShellTool = baseToolName(cached.payload.toolName) === "shell";
+			const terminal = isShellTool ? context.terminalOutput : undefined;
 			const status =
 				isRejectedToolResult(result) || (result && isObject(result.error))
 					? "failed"
 					: "completed";
 
 			const shellOutputText = isShellTool ? extractToolResultOutputText(result) : null;
-			const shellToolResponseText = isShellTool
-				? formatShellToolResponse(result, shellOutputText)
-				: null;
+			const shellToolResponseText =
+				terminal === "terminal" ? formatShellToolResponse(result, shellOutputText) : null;
+			const infoUpdate = isShellTool
+				? shellResultContent(toolCallId, terminal, shellOutputText)
+				: toolUpdateFromCursorToolResult(
+						cached.payload.toolName,
+						cached.payload.args,
+						result,
+					);
 
-			const isTodoUpdate = cached.payload.toolName === "updateTodosToolCall";
-			if (isShellTool) {
+			const isTodoUpdate = baseToolName(cached.payload.toolName) === "updateTodos";
+			if (terminal) {
+				const output = {
+					terminal_id: shellTerminalId(toolCallId),
+					data: shellOutputText ?? "",
+				};
 				notifications.push({
 					sessionId: context.sessionId,
 					update: {
 						sessionUpdate: "tool_call_update",
 						toolCallId,
-						_meta: {
-							terminal_output: {
-								terminal_id: shellTerminalId(toolCallId),
-								data: shellOutputText ?? "",
-							},
-						},
+						_meta:
+							terminal === "delta"
+								? { terminal_output_delta: output }
+								: { terminal_output: output },
 					},
 				});
 			}
+			// A client with terminal output deltas shows `rawOutput` as well, so it gets
+			// the raw result only when no other field shows the result.
+			const rawOutput = isShellTool
+				? terminal === "delta"
+					? undefined
+					: (shellOutputText ?? "Command completed with no output.")
+				: context.terminalOutput === "delta" && infoUpdate.content?.length
+					? undefined
+					: result;
 			notifications.push({
 				sessionId: context.sessionId,
 				update: {
 					sessionUpdate: "tool_call_update",
 					toolCallId,
 					status,
-					rawOutput: isShellTool
-						? (shellOutputText ?? "Command completed with no output.")
-						: result,
+					...(rawOutput !== undefined ? { rawOutput } : {}),
 					_meta: {
 						cursorCli: {
 							toolName: cached.payload.toolName,
 							rawResult: isShellTool ? result : undefined,
 						},
-						...(isShellTool
+						...(terminal
 							? {
 									terminal_exit: shellExitMeta(toolCallId, result),
 								}
@@ -324,7 +382,7 @@ export function mapCursorEventToAcp(
 			});
 
 			if (isTodoUpdate) {
-				const entries = planEntriesFromCursorTodos(result);
+				const entries = planEntriesFromCursorTodos(result, cached.payload.args);
 				notifications.push({
 					sessionId: context.sessionId,
 					update: {

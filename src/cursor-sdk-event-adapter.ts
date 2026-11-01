@@ -34,24 +34,44 @@ function containsApprovalDenial(value: unknown): boolean {
 	return false;
 }
 
+/** SDK tool results are `{ status: "success", value }` or `{ status: "error", error }`. */
+function unwrapSdkToolResult(result: unknown): { value: unknown; failed: boolean } | undefined {
+	if (!isObject(result) || typeof result.status !== "string") {
+		return undefined;
+	}
+	if (result.status === "success" && "value" in result) {
+		return { value: result.value, failed: false };
+	}
+	if (result.status === "error") {
+		return { value: "error" in result ? result.error : result, failed: true };
+	}
+	return undefined;
+}
+
+/** Converts a result to the `{ success | error | rejected }` shape of the tool mapping. */
 function normalizeToolResult(
 	result: unknown,
 	status: "running" | "completed" | "error",
 ): Record<string, unknown> | undefined {
-	if (result === undefined || result === null) {
-		return status === "error" ? { error: { message: "Tool call failed" } } : undefined;
+	const unwrapped = unwrapSdkToolResult(result);
+	const value = unwrapped ? unwrapped.value : result;
+	const failed = status === "error" || unwrapped?.failed === true;
+	if (value === undefined || value === null) {
+		return failed ? { error: { message: "Tool call failed" } } : undefined;
 	}
-	if (status === "error" && containsApprovalDenial(result)) {
-		return { rejected: isObject(result) ? result : { message: String(result) } };
+	if (failed && containsApprovalDenial(value)) {
+		return { rejected: isObject(value) ? value : { message: String(value) } };
 	}
-	if (!isObject(result)) {
-		const branch = status === "error" ? "error" : "success";
-		return { [branch]: { message: String(result) } };
+	if (!isObject(value)) {
+		return { [failed ? "error" : "success"]: { message: String(value) } };
 	}
-	if (isObject(result.success) || isObject(result.error) || isObject(result.rejected)) {
-		return result;
+	if (
+		!unwrapped &&
+		(isObject(value.success) || isObject(value.error) || isObject(value.rejected))
+	) {
+		return value;
 	}
-	return { [status === "error" ? "error" : "success"]: result };
+	return { [failed ? "error" : "success"]: value };
 }
 
 function buildToolCallPayload(message: Extract<SDKMessage, { type: "tool_call" }>) {

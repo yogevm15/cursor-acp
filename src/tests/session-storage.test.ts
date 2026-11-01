@@ -252,6 +252,37 @@ describe("session-storage", () => {
 				["2", "reply-2"],
 			]);
 		});
+
+		it("forks at any step of a reply and keeps the step ids in a copy", async () => {
+			const sourceCwd = "/Users/test/source";
+			const cwd = "/Users/test/fork";
+			const sourceFilePath = sessionFilePath(sourceCwd, "source");
+			await recordUserMessage(sourceCwd, "source", "One");
+			await recordAssistantMessage(sourceCwd, "source", "1", ["step-a", "step-b"]);
+			await recordUserMessage(sourceCwd, "source", "Two");
+			await recordAssistantMessage(sourceCwd, "source", "2", ["step-c"]);
+
+			for (const id of ["step-a", "step-b"]) {
+				expect(await findHistoryForkPoint(sourceFilePath, "source", id)).toEqual({
+					messageCount: 2,
+					latest: false,
+				});
+			}
+			expect(await findHistoryForkPoint(sourceFilePath, "source", "step-c")).toEqual({
+				messageCount: 4,
+				latest: true,
+			});
+
+			await copySessionHistory({
+				sourceFilePath,
+				sourceSessionId: "source",
+				cwd,
+				sessionId: "fork",
+			});
+			expect(
+				await findHistoryForkPoint(sessionFilePath(cwd, "fork"), "fork", "step-a"),
+			).toEqual({ messageCount: 2, latest: false });
+		});
 	});
 
 	describe("buildHistoryPromptPrefix", () => {

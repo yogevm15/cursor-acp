@@ -63,6 +63,8 @@ export interface SlashCommandContext {
 	availableCommands?: AvailableCommand[];
 	onModeChanged?: (modeId: SessionModeId) => Promise<void>;
 	onModelChanged?: (modelId: string) => Promise<void>;
+	/** Called after `/login` or `/logout`. */
+	onLoginChanged?: () => void;
 }
 
 export interface SlashCommandResult {
@@ -130,6 +132,12 @@ export function normalizeSlashCommandName(commandName: string): string {
 	const trimmed = commandName.trim().replace(/^\/+/, "");
 	const withoutMcpSuffix = trimmed.replace(/\s+\(MCP\)$/i, "");
 	return withoutMcpSuffix.replace(/^mcp:/i, "");
+}
+
+/** True for a command that the adapter answers itself, such as `/model`. */
+export function isBuiltInSlashCommand(commandName: string): boolean {
+	const normalized = normalizeSlashCommandName(commandName).toLowerCase();
+	return BUILTIN_SLASH_COMMANDS.some((command) => command.name === normalized);
 }
 
 export function availableSlashCommands(extraCommands: AvailableCommand[] = []): AvailableCommand[] {
@@ -363,9 +371,15 @@ export function resolveCustomSlashCommandPrompt(
 
 export function resolveSkillSlashCommandPrompt(
 	commandName: string,
+	args: string,
 	skills: CustomSkill[],
 ): string | null {
-	return resolveSkillPrompt(commandName, skills);
+	const template = resolveSkillPrompt(commandName, skills);
+	if (template === null) {
+		return null;
+	}
+	const trimmedArgs = args.trim();
+	return trimmedArgs ? `${template}\n\n${trimmedArgs}` : template;
 }
 
 export function builtInSlashCommandNames(): string[] {
@@ -443,6 +457,7 @@ export async function handleSlashCommand(
 			}
 
 			await context.auth.login();
+			context.onLoginChanged?.();
 			const statusAfter = await context.auth.status();
 			if (statusAfter.loggedIn) {
 				return {
@@ -458,6 +473,7 @@ export async function handleSlashCommand(
 
 		case "logout": {
 			await context.auth.logout();
+			context.onLoginChanged?.();
 			return { handled: true, responseText: "Logged out" };
 		}
 
