@@ -6,7 +6,7 @@ import type {
 	RequestPermissionRequest,
 	SessionNotification,
 	SetSessionModeResponse,
-} from "@agentclientprotocol/sdk";
+} from "@agentclientprotocol/sdk/unstable";
 import type {
 	ExtendedInitializeRequest,
 	ExtendedNewSessionRequest,

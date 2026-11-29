@@ -1,7 +1,7 @@
 import { execSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 export interface CursorCliAttribution {
 	attributeCommitsToAgent: boolean;
@@ -82,22 +82,24 @@ function findGitRoot(cwd: string): string | undefined {
 
 /** Collect `.cursor/cli.json` paths from git root through cwd (deeper wins). */
 export function collectProjectCliConfigPaths(cwd: string): string[] {
-	const gitRoot = findGitRoot(cwd) ?? cwd;
+	const resolvedCwd = resolve(cwd);
+	const resolvedRoot = resolve(findGitRoot(resolvedCwd) ?? resolvedCwd);
 	const paths: string[] = [];
-	let current = gitRoot;
+	let current = resolvedCwd;
 
 	while (true) {
 		paths.push(join(current, ".cursor", "cli.json"));
-		if (current === cwd) {
+		if (current === resolvedRoot) {
 			break;
 		}
-		const parent = join(current, "..");
+		const parent = dirname(current);
 		if (parent === current) {
 			break;
 		}
 		current = parent;
 	}
 
+	paths.reverse();
 	return [...new Set(paths.filter((path) => existsSync(path)))];
 }
 

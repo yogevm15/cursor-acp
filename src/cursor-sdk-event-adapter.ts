@@ -113,6 +113,14 @@ export function sdkMessageToCursorStreamEvent(message: SDKMessage): CursorStream
 					tool_call: buildToolCallPayload(message),
 				},
 			];
+		case "summary":
+			return [
+				{
+					type: "summary",
+					status: message.status,
+					...(message.fallback ? { fallback: true } : {}),
+				},
+			];
 		default:
 			return [];
 	}
@@ -121,8 +129,14 @@ export function sdkMessageToCursorStreamEvent(message: SDKMessage): CursorStream
 export function sdkUsageToCursorUsageEvent(
 	usage: TokenUsage,
 	modelCalls: number,
+	exactContextTokens?: number,
 ): CursorStreamEvent {
-	return { type: "usage", usage, model_calls: modelCalls };
+	return {
+		type: "usage",
+		usage,
+		model_calls: modelCalls,
+		...(exactContextTokens !== undefined ? { exact_context_tokens: exactContextTokens } : {}),
+	};
 }
 
 export function sdkRunResultToCursorResultEvent(args: {

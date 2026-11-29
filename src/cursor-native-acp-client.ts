@@ -1,8 +1,7 @@
 import {
 	AuthenticateRequest,
-	Client,
 	ClientCapabilities,
-	ClientSideConnection,
+	ClientConnection,
 	NewSessionRequest,
 	PromptRequest,
 	PromptResponse,
@@ -15,8 +14,10 @@ import {
 	SetSessionModeResponse,
 	WriteTextFileRequest,
 	WriteTextFileResponse,
+	client as createClientApp,
+	methods,
 	ndJsonStream,
-} from "@agentclientprotocol/sdk";
+} from "@agentclientprotocol/sdk/unstable";
 import { ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import { getAcpMaxMessageBytes, withLenientClientRequests } from "./acp-wire-compat.js";
 import { getDefaultCursorAgentCommand } from "./cursor-agent-command.js";
@@ -26,7 +27,7 @@ import type {
 	LegacySetSessionModelResponse,
 } from "./legacy-session-models.js";
 import { normalizeModelId } from "./model-id.js";
-import { nodeToWebReadable, nodeToWebWritable, Logger, stripAnsi } from "./utils.js";
+import { isObject, nodeToWebReadable, nodeToWebWritable, Logger, stripAnsi } from "./utils.js";
 
 export type NativeModeId = "agent" | "ask" | "plan";
 
@@ -69,66 +70,52 @@ export interface NativeSessionBackend {
 	setNativeModel(modelId: string): Promise<LegacySetSessionModelResponse | void>;
 }
 
-class NativeClientHandler implements Client {
-	constructor(
-		private readonly callbacks: NativeSessionCallbacks,
-		private readonly logger: Logger,
-	) {}
-
-	async requestPermission(params: RequestPermissionRequest): Promise<RequestPermissionResponse> {
-		return await this.callbacks.onRequestPermission(params);
-	}
-
-	async sessionUpdate(params: SessionNotification): Promise<void> {
-		await this.callbacks.onSessionUpdate(params);
-	}
-
-	async readTextFile(params: ReadTextFileRequest): Promise<ReadTextFileResponse> {
-		if (!this.callbacks.onReadTextFile) {
-			throw new Error("readTextFile is not available");
-		}
-
-		return await this.callbacks.onReadTextFile(params);
-	}
-
-	async writeTextFile(params: WriteTextFileRequest): Promise<WriteTextFileResponse> {
-		if (!this.callbacks.onWriteTextFile) {
-			throw new Error("writeTextFile is not available");
-		}
-
-		return await this.callbacks.onWriteTextFile(params);
-	}
-
-	async extMethod(
-		method: string,
-		params: Record<string, unknown>,
-	): Promise<Record<string, unknown>> {
-		if (this.callbacks.onExtMethod) {
-			return await this.callbacks.onExtMethod(method, params);
-		}
-
-		this.logger.warn?.("[cursor-acp] ignoring native ACP extension method", method, params);
-		return {};
-	}
-
-	async extNotification(method: string, params: Record<string, unknown>): Promise<void> {
-		if (this.callbacks.onExtNotification) {
-			await this.callbacks.onExtNotification(method, params);
-			return;
-		}
-
-		this.logger.warn?.(
-			"[cursor-acp] ignoring native ACP extension notification",
-			method,
-			params,
-		);
-	}
+function buildNativeClientApp(callbacks: NativeSessionCallbacks, logger: Logger) {
+	return createClientApp({ name: "cursor-acp-native-proxy" })
+		.onRequest(methods.client.session.requestPermission, ({ params }) =>
+			callbacks.onRequestPermission(params),
+		)
+		.onNotification(methods.client.session.update, async ({ params }) => {
+			await callbacks.onSessionUpdate(params);
+		})
+		.onRequest(methods.client.fs.readTextFile, async ({ params }) => {
+			if (!callbacks.onReadTextFile) {
+				throw new Error("readTextFile is not available");
+			}
+			return await callbacks.onReadTextFile(params);
+		})
+		.onRequest(methods.client.fs.writeTextFile, async ({ params }) => {
+			if (!callbacks.onWriteTextFile) {
+				throw new Error("writeTextFile is not available");
+			}
+			return await callbacks.onWriteTextFile(params);
+		})
+		.onRequest("*", async ({ method, params }) => {
+			const record = isObject(params) ? params : {};
+			if (callbacks.onExtMethod) {
+				return await callbacks.onExtMethod(method, record);
+			}
+			logger.warn?.("[cursor-acp] ignoring native ACP extension method", method, record);
+			return {};
+		})
+		.onNotification("*", async ({ method, params }) => {
+			const record = isObject(params) ? params : {};
+			if (callbacks.onExtNotification) {
+				await callbacks.onExtNotification(method, record);
+				return;
+			}
+			logger.warn?.(
+				"[cursor-acp] ignoring native ACP extension notification",
+				method,
+				record,
+			);
+		});
 }
 
 export class CursorNativeAcpClient implements NativeSessionBackend {
 	private child: ChildProcessWithoutNullStreams | null = null;
 	private closing = false;
-	private connection: ClientSideConnection | null = null;
+	private connection: ClientConnection | null = null;
 	private initPromise: Promise<void> | null = null;
 	private currentPrompt: Promise<PromptResponse> | null = null;
 
@@ -147,10 +134,10 @@ export class CursorNativeAcpClient implements NativeSessionBackend {
 		await this.ensureStarted();
 		const connection = this.requireConnection();
 
-		const response = await connection.newSession({
+		const response = (await connection.agent.request(methods.agent.session.new, {
 			cwd: this.options.cwd,
 			mcpServers: this.options.mcpServers ?? [],
-		});
+		})) as ExtendedNewSessionResponse;
 		this.nativeSessionId = response.sessionId;
 		return response;
 	}
@@ -159,11 +146,11 @@ export class CursorNativeAcpClient implements NativeSessionBackend {
 		await this.ensureStarted();
 		const connection = this.requireConnection();
 
-		const response = await connection.loadSession({
+		const response = (await connection.agent.request(methods.agent.session.load, {
 			sessionId: nativeSessionId,
 			cwd: this.options.cwd,
 			mcpServers: this.options.mcpServers ?? [],
-		});
+		})) as ExtendedLoadSessionResponse;
 		this.nativeSessionId = nativeSessionId;
 		return response;
 	}
@@ -183,11 +170,14 @@ export class CursorNativeAcpClient implements NativeSessionBackend {
 			prompt: [{ type: "text", text: promptText }],
 		};
 
-		this.currentPrompt = connection.prompt(request);
+		const promptPromise = connection.agent.request(methods.agent.session.prompt, request);
+		this.currentPrompt = promptPromise;
 		try {
-			return await this.currentPrompt;
+			return await promptPromise;
 		} finally {
-			this.currentPrompt = null;
+			if (this.currentPrompt === promptPromise) {
+				this.currentPrompt = null;
+			}
 		}
 	}
 
@@ -199,7 +189,7 @@ export class CursorNativeAcpClient implements NativeSessionBackend {
 			sessionId: this.requireNativeSessionId(),
 			modeId,
 		};
-		return await connection.setSessionMode(request);
+		return await connection.agent.request(methods.agent.session.setMode, request);
 	}
 
 	async setNativeModel(_modelId: string): Promise<LegacySetSessionModelResponse | void> {
@@ -213,7 +203,9 @@ export class CursorNativeAcpClient implements NativeSessionBackend {
 			return;
 		}
 
-		await this.requireConnection().cancel({ sessionId: this.nativeSessionId });
+		await this.requireConnection().agent.notify(methods.agent.session.cancel, {
+			sessionId: this.nativeSessionId,
+		});
 	}
 
 	async close(): Promise<void> {
@@ -296,10 +288,8 @@ export class CursorNativeAcpClient implements NativeSessionBackend {
 				maxMessageBytes: getAcpMaxMessageBytes(),
 			}),
 		);
-		const connection = new ClientSideConnection(
-			() => new NativeClientHandler(this.callbacks, this.options.logger ?? console),
-			stream,
-		);
+		const app = buildNativeClientApp(this.callbacks, this.options.logger ?? console);
+		const connection = app.connect(stream);
 		this.connection = connection;
 
 		child.once("error", (error) => {
@@ -324,7 +314,7 @@ export class CursorNativeAcpClient implements NativeSessionBackend {
 			);
 		});
 
-		await connection.initialize({
+		await connection.agent.request(methods.agent.initialize, {
 			protocolVersion: 1,
 			clientCapabilities: this.buildInnerClientCapabilities(this.options.clientCapabilities),
 			clientInfo: {
@@ -334,10 +324,10 @@ export class CursorNativeAcpClient implements NativeSessionBackend {
 		});
 
 		const authRequest: AuthenticateRequest = { methodId: "cursor_login" };
-		await connection.authenticate(authRequest);
+		await connection.agent.request(methods.agent.authenticate, authRequest);
 	}
 
-	private requireConnection(): ClientSideConnection {
+	private requireConnection(): ClientConnection {
 		if (!this.connection) {
 			throw new Error("Native ACP connection is not initialized");
 		}

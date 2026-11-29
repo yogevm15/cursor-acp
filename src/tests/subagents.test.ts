@@ -141,4 +141,55 @@ describe("SubagentTracker", () => {
 		]);
 		expect(tracker.hasRunningChildren).toBe(false);
 	});
+
+	it("streams live subagent text deltas via session_message_chunk without duplicating on finish", () => {
+		const tracker = new SubagentTracker("parent");
+		tracker.handleEvent(taskStarted("call-1", { description: "Explore" }));
+
+		const firstDelta = tracker.handleEvent({
+			type: "subagent_delta",
+			call_id: "call-1",
+			task_update: { type: "text-delta", text: "Hello " },
+		});
+		expect(firstDelta.map((n) => n.update.sessionUpdate)).toEqual([
+			"session_message",
+			"session_message_chunk",
+		]);
+		const messageId =
+			firstDelta[0]?.update.sessionUpdate === "session_message"
+				? firstDelta[0].update.messageId
+				: undefined;
+		expect(firstDelta[1]?.update).toEqual({
+			sessionUpdate: "session_message_chunk",
+			messageId,
+			content: { type: "text", text: "Hello " },
+		});
+
+		const secondDelta = tracker.handleEvent({
+			type: "subagent_delta",
+			call_id: "call-1",
+			task_update: { type: "text-delta", text: "world" },
+		});
+		expect(secondDelta).toEqual([
+			{
+				sessionId: "parent",
+				update: {
+					sessionUpdate: "session_message_chunk",
+					messageId,
+					content: { type: "text", text: "world" },
+				},
+			},
+		]);
+
+		const completed = tracker.handleEvent(
+			taskCompleted("call-1", { success: { agentId: "agent-9", text: "Hello world" } }),
+		);
+		expect(completed.map((n) => n.update)).toEqual([
+			{
+				sessionUpdate: "subagent_update",
+				sessionId: "parent:subagent:call-1",
+				state: { state: "idle", stopReason: "end_turn" },
+			},
+		]);
+	});
 });

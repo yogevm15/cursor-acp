@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ToolCallContent } from "@agentclientprotocol/sdk";
+import { ToolCallContent } from "@agentclientprotocol/sdk/unstable";
 import {
 	maybeDiffContentFromMutationResult,
 	shellToolPresentation,

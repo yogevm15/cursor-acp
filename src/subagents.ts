@@ -1,4 +1,4 @@
-import type { SessionNotification } from "@agentclientprotocol/sdk";
+import type { SessionNotification } from "@agentclientprotocol/sdk/unstable";
 import { randomUUID } from "node:crypto";
 import type { CursorStreamEvent } from "./cursor-runner.js";
 import {
@@ -30,6 +30,8 @@ export class SubagentTracker {
 	private readonly childByAgentId = new Map<string, string>();
 	/** Parent tool call ID to child session ID, for tasks that have not completed. */
 	private readonly running = new Map<string, string>();
+	/** Parent tool call ID to the streamed child reply `messageId`, when deltas arrived. */
+	private readonly streamedReplyIds = new Map<string, string>();
 
 	constructor(private readonly parentSessionId: string) {}
 
@@ -38,6 +40,9 @@ export class SubagentTracker {
 	}
 
 	handleEvent(event: CursorStreamEvent): SessionNotification[] {
+		if (event.type === "subagent_delta") {
+			return this.handleDelta(event);
+		}
 		if (event.type !== "tool_call") {
 			return [];
 		}
@@ -66,6 +71,45 @@ export class SubagentTracker {
 			this.stateUpdate(childSessionId, state),
 		);
 		this.running.clear();
+		this.streamedReplyIds.clear();
+		return notifications;
+	}
+
+	private handleDelta(event: CursorStreamEvent): SessionNotification[] {
+		const rawCallId = typeof event.call_id === "string" ? event.call_id : "";
+		if (!rawCallId || !isObject(event.task_update)) {
+			return [];
+		}
+		const toolCallId = sanitizeToolCallId(rawCallId);
+		const childSessionId = this.running.get(toolCallId);
+		if (!childSessionId) {
+			return [];
+		}
+		const update = event.task_update;
+		if (update.type !== "text-delta" || typeof update.text !== "string" || !update.text) {
+			return [];
+		}
+		const notifications: SessionNotification[] = [];
+		let messageId = this.streamedReplyIds.get(toolCallId);
+		if (!messageId) {
+			messageId = this.messageId();
+			this.streamedReplyIds.set(toolCallId, messageId);
+			notifications.push(
+				this.parentUpdate({
+					sessionUpdate: "session_message",
+					messageId,
+					senderSessionId: childSessionId,
+					recipientSessionId: this.parentSessionId,
+				}),
+			);
+		}
+		notifications.push(
+			this.parentUpdate({
+				sessionUpdate: "session_message_chunk",
+				messageId,
+				content: { type: "text", text: update.text },
+			}),
+		);
 		return notifications;
 	}
 
@@ -116,6 +160,7 @@ export class SubagentTracker {
 			return [];
 		}
 		this.running.delete(toolCallId);
+		const alreadyStreamed = this.streamedReplyIds.delete(toolCallId);
 
 		const success = result && isObject(result.success) ? result.success : undefined;
 		const agentId = nonEmptyString(success?.agentId);
@@ -141,7 +186,7 @@ export class SubagentTracker {
 		const notifications = [
 			this.stateUpdate(childSessionId, { state: "idle", stopReason: "end_turn" }),
 		];
-		if (outputText) {
+		if (outputText && !alreadyStreamed) {
 			notifications.push(
 				this.parentUpdate({
 					sessionUpdate: "session_message",

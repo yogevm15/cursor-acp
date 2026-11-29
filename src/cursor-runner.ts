@@ -1,10 +1,10 @@
-import type { McpServer } from "@agentclientprotocol/sdk";
+import type { McpServer } from "@agentclientprotocol/sdk/unstable";
 import type { SDKImage } from "@cursor/sdk";
 import type { CursorModelDescriptor } from "./slash-commands.js";
 
 type Environment = Record<string, string | undefined>;
 
-export type CursorPromptImage = Extract<SDKImage, { data: string }>;
+export type CursorPromptImage = SDKImage;
 
 export interface CursorStreamEvent {
 	type: string;
@@ -70,6 +70,25 @@ export interface ChatCost {
 	rawCostCents: number;
 }
 
+export interface SummarizeChatOptions {
+	backendSessionId: string;
+	workspace: string;
+	workspaceRoots?: string[];
+	modelId?: string;
+	modelCatalog?: CursorModelDescriptor[];
+	thinkingLevel?: string;
+	fastValue?: string;
+	contextValue?: string;
+	mcpServers?: McpServer[];
+	reviewPolicy?: "auto-review" | "run-everything";
+	onEvent?: (event: CursorStreamEvent) => Promise<void> | void;
+}
+
+export interface SummarizeChatResult {
+	summary?: string;
+	fallback?: boolean;
+}
+
 export interface CursorRunner {
 	listModels(): Promise<CursorModelDescriptor[]>;
 	createChat(): Promise<string>;
@@ -84,6 +103,10 @@ export interface CursorRunner {
 	 * report it. Runners without cost data omit this.
 	 */
 	getChatCost?(backendSessionId: string): Promise<ChatCost | undefined>;
+	/** Summarizes a backend chat's conversation to free context. */
+	summarizeChat?(options: SummarizeChatOptions): Promise<SummarizeChatResult>;
+	/** Deletes a persisted backend chat from the local store. */
+	deleteChat?(backendSessionId: string, workspace: string): Promise<void>;
 	/** Frees what the runner keeps open for a backend chat. The chat stays resumable. */
 	closeChat?(backendSessionId: string): Promise<void>;
 	/** Frees everything that the runner keeps open, before the process exits. */

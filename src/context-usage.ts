@@ -1,4 +1,4 @@
-import type { Usage } from "@agentclientprotocol/sdk";
+import type { Usage } from "@agentclientprotocol/sdk/unstable";
 import type { TokenUsage } from "@cursor/sdk";
 import type { CursorStreamEvent } from "./cursor-runner.js";
 import { isObject } from "./utils.js";
@@ -6,6 +6,8 @@ import { isObject } from "./utils.js";
 export interface TurnUsage {
 	usage: TokenUsage;
 	modelCalls: number;
+	/** Exact context tokens of the final model call when reported via `model-call-completed`. */
+	exactContextTokens?: number;
 }
 
 function isTokenCount(value: unknown): value is number {
@@ -28,6 +30,7 @@ export function turnUsageFromEvent(event: CursorStreamEvent): TurnUsage | undefi
 		return undefined;
 	}
 	const reasoningTokens = event.usage.reasoningTokens;
+	const exactContextTokens = event.exact_context_tokens;
 	return {
 		usage: {
 			inputTokens,
@@ -41,20 +44,32 @@ export function turnUsageFromEvent(event: CursorStreamEvent): TurnUsage | undefi
 			typeof event.model_calls === "number" && event.model_calls >= 1
 				? Math.floor(event.model_calls)
 				: 1,
+		...(isTokenCount(exactContextTokens) ? { exactContextTokens } : {}),
 	};
 }
 
+/** Reads exact per-model-call context tokens emitted on `model-call-completed` deltas. */
+export function modelCallContextTokensFromEvent(event: CursorStreamEvent): number | undefined {
+	if (event.type !== "model_call_usage" || !isTokenCount(event.context_tokens)) {
+		return undefined;
+	}
+	return event.context_tokens;
+}
+
 /**
- * Estimate the tokens in context after a turn.
+ * Determine the tokens in context after a turn.
  *
- * The SDK reports one sum over every model call in the turn, and `inputTokens` already
- * includes cached tokens. A single-call turn is exact. For multi-call turns, the prompt is
- * assumed to grow linearly from the previous turn's context to the last call.
+ * Uses the exact final model-call token count when available from SDK `model-call-completed`
+ * updates. Otherwise falls back to estimating the last call from the turn total, where
+ * `inputTokens` already includes cached tokens.
  */
 export function estimateContextTokens(
-	{ usage, modelCalls }: TurnUsage,
+	{ usage, modelCalls, exactContextTokens }: TurnUsage,
 	previousContextTokens?: number,
 ): number {
+	if (exactContextTokens !== undefined) {
+		return Math.round(exactContextTokens);
+	}
 	const calls = Math.max(1, modelCalls);
 	const averageInput = usage.inputTokens / calls;
 	const firstInput = previousContextTokens ?? averageInput;

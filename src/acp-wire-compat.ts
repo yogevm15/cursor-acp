@@ -1,4 +1,4 @@
-import type { AnyMessage, Stream } from "@agentclientprotocol/sdk";
+import type { AnyMessage, Stream } from "@agentclientprotocol/sdk/unstable";
 import { isObject } from "./utils.js";
 
 /** ACP SDK 1.9 closes the whole connection when one incoming line exceeds this limit. */

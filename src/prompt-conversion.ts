@@ -1,4 +1,4 @@
-import { PromptRequest } from "@agentclientprotocol/sdk";
+import { PromptRequest } from "@agentclientprotocol/sdk/unstable";
 import type { CursorPromptImage } from "./cursor-runner.js";
 
 function basenameFromUri(uri: string): string {
@@ -81,7 +81,16 @@ export function promptToCursorImages(prompt: PromptRequest): CursorPromptImage[]
 		if (chunk.type !== "image") {
 			return [];
 		}
-		return [{ data: chunk.data, mimeType: chunk.mimeType }];
+		if (typeof chunk.data === "string" && chunk.data.length > 0) {
+			return [{ data: chunk.data, mimeType: chunk.mimeType }];
+		}
+		if (
+			typeof chunk.uri === "string" &&
+			(chunk.uri.startsWith("https://") || chunk.uri.startsWith("http://"))
+		) {
+			return [{ url: chunk.uri }];
+		}
+		return [];
 	});
 }
 

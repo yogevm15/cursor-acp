@@ -1,4 +1,4 @@
-import { SessionNotification, ToolCallContent } from "@agentclientprotocol/sdk";
+import { SessionNotification, ToolCallContent } from "@agentclientprotocol/sdk/unstable";
 import type { CursorStreamEvent } from "./cursor-runner.js";
 import { Logger, isObject, sanitizeToolCallId } from "./utils.js";
 import {
@@ -48,6 +48,10 @@ export interface MappingContext {
 	toolUseCache: Record<string, CachedToolUse>;
 	logger?: Logger;
 	terminalOutput?: TerminalOutputMode;
+	/** Tool call IDs that already emitted live shell output deltas. */
+	streamedShellOutput?: Set<string>;
+	/** True when the client advertised `clientCapabilities.plan`. */
+	supportsPlanUpdate?: boolean;
 }
 
 export interface MappingResult {
@@ -229,6 +233,33 @@ export function mapCursorEventToAcp(
 		return { notifications };
 	}
 
+	if (event.type === "shell_output_delta") {
+		const rawCallId = typeof event.call_id === "string" ? event.call_id : "";
+		const content = typeof event.content === "string" ? event.content : "";
+		const terminal = context.terminalOutput;
+		if (!rawCallId || !content || !terminal) {
+			return { notifications };
+		}
+		const toolCallId = sanitizeToolCallId(rawCallId);
+		context.streamedShellOutput?.add(toolCallId);
+		const output = {
+			terminal_id: shellTerminalId(toolCallId),
+			data: content,
+		};
+		notifications.push({
+			sessionId: context.sessionId,
+			update: {
+				sessionUpdate: "tool_call_update",
+				toolCallId,
+				_meta:
+					terminal === "delta"
+						? { terminal_output_delta: output }
+						: { terminal_output: output },
+			},
+		});
+		return { notifications };
+	}
+
 	if (event.type === "tool_call") {
 		const rawCallId = typeof event.call_id === "string" ? event.call_id : "";
 		const toolCallId = sanitizeToolCallId(rawCallId || "tool-call");
@@ -320,7 +351,10 @@ export function mapCursorEventToAcp(
 					);
 
 			const isTodoUpdate = baseToolName(cached.payload.toolName) === "updateTodos";
-			if (terminal) {
+			const isCreatePlan = baseToolName(cached.payload.toolName) === "createPlan";
+			const alreadyStreamedShell = context.streamedShellOutput?.has(toolCallId) === true;
+			context.streamedShellOutput?.delete(toolCallId);
+			if (terminal && !alreadyStreamedShell) {
 				const output = {
 					terminal_id: shellTerminalId(toolCallId),
 					data: shellOutputText ?? "",
@@ -388,6 +422,26 @@ export function mapCursorEventToAcp(
 					update: {
 						sessionUpdate: "plan",
 						entries,
+					},
+				});
+			}
+
+			if (
+				isCreatePlan &&
+				context.supportsPlanUpdate &&
+				status === "completed" &&
+				typeof cached.payload.args.plan === "string" &&
+				cached.payload.args.plan.trim().length > 0
+			) {
+				notifications.push({
+					sessionId: context.sessionId,
+					update: {
+						sessionUpdate: "plan_update",
+						plan: {
+							type: "markdown",
+							planId: toolCallId,
+							content: cached.payload.args.plan,
+						},
 					},
 				});
 			}

@@ -1,4 +1,9 @@
-import { PlanEntry, ToolCallContent, ToolCallLocation, ToolKind } from "@agentclientprotocol/sdk";
+import {
+	PlanEntry,
+	ToolCallContent,
+	ToolCallLocation,
+	ToolKind,
+} from "@agentclientprotocol/sdk/unstable";
 import { isObject } from "./utils.js";
 
 export interface CursorToolPayload {
@@ -384,6 +389,9 @@ export function toolInfoFromCursorToolCall(
 		case "task":
 			return { kind: "think", title: stringArg(args.description) ?? "Subagent", content: [] };
 
+		case "createPlan":
+			return { kind: "think", title: "Create plan", content: [] };
+
 		case "generateImage":
 			return { kind: "other", title: "Generate image", content: [] };
 
@@ -755,6 +763,16 @@ export function toolUpdateFromCursorToolResult(
 				content,
 				locations: path ? [{ path }] : undefined,
 			};
+		}
+
+		case "createPlan": {
+			const planText = typeof args.plan === "string" ? args.plan : undefined;
+			if (isObject(result?.success) && planText) {
+				return {
+					content: [{ type: "content", content: { type: "text", text: planText } }],
+				};
+			}
+			return { content: genericResultContent(result) };
 		}
 
 		case "task":

@@ -25,13 +25,52 @@ export function nodeToWebWritable(nodeStream: Writable): WritableStream<Uint8Arr
 }
 
 export function nodeToWebReadable(nodeStream: Readable): ReadableStream<Uint8Array> {
+	let closed = false;
+	let onData: ((chunk: Buffer) => void) | undefined;
+	let onEnd: (() => void) | undefined;
+	let onError: ((err: Error) => void) | undefined;
+	const detach = () => {
+		if (onData) nodeStream.off("data", onData);
+		if (onEnd) nodeStream.off("end", onEnd);
+		if (onError) nodeStream.off("error", onError);
+	};
+
 	return new ReadableStream<Uint8Array>({
 		start(controller) {
-			nodeStream.on("data", (chunk: Buffer) => {
-				controller.enqueue(new Uint8Array(chunk));
-			});
-			nodeStream.on("end", () => controller.close());
-			nodeStream.on("error", (err) => controller.error(err));
+			onData = (chunk: Buffer) => {
+				if (closed) {
+					return;
+				}
+				try {
+					controller.enqueue(new Uint8Array(chunk));
+				} catch {
+					closed = true;
+					detach();
+				}
+			};
+			onEnd = () => {
+				if (closed) {
+					return;
+				}
+				closed = true;
+				detach();
+				controller.close();
+			};
+			onError = (err: Error) => {
+				if (closed) {
+					return;
+				}
+				closed = true;
+				detach();
+				controller.error(err);
+			};
+			nodeStream.on("data", onData);
+			nodeStream.on("end", onEnd);
+			nodeStream.on("error", onError);
+		},
+		cancel() {
+			closed = true;
+			detach();
 		},
 	});
 }

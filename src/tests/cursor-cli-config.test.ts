@@ -92,4 +92,20 @@ describe("cursor-cli-config", () => {
 		).toBe(true);
 		expect(shellCommandHasCommitAttribution('git commit -m "feat: test"')).toBe(false);
 	});
+
+	it("collects project cli.json paths from git root down to nested cwd", async () => {
+		const { execSync } = await import("node:child_process");
+		const root = mkdtempSync(join(tmpdir(), "cursor-cli-nested-"));
+		const nested = join(root, "packages", "app");
+		mkdirSync(join(root, ".cursor"), { recursive: true });
+		mkdirSync(join(nested, ".cursor"), { recursive: true });
+		execSync("git init -q", { cwd: root });
+		writeFileSync(join(root, ".cursor", "cli.json"), "{}");
+		writeFileSync(join(nested, ".cursor", "cli.json"), "{}");
+
+		expect(collectProjectCliConfigPaths(nested)).toEqual([
+			join(root, ".cursor", "cli.json"),
+			join(nested, ".cursor", "cli.json"),
+		]);
+	});
 });

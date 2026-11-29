@@ -6,4 +6,4 @@ export { CursorNativeAcpClient } from "./cursor-native-acp-client.js";
 export { CursorAuth, parseAuthStatus } from "./auth.js";
 export { promptToCursorText, rewriteMcpSlashCommand } from "./prompt-conversion.js";
 export { mapCursorEventToAcp } from "./cursor-event-mapper.js";
-export { runAcp } from "./run-acp.js";
+export { createCursorAcpApp, runAcp } from "./run-acp.js";

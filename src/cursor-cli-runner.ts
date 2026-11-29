@@ -277,11 +277,14 @@ export class CursorCliRunner implements CursorRunner {
 		};
 
 		const enqueueLine = (line: string): void => {
-			processing = processing.then(() => processLine(line));
-			processing.catch((error) => {
-				child.kill("SIGKILL");
-				fail(error as Error);
-			});
+			processing = processing
+				.then(() => processLine(line))
+				.catch((error) => {
+					if (!settled) {
+						child.kill("SIGKILL");
+						fail(error as Error);
+					}
+				});
 		};
 
 		child.stdout.on("data", (chunk: Buffer) => {

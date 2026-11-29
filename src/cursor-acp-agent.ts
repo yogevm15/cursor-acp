@@ -1,17 +1,23 @@
 import {
-	Agent,
 	AuthenticateRequest,
+	AuthStatusRequest,
+	AuthStatusResponse,
 	AvailableCommand,
 	CancelNotification,
 	ClientCapabilities,
 	CloseSessionRequest,
 	CloseSessionResponse,
+	DeleteSessionRequest,
+	DeleteSessionResponse,
 	ForkSessionRequest,
 	ForkSessionResponse,
+	InitialSessionConfigOption,
 	InitializeRequest,
 	InitializeResponse,
 	ListSessionsRequest,
 	ListSessionsResponse,
+	LogoutRequest,
+	LogoutResponse,
 	NewSessionRequest,
 	NewSessionResponse,
 	PromptRequest,
@@ -23,17 +29,23 @@ import {
 	RequestPermissionResponse,
 	ResumeSessionRequest,
 	ResumeSessionResponse,
-	SetSessionModeRequest,
-	SetSessionModeResponse,
-	SetSessionConfigOptionRequest,
-	SetSessionConfigOptionResponse,
 	SessionConfigOption,
 	SessionNotification,
+	SessionOptionsRequest,
+	SessionOptionsResponse,
+	SessionStatusRequest,
+	SessionStatusResponse,
+	SetSessionConfigOptionRequest,
+	SetSessionConfigOptionResponse,
+	SetSessionModeRequest,
+	SetSessionModeResponse,
+	SetSessionTitleRequest,
+	SetSessionTitleResponse,
 	ToolCallContent,
 	Usage,
 	WriteTextFileRequest,
 	WriteTextFileResponse,
-} from "@agentclientprotocol/sdk";
+} from "@agentclientprotocol/sdk/unstable";
 import { randomUUID } from "node:crypto";
 import packageJson from "../package.json" with { type: "json" };
 import {
@@ -47,6 +59,7 @@ import type { CursorAcpClient } from "./cursor-acp-client.js";
 import {
 	addAcpUsage,
 	estimateContextTokens,
+	modelCallContextTokensFromEvent,
 	toAcpUsage,
 	turnUsageFromEvent,
 } from "./context-usage.js";
@@ -67,6 +80,7 @@ import type {
 	ChatCost,
 	CursorPromptRun,
 	CursorRunner,
+	CursorStreamEvent,
 	RunPromptOptions,
 	RunPromptResult,
 } from "./cursor-runner.js";
@@ -144,6 +158,7 @@ import {
 import {
 	buildHistoryPromptPrefix,
 	copySessionHistory,
+	deleteSessionFile,
 	findHistoryForkPoint,
 	findSessionFile,
 	getCursorAcpConfigDir,
@@ -151,13 +166,14 @@ import {
 	readSessionMeta,
 	recordAssistantMessage,
 	recordSessionMeta,
+	recordSessionTitle,
 	recordUserMessage,
 	replaySessionHistory,
+	sanitizeSessionTitle,
 	sessionFilePath,
 } from "./session-storage.js";
 import {
 	appendAssistantTextFromNativeChunk,
-	formatTurnRecapMarkdown,
 	recordTurnArtifactsFromNativeSessionUpdate,
 	type TurnArtifact,
 } from "./native-assistant-stream.js";
@@ -682,6 +698,12 @@ export interface SessionState {
 	cost?: ChatCost;
 	/** Serializes cost reads for the session. */
 	costRefresh?: Promise<void>;
+	/** Aborts any pending delayed cost refresh when a newer turn finishes or session closes. */
+	costRefreshAbort?: AbortController;
+	/** Active compaction entity ID when Cursor compacts context. */
+	activeCompactionId?: string;
+	/** Explicit title set via `session/set_title`. */
+	title?: string;
 	/** Populated from native `session/new` or `session/load` when available. */
 	nativeSessionModels?: LegacySessionModels;
 	/** Populated from the active runner's model catalog. */
@@ -717,7 +739,7 @@ export interface CursorAcpAgentOptions {
 	costRefreshDelaysMs?: readonly number[];
 }
 
-export class CursorAcpAgent implements Agent {
+export class CursorAcpAgent {
 	private readonly sessions: Record<string, SessionState> = {};
 	private clientCapabilities?: ClientCapabilities;
 	private defaultModeId?: SessionModeId;
@@ -802,7 +824,15 @@ export class CursorAcpAgent implements Agent {
 					resume: {},
 					close: {},
 					list: {},
+					delete: {},
+					status: {},
+					options: {},
+					title: {},
 					additionalDirectories: {},
+				},
+				auth: {
+					status: {},
+					logout: {},
 				},
 			},
 			agentInfo: {
@@ -818,12 +848,14 @@ export class CursorAcpAgent implements Agent {
 	}
 
 	async newSession(params: NewSessionRequest): Promise<ExtendedNewSessionResponse> {
+		this.validateInitialConfigOptions(params.configOptions);
 		const sessionId = randomUUID();
 		return await this.createSession({
 			sessionId,
 			cwd: params.cwd,
 			additionalDirectories: params.additionalDirectories,
 			mcpServers: params.mcpServers,
+			initialConfigOptions: params.configOptions,
 			preferredModeId: this.extractRequestedInitialMode(params),
 			preferredModelId: this.extractRequestedInitialModel(params),
 			preferredThinkingLevel: this.extractRequestedInitialThinking(params),
@@ -947,6 +979,7 @@ export class CursorAcpAgent implements Agent {
 	}
 
 	async resumeSession(params: ResumeSessionRequest): Promise<ResumeSessionResponse> {
+		this.validateInitialConfigOptions(params.configOptions);
 		const filePath = await findSessionFile(params.sessionId, params.cwd);
 		const meta = filePath ? await readSessionMeta(filePath) : {};
 		const response = await this.createSession({
@@ -954,6 +987,7 @@ export class CursorAcpAgent implements Agent {
 			cwd: params.cwd,
 			additionalDirectories: params.additionalDirectories,
 			mcpServers: params.mcpServers,
+			initialConfigOptions: params.configOptions,
 			preferredModeId: meta.modeId,
 			preferredModelId: meta.modelId,
 			preferredThinkingLevel: meta.thinkingLevel,
@@ -961,6 +995,7 @@ export class CursorAcpAgent implements Agent {
 			preferredContextValue: meta.contextValue,
 			preferredBackendSessionId: meta.backendSessionId,
 			costChatIds: meta.backendSessionIds,
+			title: meta.title,
 		});
 
 		// Unlike `session/load`, `session/resume` does not replay the history.
@@ -1018,11 +1053,13 @@ export class CursorAcpAgent implements Agent {
 		cwd: string;
 		additionalDirectories?: string[];
 		mcpServers?: NewSessionRequest["mcpServers"];
+		configOptions?: InitialSessionConfigOption[];
 	}): Promise<{
 		modes: NewSessionResponse["modes"];
 		models?: LegacySessionModels;
 		configOptions?: NewSessionResponse["configOptions"];
 	}> {
+		this.validateInitialConfigOptions(params.configOptions);
 		const filePath = await findSessionFile(params.sessionId, params.cwd);
 		if (!filePath) {
 			this.logger.error(
@@ -1034,6 +1071,7 @@ export class CursorAcpAgent implements Agent {
 				cwd: params.cwd,
 				additionalDirectories: params.additionalDirectories,
 				mcpServers: params.mcpServers,
+				initialConfigOptions: params.configOptions,
 			});
 			await this.emitNotice(
 				this.requireSession(params.sessionId),
@@ -1055,6 +1093,7 @@ export class CursorAcpAgent implements Agent {
 			cwd: params.cwd,
 			additionalDirectories: params.additionalDirectories,
 			mcpServers: params.mcpServers,
+			initialConfigOptions: params.configOptions,
 			preferredModeId: meta.modeId,
 			preferredModelId: meta.modelId,
 			preferredThinkingLevel: meta.thinkingLevel,
@@ -1062,6 +1101,7 @@ export class CursorAcpAgent implements Agent {
 			preferredContextValue: meta.contextValue,
 			preferredBackendSessionId: meta.backendSessionId,
 			costChatIds: meta.backendSessionIds,
+			title: meta.title,
 		});
 
 		const session = this.requireSession(params.sessionId);
@@ -1095,6 +1135,188 @@ export class CursorAcpAgent implements Agent {
 		if (!status.loggedIn) {
 			throw RequestError.authRequired();
 		}
+	}
+
+	async authStatus(_params?: AuthStatusRequest): Promise<AuthStatusResponse> {
+		try {
+			const status = await this.auth.status();
+			if (!status.loggedIn) {
+				return { state: "unauthenticated" };
+			}
+			return {
+				state: "authenticated",
+				accounts: [
+					{
+						label: status.account,
+						...(status.raw ? { description: status.raw } : {}),
+						active: true,
+						...(status.account.includes("@") ? { email: status.account } : {}),
+					},
+				],
+			};
+		} catch (error) {
+			this.logger.warn?.("[cursor-acp] Unable to read auth status", error);
+			return { state: "unknown" };
+		}
+	}
+
+	async logout(_params?: LogoutRequest): Promise<LogoutResponse> {
+		await this.auth.logout();
+		this.loggedInUntil = 0;
+		return {};
+	}
+
+	async deleteSession(params: DeleteSessionRequest): Promise<DeleteSessionResponse> {
+		const active = this.sessions[params.sessionId];
+		const filePath = await findSessionFile(params.sessionId, active?.cwd ?? process.cwd());
+		if (!active && !filePath) {
+			throw RequestError.sessionNotFound(params.sessionId);
+		}
+		const meta = filePath ? await readSessionMeta(filePath) : {};
+		const backendSessionId = active?.backendSessionId ?? meta.backendSessionId;
+		const sessionCwd = active?.cwd ?? meta.cwd ?? process.cwd();
+
+		if (active) {
+			await this.closeSession({ sessionId: params.sessionId });
+		}
+		if (filePath) {
+			await deleteSessionFile(filePath);
+		}
+		if (backendSessionId && this.runner.deleteChat) {
+			try {
+				await this.runner.deleteChat(backendSessionId, sessionCwd);
+			} catch (error) {
+				this.logger.warn?.("[cursor-acp] Unable to delete Cursor agent", error);
+			}
+		}
+		return {};
+	}
+
+	async setSessionTitle(params: SetSessionTitleRequest): Promise<SetSessionTitleResponse> {
+		const title = sanitizeSessionTitle(params.title);
+		if (!title) {
+			throw RequestError.invalidParams(
+				{ title: params.title },
+				"Session title cannot be empty",
+			);
+		}
+		const active = this.sessions[params.sessionId];
+		const filePath = await findSessionFile(params.sessionId, active?.cwd ?? process.cwd());
+		if (!active && !filePath) {
+			throw RequestError.sessionNotFound(params.sessionId);
+		}
+
+		if (active) {
+			active.title = title;
+			await this.persistSessionMeta(active);
+			await this.emitOrQueueNotification(active, {
+				sessionId: active.sessionId,
+				update: {
+					sessionUpdate: "session_info_update",
+					title,
+				},
+			});
+		} else if (filePath) {
+			const meta = await readSessionMeta(filePath);
+			await recordSessionTitle(filePath, meta.cwd ?? process.cwd(), params.sessionId, title);
+		}
+		return { title };
+	}
+
+	async sessionStatus(params: SessionStatusRequest): Promise<SessionStatusResponse> {
+		if (this.sessions[params.sessionId]) {
+			return { status: "open" };
+		}
+		const filePath = await findSessionFile(params.sessionId, process.cwd());
+		if (filePath) {
+			return { status: "saved" };
+		}
+		throw RequestError.sessionNotFound(params.sessionId);
+	}
+
+	async sessionOptions(params: SessionOptionsRequest): Promise<SessionOptionsResponse> {
+		let modeId: SessionModeId = this.defaultModeId ?? DEFAULT_MODE_ID;
+		let configuredModelId = this.defaultModelId;
+		let configuredThinkingLevel = this.defaultThinkingLevel;
+		let configuredFastValue = this.defaultFastValue;
+		let configuredContextValue = this.defaultContextValue;
+		let existingCatalog: CursorModelDescriptor[] | undefined;
+
+		if (params.sessionId) {
+			const active = this.sessions[params.sessionId];
+			if (active) {
+				modeId = active.modeId;
+				configuredModelId = active.configuredModelId ?? active.modelId;
+				configuredThinkingLevel = active.configuredThinkingLevel ?? active.thinkingLevel;
+				configuredFastValue = active.configuredFastValue ?? active.fastValue;
+				configuredContextValue = active.configuredContextValue ?? active.contextValue;
+				existingCatalog = active.modelCatalog;
+			} else {
+				const filePath = await findSessionFile(params.sessionId, params.cwd);
+				if (!filePath) {
+					throw RequestError.sessionNotFound(params.sessionId);
+				}
+				const meta = await readSessionMeta(filePath);
+				modeId = meta.modeId ?? modeId;
+				configuredModelId = meta.modelId ?? configuredModelId;
+				configuredThinkingLevel = meta.thinkingLevel ?? configuredThinkingLevel;
+				configuredFastValue = meta.fastValue ?? configuredFastValue;
+				configuredContextValue = meta.contextValue ?? configuredContextValue;
+			}
+		}
+
+		let listed: CursorModelDescriptor[] = [];
+		try {
+			listed = await this.runner.listModels();
+		} catch (error) {
+			this.logger.warn?.("[cursor-acp] Unable to list models for session/options", error);
+		}
+
+		const modelCatalog = withCliModelParameters(mergeModelCatalogs(listed, existingCatalog));
+		const snapshot: SessionState = {
+			sessionId: params.sessionId ?? "options-snapshot",
+			cwd: params.cwd,
+			workspaceRoots: [params.cwd, ...(params.additionalDirectories ?? [])],
+			modeId,
+			modelId: resolveModelId(configuredModelId, modelCatalog) ?? configuredModelId,
+			configuredModelId: resolveModelId(configuredModelId, modelCatalog) ?? configuredModelId,
+			configuredThinkingLevel,
+			configuredFastValue,
+			configuredContextValue,
+			lastAgentModeId: isAgentSessionMode(modeId) ? modeId : "auto-review",
+			cancelled: false,
+			cancelGeneration: 0,
+			nativeAvailableCommands: [],
+			customSlashCommands: [],
+			customSkills: [],
+			notificationsReady: false,
+			pendingNotifications: [],
+			costChatIds: new Set(),
+			chatCosts: new Map(),
+			modelCatalog,
+		};
+
+		const hasSelectedModel =
+			typeof snapshot.modelId === "string" &&
+			modelCatalog.some((model) => model.modelId === snapshot.modelId);
+		if (!hasSelectedModel && !snapshot.configuredModelId) {
+			snapshot.modelId =
+				modelCatalog.find((model) => model.current)?.modelId ?? modelCatalog[0]?.modelId;
+		}
+		this.syncModelParameters(snapshot);
+
+		const models: LegacySessionModels = {
+			availableModels: modelCatalog.map((model) => ({
+				modelId: model.modelId,
+				name: model.name,
+				description: this.modelHoverDescription(model.modelId, model.name),
+			})),
+			currentModelId: snapshot.modelId ?? "auto",
+		};
+		return {
+			modes: availableModes(snapshot.modeId),
+			configOptions: this.buildConfigOptions(snapshot, models),
+		};
 	}
 
 	/** A successful check is kept for some minutes; a sign-in failure clears it. */
@@ -1157,7 +1379,10 @@ export class CursorAcpAgent implements Agent {
 		while (session.activeTurn) {
 			await session.activeTurn.done.catch(() => undefined);
 		}
-		if (session.cancelGeneration !== generation) {
+		if (
+			session.cancelGeneration !== generation ||
+			this.sessions[session.sessionId] !== session
+		) {
 			return { stopReason: "cancelled" };
 		}
 		return await this.runTurn(session, message);
@@ -1404,6 +1629,20 @@ export class CursorAcpAgent implements Agent {
 			availableCommands: this.availableCommandsForSession(session),
 			onModeChanged: async (modeId) => {
 				await this.applySessionMode(session, modeId);
+				await this.emitOrQueueNotification(session, {
+					sessionId: session.sessionId,
+					update: {
+						sessionUpdate: "current_mode_update",
+						currentModeId: session.modeId,
+					},
+				});
+				await this.emitOrQueueNotification(session, {
+					sessionId: session.sessionId,
+					update: {
+						sessionUpdate: "config_option_update",
+						configOptions: this.buildConfigOptions(session),
+					},
+				});
 			},
 			onModelChanged: async (modelId) => {
 				session.modelId = modelId;
@@ -1411,10 +1650,21 @@ export class CursorAcpAgent implements Agent {
 				this.syncModelParameters(session);
 				await this.applyNativeModelIfConnected(session);
 				await this.persistSessionMeta(session);
+				await this.emitOrQueueNotification(session, {
+					sessionId: session.sessionId,
+					update: {
+						sessionUpdate: "config_option_update",
+						configOptions: this.buildConfigOptions(session),
+					},
+				});
+				await this.emitUsageUpdate(session);
 			},
 			onLoginChanged: () => {
 				this.loggedInUntil = 0;
 			},
+			onSummarize: this.runner.summarizeChat
+				? async () => await this.summarizeSession(session)
+				: undefined,
 		});
 		if (!handled.handled) {
 			return this.withExpandedSlashCommand(session, message);
@@ -1564,6 +1814,8 @@ export class CursorAcpAgent implements Agent {
 			return {};
 		}
 		delete this.sessions[params.sessionId];
+		session.costRefreshAbort?.abort();
+		session.costRefreshAbort = undefined;
 		await this.stopSession(session);
 		await session.nativeClient?.close();
 		if (session.backendSessionId) {
@@ -1579,6 +1831,10 @@ export class CursorAcpAgent implements Agent {
 	/** Cancels every running turn, so that saved agents do not keep a run that never ends. */
 	async dispose(): Promise<void> {
 		const sessions = Object.values(this.sessions);
+		for (const session of sessions) {
+			session.costRefreshAbort?.abort();
+			session.costRefreshAbort = undefined;
+		}
 		await Promise.all(sessions.map(async (session) => await this.stopSession(session)));
 		await Promise.all(sessions.map(async (session) => await session.nativeClient?.close()));
 		await this.runner.dispose?.();
@@ -1671,16 +1927,30 @@ export class CursorAcpAgent implements Agent {
 		if (!this.runner.getChatCost || session.costChatIds.size === 0) {
 			return;
 		}
+		session.costRefreshAbort?.abort();
+		const abort = new AbortController();
+		session.costRefreshAbort = abort;
 		const previous = session.costRefresh ?? Promise.resolve();
 		const refresh = previous.then(async () => {
 			for (const delayMs of delaysMs) {
-				if (delayMs > 0) {
-					await sleep(delayMs, undefined, { ref: false });
-				}
-				if (this.sessions[session.sessionId] !== session) {
+				if (abort.signal.aborted || this.sessions[session.sessionId] !== session) {
 					return;
 				}
-				await this.refreshSessionCost(session);
+				if (delayMs > 0) {
+					try {
+						await sleep(delayMs, undefined, { ref: false, signal: abort.signal });
+					} catch {
+						return;
+					}
+				}
+				if (abort.signal.aborted || this.sessions[session.sessionId] !== session) {
+					return;
+				}
+				try {
+					await this.refreshSessionCost(session);
+				} catch (error: unknown) {
+					this.logger.warn?.("[cursor-acp] Unable to read the session cost", error);
+				}
 			}
 		});
 		session.costRefresh = refresh.catch((error: unknown) => {
@@ -1690,8 +1960,11 @@ export class CursorAcpAgent implements Agent {
 
 	private async refreshSessionCost(session: SessionState): Promise<void> {
 		for (const chatId of session.costChatIds) {
-			// Only the current chat gets new usage; costs of earlier chats are final.
-			if (chatId === session.backendSessionId || !session.chatCosts.has(chatId)) {
+			// Only the current chat gets new usage; retry earlier chats if cost had not landed yet.
+			if (
+				chatId === session.backendSessionId ||
+				session.chatCosts.get(chatId) === undefined
+			) {
 				session.chatCosts.set(chatId, await this.runner.getChatCost!(chatId));
 			}
 		}
@@ -1946,6 +2219,7 @@ export class CursorAcpAgent implements Agent {
 		cwd: string;
 		additionalDirectories?: string[];
 		mcpServers?: NewSessionRequest["mcpServers"];
+		initialConfigOptions?: InitialSessionConfigOption[];
 		preferredModeId?: SessionModeId;
 		preferredModelId?: string;
 		preferredThinkingLevel?: string;
@@ -1955,6 +2229,7 @@ export class CursorAcpAgent implements Agent {
 		historyPromptPrefix?: string;
 		/** Backend chats the session used before; defaults to the preferred backend chat. */
 		costChatIds?: string[];
+		title?: string;
 		warmNativeBackend?: boolean;
 	}): Promise<ExtendedNewSessionResponse> {
 		const previous = this.sessions[params.sessionId];
@@ -1997,6 +2272,7 @@ export class CursorAcpAgent implements Agent {
 					(params.preferredBackendSessionId ? [params.preferredBackendSessionId] : []),
 			),
 			chatCosts: new Map(),
+			title: params.title,
 		};
 
 		this.sessions[session.sessionId] = session;
@@ -2004,6 +2280,12 @@ export class CursorAcpAgent implements Agent {
 		await this.loadSessionSlashExtensions(session);
 		const fallbackModels = await this.getAvailableModels(session);
 		session.fallbackSessionModels = fallbackModels;
+		if (params.initialConfigOptions?.length) {
+			await this.applyInitialConfigOptions(session, params.initialConfigOptions);
+			if (session.modelId) {
+				fallbackModels.currentModelId = session.modelId;
+			}
+		}
 		await this.emitOrQueueNotification(session, {
 			sessionId: session.sessionId,
 			update: {
@@ -2016,7 +2298,9 @@ export class CursorAcpAgent implements Agent {
 		}
 		session.notificationsReady = true;
 		setTimeout(() => {
-			void this.flushPendingNotifications(session);
+			void this.flushPendingNotifications(session).catch((error: unknown) => {
+				this.logger.warn?.("[cursor-acp] Unable to flush queued notifications", error);
+			});
 		}, 0);
 
 		return {
@@ -2028,6 +2312,72 @@ export class CursorAcpAgent implements Agent {
 				session.nativeSessionModels ?? fallbackModels,
 			),
 		};
+	}
+
+	private validateInitialConfigOptions(options: InitialSessionConfigOption[] | undefined): void {
+		if (!options?.length) {
+			return;
+		}
+		const seen = new Set<string>();
+		for (const option of options) {
+			if (!option || typeof option.configId !== "string" || option.configId.length === 0) {
+				throw RequestError.invalidParams(
+					undefined,
+					"Initial config option requires a non-empty configId",
+				);
+			}
+			if (seen.has(option.configId)) {
+				throw RequestError.invalidParams(
+					{ configId: option.configId },
+					`Duplicate initial config option: ${option.configId}`,
+				);
+			}
+			seen.add(option.configId);
+		}
+	}
+
+	/**
+	 * Applies initial `configOptions` in list order, ignoring unknown IDs, mismatched types,
+	 * and disallowed values as required by ACP `session/options`.
+	 */
+	private async applyInitialConfigOptions(
+		session: SessionState,
+		options: InitialSessionConfigOption[],
+	): Promise<void> {
+		let changed = false;
+		for (const entry of options) {
+			const currentOptions = this.buildConfigOptions(session);
+			const target = currentOptions.find((opt) => opt.id === entry.configId);
+			if (!target) {
+				continue;
+			}
+			const isBoolEntry = "type" in entry && entry.type === "boolean";
+			if (target.type === "boolean") {
+				if (!isBoolEntry || typeof entry.value !== "boolean") {
+					continue;
+				}
+			} else {
+				if (isBoolEntry || typeof entry.value !== "string") {
+					continue;
+				}
+				const allowedValues = target.options.flatMap((opt) =>
+					"options" in opt ? opt.options.map((nested) => nested.value) : [opt.value],
+				);
+				if (!allowedValues.includes(entry.value)) {
+					continue;
+				}
+			}
+			const value = String(entry.value);
+			try {
+				await this.setSessionConfigOptionLocked(session, entry.configId, value);
+				changed = true;
+			} catch {
+				// Per ACP spec, disallowed initial values are ignored instead of failing setup.
+			}
+		}
+		if (changed) {
+			await this.persistSessionMeta(session);
+		}
 	}
 
 	private async resolveSessionWorkspaceRoots(
@@ -2446,7 +2796,9 @@ export class CursorAcpAgent implements Agent {
 		} finally {
 			session.notificationsReady = true;
 			setTimeout(() => {
-				void this.flushPendingNotifications(session);
+				void this.flushPendingNotifications(session).catch((error: unknown) => {
+					this.logger.warn?.("[cursor-acp] Unable to flush queued notifications", error);
+				});
 			}, 0);
 		}
 	}
@@ -2801,35 +3153,123 @@ export class CursorAcpAgent implements Agent {
 		return name;
 	}
 
-	private async finalizeAssistantTurnCapture(
+	private async summarizeSession(session: SessionState): Promise<string> {
+		if (!this.runner.summarizeChat) {
+			return "Conversation summarization is not available in this session.";
+		}
+		if (!session.backendSessionId) {
+			return "Nothing to summarize yet. Send a message first.";
+		}
+		await this.requireLogin();
+		const modeSettings = this.modeToRunnerOptions(session, false);
+		try {
+			const result = await this.runner.summarizeChat({
+				backendSessionId: session.backendSessionId,
+				workspace: session.cwd,
+				workspaceRoots: session.workspaceRoots,
+				modelId: session.modelId,
+				modelCatalog: session.modelCatalog,
+				thinkingLevel: session.thinkingLevel,
+				fastValue: session.fastValue,
+				contextValue: session.contextValue,
+				mcpServers: session.mcpServers,
+				reviewPolicy: modeSettings.reviewPolicy,
+				onEvent: async (event) => {
+					await this.handleSummaryEvent(session, event);
+				},
+			});
+			session.contextTokensUsed = undefined;
+			if (result.summary?.trim()) {
+				return result.fallback
+					? `Conversation trimmed.\n\n${result.summary.trim()}`
+					: `Conversation summarized.\n\n${result.summary.trim()}`;
+			}
+			return result.fallback
+				? "Conversation trimmed to free context."
+				: "Conversation summarized to free context.";
+		} catch (error) {
+			return `Unable to summarize conversation: ${errorMessage(error)}`;
+		}
+	}
+
+	private async handleSummaryEvent(
 		session: SessionState,
-		result: PromptResponse,
+		event: CursorStreamEvent,
 	): Promise<void> {
-		const active = session.activePrompt;
-		if (!active) {
+		const supportsCompaction = this.clientCapabilities?.session?.compaction != null;
+		if (event.type === "summary_text" && typeof event.text === "string" && event.text) {
+			if (!supportsCompaction) {
+				return;
+			}
+			session.activeCompactionId ??= randomUUID();
+			await this.client.sessionUpdate({
+				sessionId: session.sessionId,
+				update: {
+					sessionUpdate: "compaction_summary_chunk",
+					compactionId: session.activeCompactionId,
+					content: { type: "text", text: event.text },
+				},
+			});
 			return;
 		}
-		if (result.stopReason !== "end_turn") {
+		if (event.type !== "summary" || typeof event.status !== "string") {
 			return;
 		}
 
-		let text = active.assistantTextChunks.join("");
-		if (text.trim().length === 0 && active.turnArtifacts.length > 0) {
-			text = formatTurnRecapMarkdown(active.turnArtifacts);
-			if (text.length > 0) {
-				await this.emitOrQueueNotification(session, {
+		if (event.status === "running") {
+			const compactionId = randomUUID();
+			session.activeCompactionId = compactionId;
+			if (supportsCompaction) {
+				await this.client.sessionUpdate({
 					sessionId: session.sessionId,
 					update: {
-						sessionUpdate: "agent_message_chunk",
-						content: { type: "text", text: `${text}\n` },
+						sessionUpdate: "compaction_update",
+						compactionId,
+						status: "in_progress",
 					},
 				});
+			} else {
+				await this.emitNotice(session, "info", "Compacting conversation");
 			}
+			return;
 		}
 
-		const trimmed = text.trim();
-		if (trimmed.length > 0) {
-			await recordAssistantMessage(session.cwd, session.sessionId, trimmed);
+		const compactionId = session.activeCompactionId ?? randomUUID();
+		session.activeCompactionId = undefined;
+		if (event.status === "completed") {
+			if (supportsCompaction) {
+				await this.client.sessionUpdate({
+					sessionId: session.sessionId,
+					update: {
+						sessionUpdate: "compaction_update",
+						compactionId,
+						status: "completed",
+					},
+				});
+			} else {
+				await this.emitNotice(
+					session,
+					"info",
+					event.fallback ? "Conversation trimmed" : "Conversation compacted",
+				);
+			}
+			return;
+		}
+
+		if (event.status === "error") {
+			if (supportsCompaction) {
+				await this.client.sessionUpdate({
+					sessionId: session.sessionId,
+					update: {
+						sessionUpdate: "compaction_update",
+						compactionId,
+						status: "failed",
+						error: "Conversation summarization failed",
+					},
+				});
+			} else {
+				await this.emitNotice(session, "warning", "Conversation compaction failed");
+			}
 		}
 	}
 
@@ -2885,6 +3325,7 @@ export class CursorAcpAgent implements Agent {
 	): Promise<PromptAttemptResult> {
 		const rejectedToolCalls: RejectedToolCall[] = [];
 		const toolUseCache: Record<string, CachedToolUse> = {};
+		const streamedShellOutput = new Set<string>();
 		const modeSettings = this.modeToRunnerOptions(session, forceRetry);
 		let usage: Usage | undefined;
 		let toolsRan = false;
@@ -2913,8 +3354,30 @@ export class CursorAcpAgent implements Agent {
 					turn.reply.endStep();
 				}
 				// Any model output means the model received the history; a retry must not resend it.
-				if (event.type !== "system" && event.type !== "result") {
+				if (
+					event.type !== "system" &&
+					event.type !== "result" &&
+					event.type !== "connection_state"
+				) {
 					session.historyPromptPrefix = undefined;
+				}
+				if (event.type === "connection_state") {
+					if (event.state === "reconnecting") {
+						const attempt = typeof event.attempt === "number" ? event.attempt : 1;
+						await this.emitNotice(
+							session,
+							"warning",
+							"Cursor connection interrupted",
+							`Reconnecting to Cursor (attempt ${attempt}).`,
+						);
+					} else if (event.state === "connected") {
+						await this.emitNotice(session, "info", "Cursor connection restored");
+					}
+					return;
+				}
+				if (event.type === "summary" || event.type === "summary_text") {
+					await this.handleSummaryEvent(session, event);
+					return;
 				}
 				if (
 					event.type === "system" &&
@@ -2927,6 +3390,12 @@ export class CursorAcpAgent implements Agent {
 						"Cursor session not restored",
 						"The saved Cursor agent was not found. The adapter started a new Cursor agent, so earlier context is missing.",
 					);
+				}
+				const modelCallContextTokens = modelCallContextTokensFromEvent(event);
+				if (modelCallContextTokens !== undefined) {
+					session.contextTokensUsed = Math.round(modelCallContextTokens);
+					await this.emitUsageUpdate(session);
+					return;
 				}
 				const turnUsage = turnUsageFromEvent(event);
 				if (turnUsage) {
@@ -2944,15 +3413,16 @@ export class CursorAcpAgent implements Agent {
 					toolUseCache,
 					logger: this.logger,
 					terminalOutput: terminalOutputMode(this.clientCapabilities?._meta),
+					streamedShellOutput,
+					supportsPlanUpdate: this.clientCapabilities?.plan != null,
 				});
 
-				if (
-					mapped.backendSessionId &&
-					mapped.backendSessionId !== session.backendSessionId
-				) {
-					session.backendSessionId = mapped.backendSessionId;
+				if (mapped.backendSessionId) {
 					session.costChatIds.add(mapped.backendSessionId);
-					await this.persistSessionMeta(session);
+					if (mapped.backendSessionId !== session.backendSessionId) {
+						session.backendSessionId = mapped.backendSessionId;
+						await this.persistSessionMeta(session);
+					}
 				}
 
 				if (mapped.currentModeId) {
@@ -3027,8 +3497,32 @@ export class CursorAcpAgent implements Agent {
 	/** Clears the run of the session, after it has ended, and settles what depended on it. */
 	private async endRun(session: SessionState, turn: PromptTurn): Promise<void> {
 		session.activeRun = undefined;
+		await this.finishUnclosedCompaction(session);
 		await this.stopRunningSubagents(session);
 		await this.settlePendingSteers(turn);
+	}
+
+	private async finishUnclosedCompaction(session: SessionState): Promise<void> {
+		const compactionId = session.activeCompactionId;
+		if (!compactionId) {
+			return;
+		}
+		session.activeCompactionId = undefined;
+		if (this.clientCapabilities?.session?.compaction == null) {
+			return;
+		}
+		try {
+			await this.client.sessionUpdate({
+				sessionId: session.sessionId,
+				update: {
+					sessionUpdate: "compaction_update",
+					compactionId,
+					status: session.cancelled ? "cancelled" : "failed",
+				},
+			});
+		} catch (error) {
+			this.logger.warn?.("[cursor-acp] Unable to finish compaction update", error);
+		}
 	}
 
 	/**
@@ -3295,12 +3789,19 @@ export class CursorAcpAgent implements Agent {
 	}
 
 	private async flushPendingNotifications(session: SessionState): Promise<void> {
-		if (!session.notificationsReady || session.pendingNotifications.length === 0) {
+		if (
+			this.sessions[session.sessionId] !== session ||
+			!session.notificationsReady ||
+			session.pendingNotifications.length === 0
+		) {
 			return;
 		}
 
 		const notifications = session.pendingNotifications.splice(0);
 		for (const notification of notifications) {
+			if (this.sessions[session.sessionId] !== session) {
+				return;
+			}
 			await this.client.sessionUpdate(notification);
 		}
 	}
@@ -3457,6 +3958,7 @@ export class CursorAcpAgent implements Agent {
 			thinkingLevel: session.configuredThinkingLevel ?? session.thinkingLevel,
 			fastValue: session.configuredFastValue ?? session.fastValue,
 			contextValue: session.configuredContextValue ?? session.contextValue,
+			...(session.title !== undefined ? { title: session.title } : {}),
 		});
 	}
 

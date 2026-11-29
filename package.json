@@ -19,14 +19,12 @@
     "dist/*.js",
     "dist/*.d.ts",
     "dist/*.d.ts.map",
-    "scripts/patch-cursor-sdk-attribution.mjs",
     "README.md",
     "LICENSE",
     "NOTICE",
     "package.json"
   ],
   "scripts": {
-    "postinstall": "node scripts/patch-cursor-sdk-attribution.mjs",
     "build": "tsc",
     "build:clean": "rm -rf dist && tsc",
     "start": "node dist/index.js",
@@ -39,7 +37,7 @@
     "format:check": "oxfmt --config .oxfmtrc.json --check src",
     "format:prettier": "prettier --write .",
     "format:prettier:check": "prettier --check .",
-    "typecheck": "tsgo --noEmit",
+    "typecheck": "tsc --noEmit",
     "check": "nub run lint && nub run format:check",
     "check:legacy": "nub run lint:eslint && nub run format:prettier:check",
     "test": "vitest",
@@ -59,23 +57,22 @@
     "node": ">=22.13"
   },
   "dependencies": {
-    "@agentclientprotocol/sdk": "1.9.0",
-    "@cursor/sdk": "1.0.38",
-    "@typescript/native-preview": "^7.0.0-dev.20260430.1",
-    "oxfmt": "^0.47.0",
-    "oxlint": "^1.62.0"
+    "@agentclientprotocol/sdk": "2.12.0",
+    "@cursor/sdk": "1.5.2"
   },
   "devDependencies": {
-    "@types/node": "^25.6.0",
-    "@typescript-eslint/eslint-plugin": "^8.59.1",
-    "@typescript-eslint/parser": "^8.59.1",
-    "eslint": "^10.2.1",
-    "eslint-config-prettier": "^10.1.8",
-    "globals": "^17.5.0",
-    "oxlint-tsgolint": "^0.22.1",
-    "prettier": "^3.8.3",
-    "typescript": "^6.0.3",
-    "vitest": "^4.1.5"
+    "@types/node": "^26.6.11",
+    "@typescript-eslint/eslint-plugin": "^8.74.0",
+    "@typescript-eslint/parser": "^8.74.0",
+    "eslint": "^10.16.0",
+    "eslint-config-prettier": "^10.1.9",
+    "globals": "^17.14.0",
+    "oxfmt": "^0.80.0",
+    "oxlint": "^1.95.0",
+    "oxlint-tsgolint": "^7.0.2009",
+    "prettier": "^3.10.1",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
   },
   "devEngines": {
     "packageManager": {

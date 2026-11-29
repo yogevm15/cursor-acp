@@ -5,6 +5,7 @@ import * as os from "node:os";
 import {
 	buildHistoryPromptPrefix,
 	copySessionHistory,
+	deleteSessionFile,
 	encodeProjectPath,
 	findHistoryForkPoint,
 	sessionFilePath,
@@ -13,13 +14,14 @@ import {
 	recordUserMessage,
 	recordAssistantMessage,
 	recordSessionMeta,
+	recordSessionTitle,
 	readSessionMeta,
 	findSessionFile,
 	listSessions,
 	replaySessionHistory,
 	SessionHistoryEntry,
 } from "../session-storage.js";
-import { SessionNotification } from "@agentclientprotocol/sdk";
+import { SessionNotification } from "@agentclientprotocol/sdk/unstable";
 
 describe("session-storage", () => {
 	let tempDir: string;
@@ -602,6 +604,40 @@ describe("session-storage", () => {
 				sessionUpdate: "agent_message_chunk",
 				content: { type: "text", text: "Part 1Part 2" },
 			});
+		});
+	});
+
+	describe("titles, deletion, and session ID validation", () => {
+		it("prefers explicit session title over auto-derived user title", async () => {
+			const cwd = "/Users/test/project";
+			const sessionId = "titled-session";
+			await recordUserMessage(cwd, sessionId, "Original first prompt");
+			const filePath = sessionFilePath(cwd, sessionId);
+			await recordSessionTitle(filePath, cwd, sessionId, "Custom Title");
+
+			expect((await readSessionMeta(filePath)).title).toBe("Custom Title");
+			const listed = await listSessions(cwd);
+			expect(listed.find((s) => s.sessionId === sessionId)?.title).toBe("Custom Title");
+		});
+
+		it("deletes session files idempotently", async () => {
+			const cwd = "/Users/test/project";
+			const sessionId = "delete-me";
+			await recordUserMessage(cwd, sessionId, "Hello");
+			const filePath = sessionFilePath(cwd, sessionId);
+			await deleteSessionFile(filePath);
+			expect(await findSessionFile(sessionId, cwd)).toBeNull();
+			await expect(deleteSessionFile(filePath)).resolves.toBeUndefined();
+		});
+
+		it("rejects path traversal in session IDs", async () => {
+			expect(() => sessionFilePath("/Users/test/project", "../escape")).toThrow(
+				/Invalid session ID/,
+			);
+			expect(() => sessionFilePath("/Users/test/project", "a/b")).toThrow(
+				/Invalid session ID/,
+			);
+			expect(await findSessionFile("../escape", "/Users/test/project")).toBeNull();
 		});
 	});
 });

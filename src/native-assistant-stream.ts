@@ -1,5 +1,5 @@
 import { basename } from "node:path";
-import type { ToolKind } from "@agentclientprotocol/sdk";
+import type { ToolKind } from "@agentclientprotocol/sdk/unstable";
 import { isObject } from "./utils.js";
 
 /**

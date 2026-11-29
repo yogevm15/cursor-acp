@@ -6,7 +6,7 @@ import type {
 	SessionNotification,
 	WriteTextFileRequest,
 	WriteTextFileResponse,
-} from "@agentclientprotocol/sdk";
+} from "@agentclientprotocol/sdk/unstable";
 
 /** Client surface used by {@link CursorAcpAgent}. */
 export type CursorAcpClient = {

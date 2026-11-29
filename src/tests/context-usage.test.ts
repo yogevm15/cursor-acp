@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
 	addAcpUsage,
 	estimateContextTokens,
+	modelCallContextTokensFromEvent,
 	toAcpUsage,
 	turnUsageFromEvent,
 } from "../context-usage.js";
@@ -59,5 +60,23 @@ describe("context usage", () => {
 			thoughtTokens: 50,
 		});
 		expect(addAcpUsage(undefined, acpUsage)).toBe(acpUsage);
+	});
+
+	it("prefers exact model-call context tokens when reported", () => {
+		const parsed = turnUsageFromEvent({
+			type: "usage",
+			usage,
+			model_calls: 3,
+			exact_context_tokens: 14_250,
+		});
+		expect(parsed).toEqual({ usage, modelCalls: 3, exactContextTokens: 14_250 });
+		expect(estimateContextTokens(parsed!, 9_000)).toBe(14_250);
+		expect(
+			modelCallContextTokensFromEvent({
+				type: "model_call_usage",
+				context_tokens: 12_345,
+			}),
+		).toBe(12_345);
+		expect(modelCallContextTokensFromEvent({ type: "usage" })).toBeUndefined();
 	});
 });

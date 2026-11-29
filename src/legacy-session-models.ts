@@ -2,7 +2,7 @@ import type {
 	LoadSessionResponse,
 	NewSessionResponse,
 	ResumeSessionResponse,
-} from "@agentclientprotocol/sdk";
+} from "@agentclientprotocol/sdk/unstable";
 
 /** Cursor's pre-config-options model picker, retained for older ACP clients. */
 export interface LegacySessionModels {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { AnyMessage, Stream } from "@agentclientprotocol/sdk";
+import type { AnyMessage, Stream } from "@agentclientprotocol/sdk/unstable";
 import {
 	DEFAULT_ACP_MAX_MESSAGE_BYTES,
 	getAcpMaxMessageBytes,

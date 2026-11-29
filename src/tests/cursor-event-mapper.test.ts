@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { SessionNotification } from "@agentclientprotocol/sdk";
+import type { SessionNotification } from "@agentclientprotocol/sdk/unstable";
 import {
 	type CachedToolUse,
 	mapCursorEventToAcp,
@@ -397,6 +397,121 @@ describe("cursor event mapper", () => {
 			update: {
 				sessionUpdate: "plan",
 				entries: [{ content: "Inspect repo", priority: "medium", status: "pending" }],
+			},
+		});
+	});
+
+	it("streams live shell_output_delta without duplicating output on shell completion", () => {
+		const cache: Record<string, CachedToolUse> = {};
+		const streamedShellOutput = new Set<string>();
+		mapCursorEventToAcp(
+			{
+				type: "tool_call",
+				subtype: "started",
+				call_id: "sh_1",
+				tool_call: { shellToolCall: { args: { command: "echo hi" } } },
+			},
+			{
+				sessionId: "s1",
+				toolUseCache: cache,
+				terminalOutput: "delta",
+				streamedShellOutput,
+			},
+		);
+
+		const delta = mapCursorEventToAcp(
+			{
+				type: "shell_output_delta",
+				call_id: "sh_1",
+				stream: "stdout",
+				content: "hi\n",
+			},
+			{
+				sessionId: "s1",
+				toolUseCache: cache,
+				terminalOutput: "delta",
+				streamedShellOutput,
+			},
+		);
+		expect(delta.notifications).toEqual([
+			{
+				sessionId: "s1",
+				update: {
+					sessionUpdate: "tool_call_update",
+					toolCallId: "sh_1",
+					_meta: {
+						terminal_output_delta: {
+							terminal_id: "cursor-shell-sh_1",
+							data: "hi\n",
+						},
+					},
+				},
+			},
+		]);
+
+		const done = mapCursorEventToAcp(
+			{
+				type: "tool_call",
+				subtype: "completed",
+				call_id: "sh_1",
+				tool_call: {
+					shellToolCall: {
+						args: { command: "echo hi" },
+						result: { success: { stdout: "hi\n", exitCode: 0 } },
+					},
+				},
+			},
+			{
+				sessionId: "s1",
+				toolUseCache: cache,
+				terminalOutput: "delta",
+				streamedShellOutput,
+			},
+		);
+		// Only the completion status/exit update is sent, not a duplicate terminal_output_delta.
+		expect(done.notifications).toHaveLength(1);
+		expect(done.notifications[0]?.update).toMatchObject({
+			sessionUpdate: "tool_call_update",
+			status: "completed",
+		});
+	});
+
+	it("emits markdown plan_update for createPlan when client supports plan updates", () => {
+		const cache: Record<string, CachedToolUse> = {};
+		mapCursorEventToAcp(
+			{
+				type: "tool_call",
+				subtype: "started",
+				call_id: "plan_1",
+				tool_call: { createPlanToolCall: { args: { plan: "# Plan\n- Step 1" } } },
+			},
+			{ sessionId: "s1", toolUseCache: cache, supportsPlanUpdate: true },
+		);
+
+		const done = mapCursorEventToAcp(
+			{
+				type: "tool_call",
+				subtype: "completed",
+				call_id: "plan_1",
+				tool_call: {
+					createPlanToolCall: {
+						args: { plan: "# Plan\n- Step 1" },
+						result: { success: {} },
+					},
+				},
+			},
+			{ sessionId: "s1", toolUseCache: cache, supportsPlanUpdate: true },
+		);
+
+		expect(done.notifications[1]).toEqual({
+			sessionId: "s1",
+			update: {
+				sessionUpdate: "plan_update",
+				plan: {
+					type: "markdown",
+					planId: "plan_1",
+					content: "# Plan\n- Step 1",
+				},
 			},
 		});
 	});

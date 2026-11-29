@@ -1,4 +1,4 @@
-import { AvailableCommand } from "@agentclientprotocol/sdk";
+import { AvailableCommand } from "@agentclientprotocol/sdk/unstable";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -65,6 +65,8 @@ export interface SlashCommandContext {
 	onModelChanged?: (modelId: string) => Promise<void>;
 	/** Called after `/login` or `/logout`. */
 	onLoginChanged?: () => void;
+	/** Called by `/summarize` (or `/compact`) to compact conversation context. */
+	onSummarize?: () => Promise<string>;
 }
 
 export interface SlashCommandResult {
@@ -87,6 +89,16 @@ const BUILTIN_SLASH_COMMANDS: AvailableCommand[] = [
 	{ name: "login", description: "Sign in to the Cursor SDK", input: null },
 	{ name: "logout", description: "Sign out of the Cursor SDK", input: null },
 	{ name: "status", description: "Show login status", input: null },
+	{
+		name: "summarize",
+		description: "Summarize the conversation to free context",
+		input: null,
+	},
+	{
+		name: "compact",
+		description: "Summarize the conversation to free context",
+		input: null,
+	},
 	{
 		name: "version",
 		description: `Show adapter version and build time (${adapterVersion()})`,
@@ -533,6 +545,20 @@ export async function handleSlashCommand(
 				await context.onModeChanged(nextMode);
 			}
 			return { handled: true, responseText: `Mode set to ${modeDisplayName(nextMode)}` };
+		}
+
+		case "summarize":
+		case "compact": {
+			if (!context.onSummarize) {
+				return {
+					handled: true,
+					responseText: "Conversation summarization is not available in this session.",
+				};
+			}
+			return {
+				handled: true,
+				responseText: await context.onSummarize(),
+			};
 		}
 
 		default:

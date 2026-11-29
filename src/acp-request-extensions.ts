@@ -2,7 +2,7 @@ import type {
 	ClientCapabilities,
 	InitializeRequest,
 	NewSessionRequest,
-} from "@agentclientprotocol/sdk";
+} from "@agentclientprotocol/sdk/unstable";
 
 /** Non-standard mode/model fields some ACP clients send on initialize or session/new. */
 export type LooseSessionDefaults = {

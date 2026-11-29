@@ -1,4 +1,4 @@
-import type { McpServer } from "@agentclientprotocol/sdk";
+import type { McpServer } from "@agentclientprotocol/sdk/unstable";
 import {
 	Agent,
 	Cursor,
@@ -6,6 +6,7 @@ import {
 	type McpServerConfig,
 	type Run,
 	type SDKAgent,
+	type SDKConnectionState,
 	type SDKMessage,
 	type SendOptions,
 } from "@cursor/sdk";
@@ -26,6 +27,8 @@ import type {
 	ForkChatOptions,
 	RunPromptOptions,
 	RunPromptResult,
+	SummarizeChatOptions,
+	SummarizeChatResult,
 } from "./cursor-runner.js";
 import { forkLocalAgent, type OpenLocalAgentStore } from "./cursor-sdk-fork.js";
 import { CursorTransportFailure } from "./cursor-transport-failure.js";
@@ -46,6 +49,7 @@ interface ManagedAgent {
 	agent: SDKAgent;
 	configKey: string;
 	cwd: string;
+	onConnectionStateChange?: (state: SDKConnectionState) => void;
 }
 
 interface PromptHooks {
@@ -164,6 +168,7 @@ export class CursorSdkRunner implements CursorRunner {
 		private readonly apiKey: string | undefined = getCursorApiKey(),
 		private readonly logger: Logger = console,
 		private readonly openStore?: OpenLocalAgentStore,
+		private readonly cancellationDrainTimeoutMs: number = CANCELLATION_DRAIN_TIMEOUT_MS,
 	) {}
 
 	/** Sessions that open together, for example after an IDE restart, share one request. */
@@ -215,6 +220,86 @@ export class CursorSdkRunner implements CursorRunner {
 
 	async createChat(): Promise<string> {
 		return `${PENDING_AGENT_PREFIX}${randomUUID()}`;
+	}
+
+	async deleteChat(backendSessionId: string, workspace: string): Promise<void> {
+		await this.closeChat(backendSessionId);
+		if (!isResumableAgentId(backendSessionId)) {
+			return;
+		}
+		try {
+			await Agent.delete(backendSessionId, {
+				cwd: workspace,
+				...(this.apiKey ? { apiKey: this.apiKey } : {}),
+			});
+		} catch (error) {
+			if (sdkErrorDetails(error).errorCode === "agent_not_found") {
+				return;
+			}
+			throw error;
+		}
+	}
+
+	async summarizeChat(options: SummarizeChatOptions): Promise<SummarizeChatResult> {
+		if (!isResumableAgentId(options.backendSessionId)) {
+			throw new Error("No saved conversation to summarize yet.");
+		}
+		const runOptions: RunPromptOptions = {
+			workspace: options.workspace,
+			workspaceRoots: options.workspaceRoots,
+			backendSessionId: options.backendSessionId,
+			prompt: "",
+			modelId: options.modelId,
+			modelCatalog: options.modelCatalog,
+			thinkingLevel: options.thinkingLevel,
+			fastValue: options.fastValue,
+			contextValue: options.contextValue,
+			mcpServers: options.mcpServers,
+			reviewPolicy: options.reviewPolicy,
+		};
+		const cached = this.agents.get(options.backendSessionId);
+		const configKey = this.agentConfig(runOptions).key;
+		let agent: SDKAgent;
+		if (cached && cached.cwd === options.workspace && cached.configKey === configKey) {
+			agent = cached.agent;
+		} else {
+			if (cached) {
+				this.retireAgent(cached.agent);
+			}
+			const listenerRef: { current?: (state: SDKConnectionState) => void } = {};
+			agent = await this.withCurrentModelCatalog(
+				async () =>
+					await Agent.resume(
+						options.backendSessionId,
+						this.agentOptions(runOptions, listenerRef),
+					),
+			);
+			const managed: ManagedAgent = { agent, cwd: options.workspace, configKey };
+			listenerRef.current = (state) => managed.onConnectionStateChange?.(state);
+			this.agents.set(options.backendSessionId, managed);
+		}
+		if (typeof agent.summarize !== "function") {
+			throw new Error("Conversation summarization is not supported by this SDK agent.");
+		}
+
+		const run = await agent.summarize();
+		let fallback = false;
+		for await (const message of run.stream()) {
+			if (message.type === "summary" && message.fallback) {
+				fallback = true;
+			}
+			for (const adapted of sdkMessageToCursorStreamEvent(message)) {
+				await options.onEvent?.(adapted);
+			}
+		}
+		const finished = await run.wait();
+		if (finished.status === "error") {
+			throw new Error(finished.error?.message ?? finished.result ?? "Summarization failed");
+		}
+		return {
+			...(finished.result ? { summary: finished.result } : {}),
+			...(fallback ? { fallback: true } : {}),
+		};
 	}
 
 	async forkChat(options: ForkChatOptions): Promise<string | undefined> {
@@ -320,7 +405,14 @@ export class CursorSdkRunner implements CursorRunner {
 				if (cancelled || runEnded || !run?.steer) {
 					return "revert_to_followup";
 				}
-				return await run.steer(text);
+				const outcome = await run.steer(text);
+				if (
+					outcome === "complete_delivered" ||
+					(typeof outcome === "object" && outcome.outcome === "queued")
+				) {
+					return "complete_delivered";
+				}
+				return "revert_to_followup";
 			},
 		};
 	}
@@ -374,7 +466,13 @@ export class CursorSdkRunner implements CursorRunner {
 			}
 
 			const modelCallIds = new Set<string>();
-			const mcpServers = sdkMcpServers(options.mcpServers);
+			let lastModelCallContextTokens: number | undefined;
+			const managedAgent = this.agents.get(agent.agentId);
+			if (managedAgent) {
+				managedAgent.onConnectionStateChange = (state) => {
+					void options.onEvent?.({ type: "connection_state", ...state });
+				};
+			}
 			const sendOptions: SendOptions = {
 				model: buildSdkModelSelection(
 					options.modelId ?? "auto",
@@ -383,13 +481,37 @@ export class CursorSdkRunner implements CursorRunner {
 					options.fastValue,
 					options.contextValue,
 				),
-				onDelta: ({ update }) => {
+				onDelta: async ({ update }) => {
 					if (update.type === "tool-call-started") {
 						modelCallIds.add(update.modelCallId);
+					} else if (update.type === "model-call-completed") {
+						const exactTokens = update.usage.inputTokens + update.usage.outputTokens;
+						lastModelCallContextTokens = exactTokens;
+						await options.onEvent?.({
+							type: "model_call_usage",
+							context_tokens: exactTokens,
+						});
+					} else if (update.type === "shell-tool-call-delta") {
+						await options.onEvent?.({
+							type: "shell_output_delta",
+							call_id: update.callId,
+							stream: update.stream,
+							content: update.content,
+						});
+					} else if (update.type === "tool-call-delta") {
+						await options.onEvent?.({
+							type: "subagent_delta",
+							call_id: update.callId,
+							task_update: update.taskUpdate,
+						});
+					} else if (update.type === "summary" && update.summary) {
+						await options.onEvent?.({
+							type: "summary_text",
+							text: update.summary,
+						});
 					}
 				},
 				...(options.modeId === "plan" ? { mode: "plan" as const } : {}),
-				...(mcpServers ? { mcpServers } : {}),
 			};
 
 			this.logger.log?.(
@@ -446,10 +568,16 @@ export class CursorSdkRunner implements CursorRunner {
 						continue;
 					}
 					if (message.type === "usage") {
-						// Tool-calling model calls plus the final reply call.
+						// Use exact final model-call context tokens when available, else estimate.
 						await emit(
-							sdkUsageToCursorUsageEvent(message.usage, modelCallIds.size + 1),
+							sdkUsageToCursorUsageEvent(
+								message.usage,
+								modelCallIds.size + 1,
+								lastModelCallContextTokens,
+							),
 						);
+						modelCallIds.clear();
+						lastModelCallContextTokens = undefined;
 						continue;
 					}
 					for (const adapted of sdkMessageToCursorStreamEvent(message)) {
@@ -550,6 +678,13 @@ export class CursorSdkRunner implements CursorRunner {
 				this.logger.error("[cursor-acp] Unable to report the failed run", emitError);
 			}
 			return { events, resultEvent, stderr, exitCode: hooks.isCancelled() ? 0 : 1 };
+		} finally {
+			if (agent) {
+				const managed = this.agents.get(agent.agentId);
+				if (managed) {
+					managed.onConnectionStateChange = undefined;
+				}
+			}
 		}
 	}
 
@@ -575,7 +710,7 @@ export class CursorSdkRunner implements CursorRunner {
 			new Promise<{ settled: false }>((resolve) => {
 				timeout = setTimeout(
 					() => resolve({ settled: false }),
-					CANCELLATION_DRAIN_TIMEOUT_MS,
+					this.cancellationDrainTimeoutMs,
 				);
 			}),
 		]);
@@ -685,6 +820,13 @@ export class CursorSdkRunner implements CursorRunner {
 		for (const agent of Array.from(this.agents.values(), (managed) => managed.agent)) {
 			this.retireAgent(agent);
 		}
+		if (typeof Agent.disposeLocalStores === "function") {
+			try {
+				await Agent.disposeLocalStores();
+			} catch (error) {
+				this.logger.warn?.("[cursor-acp] Failed to dispose SDK local stores", error);
+			}
+		}
 	}
 
 	private retireAgent(agent: SDKAgent): void {
@@ -707,17 +849,26 @@ export class CursorSdkRunner implements CursorRunner {
 		// deliberately resumes with Auto-review disabled for that one whole-turn retry.
 		const autoReview = options.reviewPolicy !== "run-everything";
 		const ask = options.modeId === "ask";
+		const mcpServers = sdkMcpServers(options.mcpServers);
 		return {
 			autoReview,
 			ask,
-			key: JSON.stringify({ autoReview, ask, roots: options.workspaceRoots ?? [] }),
+			mcpServers,
+			key: JSON.stringify({
+				autoReview,
+				ask,
+				roots: options.workspaceRoots ?? [],
+				mcpServers: mcpServers ?? null,
+			}),
 		};
 	}
 
-	private agentOptions(options: RunPromptOptions): AgentOptions {
+	private agentOptions(
+		options: RunPromptOptions,
+		connectionStateRef?: { current?: (state: SDKConnectionState) => void },
+	): AgentOptions {
 		applyCursorCliAttributionEnvironment(options.workspace);
 		const config = this.agentConfig(options);
-		const mcpServers = sdkMcpServers(options.mcpServers);
 		return {
 			...(this.apiKey ? { apiKey: this.apiKey } : {}),
 			model: buildSdkModelSelection(
@@ -727,13 +878,22 @@ export class CursorSdkRunner implements CursorRunner {
 				options.fastValue,
 				options.contextValue,
 			),
-			local: buildLocalAgentOptions(
-				options.workspace,
-				config.autoReview,
-				options.workspaceRoots,
-			),
+			local: {
+				...buildLocalAgentOptions(
+					options.workspace,
+					config.autoReview,
+					options.workspaceRoots,
+				),
+				...(connectionStateRef
+					? {
+							onConnectionStateChange: (state: SDKConnectionState) => {
+								connectionStateRef.current?.(state);
+							},
+						}
+					: {}),
+			},
 			...(config.ask ? { tools: [] } : {}),
-			...(mcpServers ? { mcpServers } : {}),
+			...(config.mcpServers ? { mcpServers: config.mcpServers } : {}),
 		};
 	}
 
@@ -753,21 +913,26 @@ export class CursorSdkRunner implements CursorRunner {
 				return { agent: cached.agent, created: false };
 			}
 			if (cached) {
-				cached.agent.close();
-				this.agents.delete(backendSessionId);
+				this.retireAgent(cached.agent);
 			}
 
 			if (isResumableAgentId(backendSessionId)) {
 				try {
+					const listenerRef: { current?: (state: SDKConnectionState) => void } = {};
 					const agent = await this.withCurrentModelCatalog(
 						async () =>
-							await Agent.resume(backendSessionId, this.agentOptions(options)),
+							await Agent.resume(
+								backendSessionId,
+								this.agentOptions(options, listenerRef),
+							),
 					);
-					this.agents.set(backendSessionId, {
+					const managed: ManagedAgent = {
 						agent,
 						cwd: options.workspace,
 						configKey,
-					});
+					};
+					listenerRef.current = (state) => managed.onConnectionStateChange?.(state);
+					this.agents.set(backendSessionId, managed);
 					return { agent, created: false };
 				} catch (error) {
 					if (sdkErrorDetails(error).errorCode !== "agent_not_found") {
@@ -782,13 +947,16 @@ export class CursorSdkRunner implements CursorRunner {
 			}
 		}
 
+		const listenerRef: { current?: (state: SDKConnectionState) => void } = {};
 		const agent = await this.withCurrentModelCatalog(
-			async () => await Agent.create(this.agentOptions(options)),
+			async () => await Agent.create(this.agentOptions(options, listenerRef)),
 		);
 		if (backendSessionId) {
 			this.agents.delete(backendSessionId);
 		}
-		this.agents.set(agent.agentId, { agent, cwd: options.workspace, configKey });
+		const managed: ManagedAgent = { agent, cwd: options.workspace, configKey };
+		listenerRef.current = (state) => managed.onConnectionStateChange?.(state);
+		this.agents.set(agent.agentId, managed);
 		return { agent, created: true, ...(missingAgentId ? { missingAgentId } : {}) };
 	}
 }

@@ -24,15 +24,16 @@ This is an `ai-assisted` personal project aimed at bringing Cursor's agent into 
 - **Automatic retry for temporary failures**: When Cursor rate-limits a run or the connection drops, the adapter retries once a second, up to 30 times, and sends a notice when it starts retrying. Cancel stops the wait. If tools already ran, the retry asks the model to check the current state and continue instead of resending the prompt. Usage-limit, sign-in, and conversation-length errors are not retried. Each of these errors says what happened and whether earlier edits were kept, and the raw SDK error (code, request id, model) is logged to stderr.
 - **Model parameters**: Canonical SDK model IDs, thinking/reasoning/effort levels, fast values, context window sizes, and variants flow into SDK model selections. The adapter keeps the catalog's original parameter ids.
 - **New models**: The SDK checks a model against a model list that it reads once per process. When Cursor adds a model after the adapter started, the adapter checks the model against the current list instead, so the new model works without a restart. Sessions that open within 30 s share one model list request.
-- **Context window and token usage**: Models with an SDK `context` parameter (for example `272k` / `1m`) get a **Context** selector. After each turn, the adapter returns the turn's token counts in the ACP prompt response (`usage`) and sends a `usage_update` with the tokens in context and the window size.
+- **Context window and token usage**: Models with an SDK `context` parameter (for example `272k` / `1m`) get a **Context** selector. During and after each turn, the adapter updates context window usage from exact SDK per-model-call token counts (`model-call-completed`), returns the turn's token counts in the ACP prompt response (`usage`), and sends `usage_update` with the tokens in context and the window size.
+- **Conversation compaction**: `/summarize` (alias `/compact`) compacts conversation context via `agent.summarize()`. Compaction progress and summaries stream via ACP `compaction_update` and `compaction_summary_chunk` when the client advertises `clientCapabilities.session.compaction`, or via `notice` updates otherwise.
 - **Session cost**: After each turn, and when a session is resumed or loaded, the adapter reads the billed cost of each SDK agent of the session (`Agent.getUsage`) and sends the total in `usage_update.cost`. `amount` is the amount Cursor charged, in USD (0 for usage included in your plan). `_meta.rawCostUsd` is the undiscounted model token cost. Cursor reports cost some seconds after a turn, so the adapter reads it again 10 s and 30 s after the turn. If the model has no `context` parameter, the update has `size: 0` (window size unknown). Cursor makes this data available only on some accounts. On other accounts the SDK returns `feature_unavailable`, and the adapter sends no cost.
-- **MCP and images**: ACP-provided stdio/HTTP/SSE MCP servers and image chunks are forwarded to the SDK.
-- **Tool calls**: Each SDK tool gets a title and an ACP kind, for example `Grep "beta" in src` as a search or `Delete a.txt` as a delete. A file edit shows its diff, and search, list, and lint results show as text. Shell output goes to the client terminal view when the client advertises `_meta.terminal_output` (Zed) or `_meta.terminal_output_delta` (JetBrains Air), and else to a code block. A todo list becomes an ACP plan.
+- **MCP and images**: ACP-provided stdio/HTTP/SSE MCP servers and image chunks (inline data or HTTP/HTTPS URLs) are forwarded to the SDK.
+- **Tool calls**: Each SDK tool gets a title and an ACP kind, for example `Grep "beta" in src` as a search or `Delete a.txt` as a delete. A file edit shows its diff, and search, list, and lint results show as text. Shell output streams live to the client terminal view when the client advertises `_meta.terminal_output` (Zed) or `_meta.terminal_output_delta` (JetBrains Air), and else to a code block. A todo list becomes an ACP plan, and `createPlan` emits a markdown `plan_update` when the client advertises `clientCapabilities.plan`.
 - **Agent, Plan, and Ask**: Plan uses the SDK's `plan` send mode. Ask creates a no-tools SDK agent.
 
 ### Wrapper compatibility
 
-- **ACP session lifecycle**: Supports `new`, `load`, `resume`, `fork`, and `close` session operations. `session/close` cancels the running turn and frees the session's SDK agent; a later `session/resume` or `session/load` restores the session.
+- **ACP session lifecycle**: Supports `new`, `load`, `resume`, `fork`, `close`, `delete`, `status`, `options`, `set_title`, and `list` session operations, plus `auth/status` and `logout`. `session/close` cancels the running turn and frees the session's SDK agent; a later `session/resume` or `session/load` restores the session. `session/delete` removes local history and deletes the local SDK agent. Initial `configOptions` on `session/new`, `session/load`, and `session/resume` are applied in order.
 - **Session persistence & history replay**: Stores the visible history locally: the user messages, including messages sent into a running turn, and the assistant replies, also the part of a reply before a cancel or an error. `session/load` replays this history before it answers, as the protocol requires. `session/resume` and `session/fork` do not replay it, because the client already has it. Resume and load continue the saved local SDK agent, so the model keeps the full earlier context. If that agent is not in the SDK store, the adapter starts a new agent and sends a notice.
 - **Session fork**: `session/fork` copies the source session's local SDK agent (its conversation checkpoint and record) to a new agent, and copies the visible history and the mode, model, and parameter settings. If the source is in a turn, the fork starts from the last finished turn. If the agent cannot be copied, the first prompt of the fork carries the visible history (the newest 100,000 characters) and the adapter sends a notice. The SDK has no fork API, so the copy uses the SDK's public `LocalAgentStore` interface.
 - **Session listing**: Lists past local sessions with optional cwd filtering and pagination
@@ -48,7 +49,7 @@ This is an `ai-assisted` personal project aimed at bringing Cursor's agent into 
 - The SDK exposes no interactive per-tool approval callback. ACP approval therefore retries the complete turn without Auto Review; work completed before the blocked call may be repeated.
 - Auto Review reduces confirmation noise but is not a security boundary. Use sandboxing and normal least-privilege practices for untrusted workspaces.
 - `debug` mode is not exposed.
-- Context usage is an estimate. The SDK reports one token sum for all model calls in a turn, so for turns with tool calls the adapter estimates the size of the last call. For models that do not advertise a `context` parameter, the SDK does not report the window size. Thus `usage_update` is sent for them only to carry the session cost, with `size: 0`.
+- For models that do not advertise a `context` parameter, the SDK does not report the window size. Thus `usage_update` is sent for them only to carry the session cost, with `size: 0`. For non-SDK runners that do not emit per-model-call token counts, context usage falls back to a linear-growth estimate.
 
 ## Breaking changes (SDK backend and Auto Review default)
 
@@ -84,9 +85,11 @@ The same notice is linked from [`docs/breaking-changes.md`](docs/breaking-change
 | `/model`   | Switch or display the current model              |
 | `/mode`    | Switch or display the current mode               |
 | `/status`  | Show authentication and session status           |
-| `/login`   | Authenticate with Cursor                         |
-| `/logout`  | Sign out of Cursor                               |
-| `/version` | Show adapter version, build time, and start time |
+| `/login`     | Authenticate with Cursor                         |
+| `/logout`    | Sign out of Cursor                               |
+| `/summarize` | Summarize the conversation to free context       |
+| `/compact`   | Alias for `/summarize`                           |
+| `/version`   | Show adapter version, build time, and start time |
 
 Project and user slash commands/skills discovered by the adapter are added to the ACP command list. Skills are found in every `.cursor/skills` and `.agents/skills` directory in the workspace, including nested ones (hidden directories and `node_modules` are skipped). A skill nearer to the workspace root overrides a nested skill with the same name. Text after a skill command, as in `/deploy to staging`, goes to the model after the skill.
 
@@ -97,7 +100,7 @@ nub install
 nub run build
 ```
 
-This compiles the project and produces the `cursor-acp` binary entry point at `./dist/index.js`. `nub install` also runs a guarded postinstall patch so the pinned `@cursor/sdk` honors global commit and PR attribution settings. If Cursor changes that runtime code, installation fails instead of silently ignoring the settings.
+This compiles the project and produces the `cursor-acp` binary entry point at `./dist/index.js`. `@cursor/sdk` natively honors global commit and PR attribution settings from `~/.cursor/cli-config.json` (or `$CURSOR_CONFIG_DIR/cli-config.json`) when the `user` setting source is enabled.
 
 ### Adding to PATH
 
@@ -319,8 +322,6 @@ src/
 ├── tools.ts              # Tool definitions
 ├── utils.ts              # Utility functions
 └── tests/                # Test files
-scripts/
-└── patch-cursor-sdk-attribution.mjs  # Postinstall SDK attribution patch
 ```
 
 ## Configuration

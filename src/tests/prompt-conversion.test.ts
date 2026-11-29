@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { PromptRequest } from "@agentclientprotocol/sdk";
+import type { PromptRequest } from "@agentclientprotocol/sdk/unstable";
 import {
 	parseLeadingSlashCommand,
 	promptToCursorImages,
@@ -69,6 +69,27 @@ describe("prompt conversion", () => {
 			{ data: "aW1hZ2U=", mimeType: "image/png" },
 			{ data: "c291cmNlIGltYWdl", mimeType: "image/jpeg" },
 		]);
+	});
+
+	it("supports URL-only images and skips empty image chunks", () => {
+		const request: PromptRequest = {
+			sessionId: "s1",
+			prompt: [
+				{
+					type: "image",
+					data: "",
+					uri: "https://example.com/diagram.png",
+					mimeType: "image/png",
+				},
+				{
+					type: "image",
+					data: "",
+					mimeType: "image/png",
+				},
+			],
+		};
+
+		expect(promptToCursorImages(request)).toEqual([{ url: "https://example.com/diagram.png" }]);
 	});
 
 	it("parses mcp marker without treating it as an argument", () => {

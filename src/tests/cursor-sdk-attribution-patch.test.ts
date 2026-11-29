@@ -2,11 +2,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-
-const ATTRIBUTION_ENV_NAMES = [
-	"CURSOR_ACP_ATTRIBUTE_COMMITS_TO_AGENT",
-	"CURSOR_ACP_ATTRIBUTE_PRS_TO_AGENT",
-] as const;
+import { buildLocalAgentOptions, LOCAL_SETTING_SOURCES } from "../cursor-sdk-local-options.js";
 
 function runtimeSources(directory: string): string {
 	return readdirSync(directory)
@@ -15,8 +11,13 @@ function runtimeSources(directory: string): string {
 		.join("\n");
 }
 
-describe("patched Cursor SDK attribution fallback", () => {
-	it("ships the cursor-acp attribution override in every JavaScript runtime variant", () => {
+describe("Cursor SDK native global attribution support", () => {
+	it("enables the user setting source so @cursor/sdk loads global cli-config.json attribution", () => {
+		expect(LOCAL_SETTING_SOURCES).toContain("user");
+		expect(buildLocalAgentOptions("/tmp/workspace", true).settingSources).toContain("user");
+	});
+
+	it("ships native cli-config.json attribution loading in every JavaScript runtime variant", () => {
 		const esmEntry = fileURLToPath(import.meta.resolve("@cursor/sdk"));
 		const distDirectory = resolve(dirname(esmEntry), "..");
 		const variants = [
@@ -26,16 +27,10 @@ describe("patched Cursor SDK attribution fallback", () => {
 		];
 
 		for (const source of variants) {
-			for (const envName of ATTRIBUTION_ENV_NAMES) {
-				const envIndex = source.indexOf(envName);
-				expect(
-					envIndex,
-					`${envName} is missing from an SDK runtime variant`,
-				).toBeGreaterThan(-1);
-				expect(
-					source.slice(Math.max(0, envIndex - 300), envIndex + envName.length + 100),
-				).toContain("attribute");
-			}
+			expect(source).toContain("attributionConfigProvider");
+			expect(source).toContain("cli-config.json");
+			expect(source).toContain("attributeCommitsToAgent");
+			expect(source).toContain("attributePRsToAgent");
 		}
 	});
 });

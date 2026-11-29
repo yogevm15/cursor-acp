@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
 import * as readline from "node:readline";
-import { SessionInfo, SessionNotification } from "@agentclientprotocol/sdk";
+import { SessionInfo, SessionNotification } from "@agentclientprotocol/sdk/unstable";
 import { normalizeModeId, SessionModeId } from "./settings.js";
 
 const NO_TITLE_PLACEHOLDER = "[no title]";
@@ -37,12 +37,14 @@ export interface SessionMetaEntry {
 	thinkingLevel?: string;
 	fastValue?: string;
 	contextValue?: string;
+	title?: string;
 }
 
 interface SessionListEntry {
 	type?: string;
 	sessionId?: string;
 	cwd?: string;
+	title?: string;
 	isSidechain?: boolean;
 	message?: {
 		content?: unknown;
@@ -57,10 +59,25 @@ export function encodeProjectPath(projectPath: string): string {
 	return projectPath.replace(/^\//, "").replace(/\//g, "-").replace(/:/g, "-");
 }
 
+function isSafeSessionId(sessionId: string): boolean {
+	return (
+		sessionId.length > 0 &&
+		!sessionId.includes("/") &&
+		!sessionId.includes("\\") &&
+		!sessionId.includes("\0") &&
+		sessionId !== "." &&
+		sessionId !== ".." &&
+		!sessionId.includes("..")
+	);
+}
+
 /**
  * Build the full path to a session file.
  */
 export function sessionFilePath(cwd: string, sessionId: string): string {
+	if (!isSafeSessionId(sessionId)) {
+		throw new Error(`Invalid session ID: ${sessionId}`);
+	}
 	const encodedPath = encodeProjectPath(cwd);
 	return path.join(getCursorAcpConfigDir(), "sessions", encodedPath, `${sessionId}.jsonl`);
 }
@@ -102,6 +119,7 @@ export async function recordSessionMeta(
 		thinkingLevel?: string;
 		fastValue?: string;
 		contextValue?: string;
+		title?: string;
 	},
 ): Promise<void> {
 	const entry: SessionMetaEntry = {
@@ -115,11 +133,50 @@ export async function recordSessionMeta(
 		thinkingLevel: meta.thinkingLevel,
 		fastValue: meta.fastValue,
 		contextValue: meta.contextValue,
+		...(meta.title !== undefined ? { title: meta.title } : {}),
 	};
 	await ensureSessionDir(cwd);
 	const filePath = sessionFilePath(cwd, sessionId);
 	const line = JSON.stringify(entry) + "\n";
 	await fs.promises.appendFile(filePath, line, "utf-8");
+}
+
+/**
+ * Record an explicit session title in an existing session file.
+ */
+export async function recordSessionTitle(
+	filePath: string,
+	cwd: string,
+	sessionId: string,
+	title: string,
+): Promise<void> {
+	const entry: SessionMetaEntry = {
+		type: "session_meta",
+		timestamp: new Date().toISOString(),
+		sessionId,
+		cwd,
+		title,
+	};
+	await fs.promises.appendFile(filePath, JSON.stringify(entry) + "\n", "utf-8");
+}
+
+/**
+ * Delete a persisted session file if it exists.
+ */
+export async function deleteSessionFile(filePath: string): Promise<void> {
+	try {
+		await fs.promises.unlink(filePath);
+	} catch (error: unknown) {
+		if (
+			typeof error === "object" &&
+			error !== null &&
+			"code" in error &&
+			(error as { code?: string }).code === "ENOENT"
+		) {
+			return;
+		}
+		throw error;
+	}
 }
 
 /**
@@ -135,6 +192,7 @@ export async function readSessionMeta(filePath: string): Promise<{
 	thinkingLevel?: string;
 	fastValue?: string;
 	contextValue?: string;
+	title?: string;
 }> {
 	try {
 		const content = await fs.promises.readFile(filePath, "utf-8");
@@ -147,6 +205,7 @@ export async function readSessionMeta(filePath: string): Promise<{
 		let lastThinkingLevel: string | undefined;
 		let lastFastValue: string | undefined;
 		let lastContextValue: string | undefined;
+		let lastTitle: string | undefined;
 		for (const line of lines) {
 			try {
 				const entry = JSON.parse(line) as {
@@ -158,6 +217,7 @@ export async function readSessionMeta(filePath: string): Promise<{
 					thinkingLevel?: string;
 					fastValue?: string;
 					contextValue?: string;
+					title?: string;
 				};
 				if (entry.type !== "session_meta") {
 					continue;
@@ -187,6 +247,9 @@ export async function readSessionMeta(filePath: string): Promise<{
 				if (typeof entry.contextValue === "string" && entry.contextValue.trim()) {
 					lastContextValue = entry.contextValue.trim();
 				}
+				if (typeof entry.title === "string" && entry.title.trim()) {
+					lastTitle = entry.title.trim();
+				}
 			} catch {
 				continue;
 			}
@@ -200,6 +263,7 @@ export async function readSessionMeta(filePath: string): Promise<{
 			thinkingLevel: lastThinkingLevel,
 			fastValue: lastFastValue,
 			contextValue: lastContextValue,
+			...(lastTitle !== undefined ? { title: lastTitle } : {}),
 		};
 	} catch {
 		// file not readable
@@ -259,6 +323,9 @@ export async function recordAssistantMessage(
  * then falling back to scanning all project directories.
  */
 export async function findSessionFile(sessionId: string, cwd: string): Promise<string | null> {
+	if (!isSafeSessionId(sessionId)) {
+		return null;
+	}
 	const fileName = `${sessionId}.jsonl`;
 
 	// Fast path: check the expected location based on cwd
@@ -298,7 +365,7 @@ export async function findSessionFile(sessionId: string, cwd: string): Promise<s
 /**
  * Sanitize a title by truncating and cleaning up whitespace.
  */
-function sanitizeTitle(text: string): string {
+export function sanitizeSessionTitle(text: string): string {
 	const MAX_TITLE_LENGTH = 128;
 	const sanitized = text
 		.replace(/[\r\n]+/g, " ")
@@ -308,6 +375,10 @@ function sanitizeTitle(text: string): string {
 		return sanitized;
 	}
 	return sanitized.slice(0, MAX_TITLE_LENGTH - 3) + "...";
+}
+
+function sanitizeTitle(text: string): string {
+	return sanitizeSessionTitle(text);
 }
 
 function extractTitleFromContent(content: unknown): string | undefined {
@@ -377,6 +448,7 @@ export async function listSessions(cwd?: string): Promise<SessionInfo[]> {
 					const sessionId = file.replace(".jsonl", "");
 					let parsedAnyEntry = false;
 					let hasConversationEntry = false;
+					let customTitle: string | undefined;
 					let userTitle: string | undefined;
 					let conversationTitle: string | undefined;
 					let sessionCwd: string | undefined;
@@ -402,21 +474,25 @@ export async function listSessions(cwd?: string): Promise<SessionInfo[]> {
 							}
 
 							if (
+								entry.type === "session_meta" &&
+								typeof entry.title === "string" &&
+								entry.title.trim()
+							) {
+								customTitle = sanitizeTitle(entry.title);
+							}
+
+							if (
 								!conversationTitle &&
 								(entry.type === "user" || entry.type === "assistant")
 							) {
 								hasConversationEntry = true;
 								conversationTitle = extractTitleFromContent(entry.message?.content);
+							} else if (entry.type === "user" || entry.type === "assistant") {
+								hasConversationEntry = true;
 							}
 
 							if (!userTitle && entry.type === "user") {
 								userTitle = extractTitleFromContent(entry.message?.content);
-							}
-
-							// Keep scanning until both values are discovered, since cwd can
-							// appear in later entries after the first user message.
-							if (userTitle && sessionCwd) {
-								break;
 							}
 						} catch {
 							continue;
@@ -445,7 +521,8 @@ export async function listSessions(cwd?: string): Promise<SessionInfo[]> {
 					allSessions.push({
 						sessionId,
 						cwd: sessionCwd,
-						title: userTitle ?? conversationTitle ?? NO_TITLE_PLACEHOLDER,
+						title:
+							customTitle ?? userTitle ?? conversationTitle ?? NO_TITLE_PLACEHOLDER,
 						updatedAt,
 					});
 				} catch {

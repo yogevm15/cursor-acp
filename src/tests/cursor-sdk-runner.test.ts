@@ -14,6 +14,8 @@ const sdkMocks = vi.hoisted(() => ({
 	agentCreate: vi.fn(),
 	agentResume: vi.fn(),
 	agentGetUsage: vi.fn(),
+	agentDelete: vi.fn(),
+	agentDisposeLocalStores: vi.fn(),
 	modelList: vi.fn(),
 }));
 
@@ -27,6 +29,8 @@ vi.mock("@cursor/sdk", () => ({
 		create: sdkMocks.agentCreate,
 		resume: sdkMocks.agentResume,
 		getUsage: sdkMocks.agentGetUsage,
+		delete: sdkMocks.agentDelete,
+		disposeLocalStores: sdkMocks.agentDisposeLocalStores,
 	},
 	Cursor: { models: { list: sdkMocks.modelList } },
 }));
@@ -318,7 +322,7 @@ describe("CursorSdkRunner", () => {
 		);
 		expect(agent.send).toHaveBeenCalledWith(
 			{ text: "inspect", images: [{ data: "aW1hZ2U=", mimeType: "image/png" }] },
-			expect.objectContaining({ mcpServers: expect.any(Object) }),
+			expect.not.objectContaining({ mcpServers: expect.anything() }),
 		);
 	});
 
@@ -631,21 +635,19 @@ describe("CursorSdkRunner", () => {
 	});
 
 	it("retires an SDK agent when cancelled dispatch does not settle", async () => {
-		vi.useFakeTimers();
 		const agent = {
 			agentId: "agent-real",
 			close: vi.fn(),
 			send: vi.fn(() => new Promise<never>(() => {})),
 		};
 		sdkMocks.agentCreate.mockResolvedValue(agent);
-		const runner = new CursorSdkRunner("test-key", logger);
+		const runner = new CursorSdkRunner("test-key", logger, undefined, 20);
 		const prompt = runner.startPrompt({ workspace: "/tmp/project", prompt: "hello" });
 		while (agent.send.mock.calls.length === 0) {
 			await Promise.resolve();
 		}
 
 		prompt.cancel();
-		await vi.advanceTimersByTimeAsync(15_000);
 		const result = await prompt.completed;
 
 		expect(agent.close).toHaveBeenCalledOnce();
@@ -935,5 +937,174 @@ describe("CursorSdkRunner", () => {
 			]),
 		);
 		expect(result.resultEvent).toMatchObject({ subtype: "cancelled", is_error: false });
+	});
+
+	it("reports exact model-call context tokens, live shell/subagent deltas, and connection state", async () => {
+		const usage = {
+			inputTokens: 25_000,
+			outputTokens: 500,
+			cacheReadTokens: 10_000,
+			cacheWriteTokens: 1_000,
+			totalTokens: 25_500,
+		};
+		let capturedOnConnectionState: ((state: unknown) => void) | undefined;
+		const agent = {
+			agentId: "agent-deltas",
+			close: vi.fn(),
+			send: vi.fn(
+				async (
+					_message: unknown,
+					options?: { onDelta?: (args: { update: unknown }) => Promise<void> | void },
+				) => {
+					capturedOnConnectionState?.({ state: "reconnecting", attempt: 1 });
+					await options?.onDelta?.({
+						update: {
+							type: "shell-tool-call-delta",
+							callId: "sh-1",
+							modelCallId: "mc-1",
+							stream: "stdout",
+							content: "line 1\n",
+						},
+					});
+					await options?.onDelta?.({
+						update: {
+							type: "tool-call-delta",
+							callId: "task-1",
+							modelCallId: "mc-1",
+							taskUpdate: { type: "text-delta", text: "subagent chunk" },
+						},
+					});
+					await options?.onDelta?.({
+						update: {
+							type: "model-call-completed",
+							modelCallId: "mc-2",
+							usage: {
+								inputTokens: 14_000,
+								outputTokens: 250,
+								cacheReadTokens: 10_000,
+								cacheWriteTokens: 0,
+							},
+						},
+					});
+					return sdkRun([
+						{ type: "usage", agent_id: "agent-deltas", run_id: "r1", usage },
+					]);
+				},
+			),
+		};
+		sdkMocks.agentCreate.mockImplementation(
+			async (opts: { local?: { onConnectionStateChange?: (state: unknown) => void } }) => {
+				capturedOnConnectionState = opts.local?.onConnectionStateChange;
+				return agent;
+			},
+		);
+
+		const runner = new CursorSdkRunner("test-key", logger);
+		const streamed: CursorStreamEvent[] = [];
+		await runner.startPrompt({
+			workspace: "/tmp/project",
+			prompt: "go",
+			onEvent: (event) => {
+				streamed.push(event);
+			},
+		}).completed;
+
+		expect(streamed).toContainEqual({
+			type: "connection_state",
+			state: "reconnecting",
+			attempt: 1,
+		});
+		expect(streamed).toContainEqual({
+			type: "shell_output_delta",
+			call_id: "sh-1",
+			stream: "stdout",
+			content: "line 1\n",
+		});
+		expect(streamed).toContainEqual({
+			type: "subagent_delta",
+			call_id: "task-1",
+			task_update: { type: "text-delta", text: "subagent chunk" },
+		});
+		expect(streamed).toContainEqual({
+			type: "model_call_usage",
+			context_tokens: 14_250,
+		});
+		expect(streamed).toContainEqual({
+			type: "usage",
+			usage,
+			model_calls: 1,
+			exact_context_tokens: 14_250,
+		});
+	});
+
+	it("treats SDK queued steer outcomes as delivered", async () => {
+		let finishStream!: () => void;
+		const streamFinished = new Promise<void>((resolve) => {
+			finishStream = resolve;
+		});
+		const run = {
+			...sdkRun(),
+			steer: vi.fn(async () => ({ outcome: "queued" as const })),
+			async *stream() {
+				await streamFinished;
+				for (const item of []) yield item;
+			},
+		};
+		sdkMocks.agentCreate.mockResolvedValue({
+			agentId: "agent-steer",
+			close: vi.fn(),
+			send: vi.fn(async () => run),
+		});
+
+		const runner = new CursorSdkRunner("test-key", logger);
+		const prompt = runner.startPrompt({ workspace: "/tmp/project", prompt: "hello" });
+		const outcome = await prompt.steer!("follow up");
+		finishStream();
+		await prompt.completed;
+
+		expect(outcome).toBe("complete_delivered");
+	});
+
+	it("summarizes, deletes chats, and disposes local stores", async () => {
+		const summarizeRun = sdkRun([
+			{ type: "summary", agent_id: "agent-1", run_id: "r-sum", status: "running" },
+			{ type: "summary", agent_id: "agent-1", run_id: "r-sum", status: "completed" },
+		]);
+		summarizeRun.wait.mockResolvedValue({ status: "finished", result: "Compact summary" });
+		const agent = {
+			agentId: "agent-1",
+			close: vi.fn(),
+			send: vi.fn(async () => sdkRun()),
+			summarize: vi.fn(async () => summarizeRun),
+		};
+		sdkMocks.agentResume.mockResolvedValue(agent);
+		sdkMocks.agentDelete.mockResolvedValue(undefined);
+		sdkMocks.agentDisposeLocalStores.mockResolvedValue(undefined);
+
+		const runner = new CursorSdkRunner("test-key", logger);
+		const events: CursorStreamEvent[] = [];
+		const summary = await runner.summarizeChat({
+			backendSessionId: "agent-1",
+			workspace: "/tmp/project",
+			onEvent: (event) => {
+				events.push(event);
+			},
+		});
+
+		expect(summary).toEqual({ summary: "Compact summary" });
+		expect(events).toEqual([
+			{ type: "summary", status: "running" },
+			{ type: "summary", status: "completed" },
+		]);
+
+		await runner.deleteChat("agent-1", "/tmp/project");
+		expect(agent.close).toHaveBeenCalledOnce();
+		expect(sdkMocks.agentDelete).toHaveBeenCalledWith("agent-1", {
+			cwd: "/tmp/project",
+			apiKey: "test-key",
+		});
+
+		await runner.dispose();
+		expect(sdkMocks.agentDisposeLocalStores).toHaveBeenCalledOnce();
 	});
 });
