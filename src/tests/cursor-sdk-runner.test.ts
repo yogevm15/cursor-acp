@@ -1,4 +1,4 @@
-import type { ToolApprovalHandler } from "@cursor/sdk";
+import type { McpElicitationHandler, ToolApprovalHandler } from "@cursor/sdk";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
 	CursorStreamEvent,
@@ -1384,7 +1384,7 @@ describe("CursorSdkRunner", () => {
 		expect(JSON.stringify(events[2])).not.toContain("rejected");
 	});
 
-	it("repeats the new chat prefix until the model has answered", async () => {
+	it("repeats the new chat prefix until a run has completed", async () => {
 		const agent = sdkAgent("agent-new");
 		agent.send.mockResolvedValueOnce({
 			...sdkRun(),
@@ -1676,6 +1676,240 @@ describe("CursorSdkRunner", () => {
 			).rejects.toThrow("client gone");
 			expect(run.cancel).toHaveBeenCalledOnce();
 		});
+	});
+
+	describe("an interrupted turn", () => {
+		const base = {
+			workspace: "/tmp/project",
+			backendSessionId: "agent-saved",
+			prompt: "hello",
+			newChatPromptPrefix: "<skills/>",
+		};
+
+		function sdkError(code: string, isRetryable = false) {
+			return Object.assign(new Error(`Refused: ${code}`), { code, isRetryable });
+		}
+
+		function interruptedRun() {
+			return {
+				...sdkRun([assistantText("Working")]),
+				wait: vi.fn(async () => ({
+					status: "error",
+					error: { message: "Connection lost", code: "unavailable" },
+				})),
+			};
+		}
+
+		function resumableAgent(agentId = "agent-saved") {
+			return {
+				...sdkAgent(agentId),
+				resumeTurn: vi.fn(async (_options: Record<string, unknown>) => sdkRun()),
+			};
+		}
+
+		it("continues after the agent was closed, with the options of the prompt", async () => {
+			const first = resumableAgent();
+			first.send.mockResolvedValue(interruptedRun() as never);
+			const second = resumableAgent();
+			const steer = vi.fn(async () => "complete_delivered");
+			const steered = deferred();
+			second.resumeTurn.mockResolvedValue({
+				...sdkRun(),
+				steer,
+				async *stream() {
+					await steered.promise;
+					yield* [];
+				},
+			} as never);
+			sdkMocks.agentResume.mockResolvedValueOnce(first).mockResolvedValueOnce(second);
+			const runner = new CursorSdkRunner("test-key", logger);
+			const options: RunPromptOptions = {
+				...base,
+				modelId: "gpt-5.6",
+				modeId: "plan",
+				onToolApproval: async () => ({ approved: true }),
+				onMcpElicitation: async () => "accept",
+			};
+
+			const interrupted = await runner.startPrompt(options).completed;
+			await runner.closeChat("agent-saved");
+			const resumed = runner.startPrompt({ ...options, resumeTurn: true });
+			await expect(resumed.steer?.("also this")).resolves.toBe("complete_delivered");
+			steered.resolve();
+
+			expect(interrupted.resultEvent).toMatchObject({ is_error: true, resumable: true });
+			await expect(resumed.completed).resolves.toMatchObject({ exitCode: 0 });
+			expect(second.send).not.toHaveBeenCalled();
+			expect(second.resumeTurn).toHaveBeenCalledExactlyOnceWith({
+				model: { id: "gpt-5.6" },
+				onDelta: expect.any(Function),
+				local: {
+					onToolApproval: expect.any(Function),
+					onMcpElicitation: expect.any(Function),
+				},
+			});
+		});
+
+		it.each(["resume_nothing_saved", "resume_missing_last_run"])(
+			"sends the prompt again with its prefix after %s",
+			async (code) => {
+				const agent = resumableAgent("agent-new");
+				agent.send.mockResolvedValueOnce(interruptedRun() as never);
+				agent.resumeTurn.mockRejectedValue(sdkError(code));
+				sdkMocks.agentCreate.mockResolvedValue(agent);
+				const runner = new CursorSdkRunner("test-key", logger);
+
+				await runner.startPrompt({ ...base, backendSessionId: undefined }).completed;
+				const result = await runner.startPrompt({
+					...base,
+					backendSessionId: "agent-new",
+					resumeTurn: true,
+				}).completed;
+
+				expect(eventNames(result.events)).toEqual([
+					"system:init",
+					"system:prompt_resent",
+					"result:success",
+				]);
+				expect(agent.send.mock.calls.map(([message]: unknown[]) => message)).toEqual([
+					"<skills/>\n\nhello",
+					"<skills/>\n\nhello",
+				]);
+				expect(agent.close).not.toHaveBeenCalled();
+			},
+		);
+
+		it("sends no prefix after a turn that could be resumed", async () => {
+			const agent = resumableAgent("agent-new");
+			agent.send.mockResolvedValueOnce(interruptedRun() as never);
+			agent.resumeTurn.mockResolvedValue(interruptedRun() as never);
+			sdkMocks.agentCreate.mockResolvedValue(agent);
+			const runner = new CursorSdkRunner("test-key", logger);
+			const saved = { ...base, backendSessionId: "agent-new" };
+
+			await runner.startPrompt({ ...base, backendSessionId: undefined }).completed;
+			await runner.startPrompt({ ...saved, resumeTurn: true }).completed;
+			await runner.startPrompt({ ...saved, prompt: "next" }).completed;
+
+			expect(agent.send).toHaveBeenLastCalledWith("next", expect.anything());
+		});
+
+		it("ends the turn when its final answer was already saved", async () => {
+			const agent = resumableAgent();
+			agent.resumeTurn.mockRejectedValue(sdkError("resume_not_interrupted"));
+			sdkMocks.agentResume.mockResolvedValue(agent);
+			const runner = new CursorSdkRunner("test-key", logger);
+
+			const result = await runner.startPrompt({ ...base, resumeTurn: true }).completed;
+
+			expect(result.resultEvent).toMatchObject({ subtype: "success", is_error: false });
+			expect(agent.send).not.toHaveBeenCalled();
+			expect(agent.close).not.toHaveBeenCalled();
+		});
+
+		it("stays resumable while another run keeps the agent busy", async () => {
+			const agent = resumableAgent();
+			agent.resumeTurn.mockRejectedValue(sdkError("agent_busy", true));
+			sdkMocks.agentResume.mockResolvedValue(agent);
+			const runner = new CursorSdkRunner("test-key", logger);
+
+			const result = await runner.startPrompt({ ...base, resumeTurn: true }).completed;
+
+			expect(result.resultEvent).toMatchObject({
+				error_code: "agent_busy",
+				retryable: true,
+				resumable: true,
+			});
+			expect(agent.send).not.toHaveBeenCalled();
+		});
+
+		it("is not resumable when no run started or the run finished", async () => {
+			const agent = resumableAgent();
+			agent.send.mockRejectedValueOnce(sdkError("unavailable", true));
+			const diagnostic = "Error: RetriableError: WritableIterable is closed";
+			agent.send.mockResolvedValueOnce(sdkRun([assistantText(diagnostic)]));
+			sdkMocks.agentResume.mockResolvedValue(agent);
+			const runner = new CursorSdkRunner("test-key", logger);
+
+			for (const subtype of ["error", "transport_error"]) {
+				const { resultEvent } = await runner.startPrompt(base).completed;
+				expect(resultEvent).toMatchObject({ subtype, is_error: true });
+				expect(resultEvent).not.toHaveProperty("resumable");
+			}
+		});
+
+		it("does not send the prompt when it is cancelled before the refusal", async () => {
+			const agent = resumableAgent();
+			const resuming = deferred();
+			const refused = deferred();
+			agent.resumeTurn.mockImplementation(async () => {
+				resuming.resolve();
+				await refused.promise;
+				throw sdkError("resume_nothing_saved");
+			});
+			sdkMocks.agentResume.mockResolvedValue(agent);
+			const runner = new CursorSdkRunner("test-key", logger);
+
+			const run = runner.startPrompt({ ...base, resumeTurn: true });
+			await resuming.promise;
+			run.cancel();
+			refused.resolve();
+
+			await expect(run.completed).resolves.toMatchObject({
+				resultEvent: { subtype: "cancelled" },
+			});
+			expect(agent.send).not.toHaveBeenCalled();
+		});
+	});
+
+	it("asks for a browser step of an MCP server until the prompt ends", async () => {
+		const handler = deferred<McpElicitationHandler>();
+		const runEnds = deferred();
+		sdkMocks.agentCreate.mockResolvedValue({
+			agentId: "agent-real",
+			close: vi.fn(),
+			send: vi.fn(async (_: unknown, { local }: { local: { onMcpElicitation: never } }) => {
+				handler.resolve(local.onMcpElicitation);
+				return {
+					...sdkRun(),
+					async *stream() {
+						yield toolCall({ name: "mcp" });
+						await runEnds.promise;
+					},
+				};
+			}),
+		});
+		const asked = vi.fn<NonNullable<RunPromptOptions["onMcpElicitation"]>>();
+		asked.mockResolvedValueOnce("accept").mockImplementationOnce(async (_request, signal) => {
+			runEnds.resolve();
+			await new Promise((resolve) => signal.addEventListener("abort", resolve));
+			return "decline";
+		});
+		const { completed } = new CursorSdkRunner("test-key", logger).startPrompt({
+			workspace: "/tmp/project",
+			prompt: "go",
+			onMcpElicitation: asked,
+		});
+		const step = {
+			serverName: "tracker",
+			toolName: "list_issues",
+			elicitationId: "e1",
+			url: "https://tracker.example/connect",
+			message: "Connect your account",
+		};
+		const elicit = await handler.promise;
+		const sdkRequest = {
+			...step,
+			mode: "url",
+			host: "tracker.example",
+			toolCallId: "call-1",
+		} as const;
+
+		await expect(elicit(sdkRequest)).resolves.toEqual({ action: "accept" });
+		await expect(elicit(sdkRequest)).resolves.toEqual({ action: "decline" });
+
+		expect(asked).toHaveBeenCalledWith({ ...step, callId: "call-1" }, expect.any(AbortSignal));
+		await completed;
 	});
 
 	describe("tool approval", () => {

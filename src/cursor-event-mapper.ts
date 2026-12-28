@@ -25,6 +25,12 @@ export interface CachedToolUse {
 /** The running tool calls that were reported to the client, by their ACP tool call ID. */
 export type ToolUseCache = Record<string, CachedToolUse>;
 
+export interface ReportedToolCalls {
+	toolUseCache: ToolUseCache;
+	/** Every tool call that the client knows, also the ones that have ended. */
+	knownToolCalls: Set<string>;
+}
+
 /**
  * How the client shows shell output: `terminal` for clients with the `terminal_output`
  * extension (Zed), `delta` for clients with `terminal_output_delta` (JetBrains Air), and
@@ -45,6 +51,8 @@ export function terminalOutputMode(clientMeta: unknown): TerminalOutputMode {
 export interface MappingContext {
 	sessionId: string;
 	toolUseCache: ToolUseCache;
+	/** Every tool call that the client knows. A resumed turn can report a call again. */
+	knownToolCalls?: Set<string>;
 	logger?: Logger;
 	terminalOutput?: TerminalOutputMode;
 	/** Tool call IDs that already emitted live shell output deltas. */
@@ -224,20 +232,23 @@ function mapToolCallStarted(
 	context: MappingContext,
 ): MappingResult {
 	context.toolUseCache[toolCallId] = { toolCallId, payload };
+	const isKnown = context.knownToolCalls?.has(toolCallId) === true;
+	context.knownToolCalls?.add(toolCallId);
 
-	const hasTerminal = baseToolName(payload.toolName) === "shell" && context.terminalOutput;
+	const createsTerminal =
+		baseToolName(payload.toolName) === "shell" && context.terminalOutput && !isKnown;
 	return {
 		notifications: [
 			{
 				sessionId: context.sessionId,
 				update: {
-					sessionUpdate: "tool_call",
+					sessionUpdate: isKnown ? "tool_call_update" : "tool_call",
 					toolCallId,
 					status: "in_progress",
 					rawInput: payload.args,
 					_meta: {
 						cursorCli: { toolName: payload.toolName },
-						...(hasTerminal
+						...(createsTerminal
 							? { terminal_info: shellTerminalInfo(toolCallId, payload.args) }
 							: {}),
 					},

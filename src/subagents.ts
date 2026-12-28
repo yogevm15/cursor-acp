@@ -27,7 +27,10 @@ export class SubagentTracker {
 	private readonly childByAgentId = new Map<string, string>();
 	/** Parent tool call ID to child session ID, for children that still work. */
 	private readonly running = new Map<string, string>();
-	/** Parent tool call ID to the `messageId` of the delegated prompt. */
+	/**
+	 * Parent tool call ID to the `messageId` of the delegated prompt. It stays after the call
+	 * has ended, because a resumed turn can report the call again.
+	 */
 	private readonly promptIds = new Map<string, string>();
 	/** Parent tool call ID to the streamed child reply `messageId`, when deltas arrived. */
 	private readonly streamedReplyIds = new Map<string, string>();
@@ -74,7 +77,6 @@ export class SubagentTracker {
 			this.stateUpdate(childSessionId, state),
 		);
 		this.running.clear();
-		this.promptIds.clear();
 		this.streamedReplyIds.clear();
 		return notifications;
 	}
@@ -177,7 +179,6 @@ export class SubagentTracker {
 		toolCallId: string,
 		result: Record<string, unknown> | undefined,
 	): SessionNotification[] {
-		this.promptIds.delete(toolCallId);
 		const childSessionId = this.running.get(toolCallId);
 		if (!childSessionId) {
 			return [];

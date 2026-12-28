@@ -30,6 +30,10 @@ function createTestClient(): TestCursorAcpClient {
 			this.permissionCalls.push(params);
 			return { outcome: { outcome: "cancelled" } };
 		},
+		async createElicitation() {
+			return { action: "cancel" };
+		},
+		async completeElicitation() {},
 		async readTextFile() {
 			return { content: "" };
 		},

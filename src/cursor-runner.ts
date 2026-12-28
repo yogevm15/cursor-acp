@@ -32,12 +32,32 @@ export interface ToolApprovalRequest {
 /** The model gets the `reason` of a rejection. */
 export type ToolApprovalDecision = { approved: true } | { approved: false; reason: string };
 
+/** A step in the browser that an MCP server needs before it can do a tool call. */
+export interface McpElicitationRequest {
+	/** The `call_id` of the call in the events. The calls of subagents have no events. */
+	callId: string;
+	serverName: string;
+	toolName?: string;
+	elicitationId: string;
+	url: string;
+	message: string;
+}
+
+/** `accept` means that the user has done the step, so that the tool call runs again. */
+export type McpElicitationAnswer = "accept" | "decline" | "cancel";
+
 export interface RunPromptOptions {
 	workspace: string;
 	/** All workspace roots, `workspace` first. Project rules and skills load from each. */
 	workspaceRoots?: string[];
 	prompt: string;
-	/** Added before `prompt` until a new backend chat has answered for the first time. */
+	/**
+	 * Continues the interrupted turn of the backend chat from its last saved step. When the
+	 * backend has saved nothing of it, the runner sends `prompt` after an event of the type
+	 * `system` and the subtype `prompt_resent`. Only for a turn with a `resumable` failure.
+	 */
+	resumeTurn?: boolean;
+	/** Added before `prompt` until a new backend chat has completed a run. */
 	newChatPromptPrefix?: string;
 	images?: CursorPromptImage[];
 	backendSessionId?: string;
@@ -61,10 +81,19 @@ export interface RunPromptOptions {
 		request: ToolApprovalRequest,
 		signal: AbortSignal,
 	) => Promise<ToolApprovalDecision>;
+	/**
+	 * Asks for the browser steps of MCP servers; without it the servers are told that the
+	 * client cannot do them. The CLI runner cannot ask. An abort of `signal` ends the wait.
+	 */
+	onMcpElicitation?: (
+		request: McpElicitationRequest,
+		signal: AbortSignal,
+	) => Promise<McpElicitationAnswer>;
 }
 
 export interface RunPromptResult {
 	events: CursorStreamEvent[];
+	/** A failure is `resumable` when `resumeTurn` can continue the turn. */
 	resultEvent?: CursorStreamEvent;
 	stderr: string;
 	exitCode: number;

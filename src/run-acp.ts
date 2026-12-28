@@ -22,6 +22,12 @@ function createCursorAcpClient(client: AgentContext): CursorAcpClient {
 				cancellationSignal: signal,
 				stopWaitingOnCancel: true,
 			}),
+		createElicitation: (params, signal) =>
+			client.request(methods.client.elicitation.create, params, {
+				cancellationSignal: signal,
+				stopWaitingOnCancel: true,
+			}),
+		completeElicitation: (params) => client.notify(methods.client.elicitation.complete, params),
 		readTextFile: (params) => client.request(methods.client.fs.readTextFile, params),
 		writeTextFile: (params) => client.request(methods.client.fs.writeTextFile, params),
 		extMethod: (method, params) => client.request<Record<string, unknown>>(method, params),

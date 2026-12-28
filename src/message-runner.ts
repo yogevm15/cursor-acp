@@ -6,8 +6,8 @@ import { estimateContextTokens, measuredUsageFromEvent } from "./context-usage.j
 import type { CursorAcpClient } from "./cursor-acp-client.js";
 import {
 	mapCursorEventToAcp,
+	type ReportedToolCalls,
 	terminalOutputMode,
-	type ToolUseCache,
 } from "./cursor-event-mapper.js";
 import {
 	continuationPrompt,
@@ -23,6 +23,7 @@ import type {
 	RunPromptResult,
 } from "./cursor-runner.js";
 import { environmentKeyName } from "./cursor-sdk-config.js";
+import { McpElicitor } from "./mcp-elicitation.js";
 import { findParameterModelInCatalog } from "./model-id.js";
 import { settlePendingSteers } from "./prompt-turn.js";
 import type { SessionNotifier } from "./session-notifier.js";
@@ -39,11 +40,16 @@ import { SubagentTracker } from "./subagents.js";
 import { ToolApprover } from "./tool-approval.js";
 import type { Logger } from "./utils.js";
 
-/** What the events of one Cursor run have shown so far. */
-interface RunProgress {
+/** What the attempts to run one message have shown so far. */
+interface MessageProgress extends ReportedToolCalls {
 	toolsRan: boolean;
-	toolUseCache: ToolUseCache;
 	streamedShellOutput: Set<string>;
+	/** The earlier history that the first attempt had to send with the message. */
+	historyPrefix?: string;
+	/** Messages that were sent into the turn before this one started. */
+	earlierSteers: number;
+	/** Set when the last attempt stopped in a turn that the backend may continue. */
+	interrupted?: { modeId: RunPromptOptions["modeId"] };
 }
 
 type StopReason = PromptResponse["stopReason"];
@@ -54,6 +60,7 @@ type StopReason = PromptResponse["stopReason"];
  */
 export class MessageRunner {
 	private readonly approver: ToolApprover;
+	private readonly elicitor: McpElicitor;
 
 	constructor(
 		private readonly runner: CursorRunner,
@@ -65,23 +72,30 @@ export class MessageRunner {
 		private readonly onSignInFailure: () => void,
 	) {
 		this.approver = new ToolApprover(client, notifier, logger);
+		this.elicitor = new McpElicitor(client, notifier);
 	}
 
 	/**
-	 * Retries a rate-limited or interrupted run with backoff. Once a failed attempt has run
-	 * tools, later attempts ask the model to continue instead of resending the prompt.
+	 * Retries a rate-limited or interrupted run with backoff. A retry continues the turn from
+	 * its last saved step. When that is not possible, it resends the prompt, or asks the model
+	 * to continue when tools have already run.
 	 */
 	async run(session: SessionState, turn: PromptTurn, message: UserMessage): Promise<StopReason> {
-		let toolsRan = false;
+		const progress: MessageProgress = {
+			toolsRan: false,
+			toolUseCache: {},
+			knownToolCalls: new Set(),
+			streamedShellOutput: new Set(),
+			historyPrefix: session.historyPromptPrefix,
+			earlierSteers: turn.steered.length,
+		};
 		for (let retries = 0; ; retries++) {
-			const attemptPrompt = toolsRan ? continuationPrompt(message.text) : message.text;
 			try {
-				return await this.runOnce(session, turn, attemptPrompt, message.images);
+				return await this.runOnce(session, turn, message, progress);
 			} catch (error) {
 				if (!(error instanceof CursorRunError)) {
 					throw error;
 				}
-				toolsRan ||= error.toolsRan;
 				const delayMs = this.retryDelaysMs[retries];
 				if (!error.failure.retryable || delayMs === undefined) {
 					throw await this.reportRunFailure(session, error, turn.toolsRan, retries);
@@ -173,29 +187,32 @@ export class MessageRunner {
 	private async runOnce(
 		session: SessionState,
 		turn: PromptTurn,
-		promptText: string,
-		images: RunPromptOptions["images"],
+		message: UserMessage,
+		progress: MessageProgress,
 	): Promise<StopReason> {
-		const progress: RunProgress = {
-			toolsRan: false,
-			toolUseCache: {},
-			streamedShellOutput: new Set(),
-		};
-		const { modeId, reviewPolicy } = modeToRunnerOptions(session, this.logger);
-
 		await this.ensureLegacyBackendSessionId(session);
 		// No wait after this check: from `activeRun` on, a cancellation stops the run itself.
 		if (turn.signal.aborted) {
 			return "cancelled";
 		}
 
+		const { modeId, reviewPolicy } = modeToRunnerOptions(session, this.logger);
+		// A resumed turn keeps its mode, so a change to Plan, for example, needs a new prompt.
+		const resumeTurn =
+			progress.interrupted !== undefined && progress.interrupted.modeId === modeId;
+		progress.interrupted = undefined;
+		// The runner sends the prompt of a resumed turn only when Cursor has nothing of the turn.
+		const historyPrefix = resumeTurn ? progress.historyPrefix : session.historyPromptPrefix;
+		const promptText = progress.toolsRan ? continuationPrompt(message.text) : message.text;
+
 		turn.reply.endStep();
 		const run = this.runner.startPrompt({
 			...runnerSessionOptions(session),
 			backendSessionId: session.backendSessionId,
-			prompt: (session.historyPromptPrefix ?? "") + promptText,
+			prompt: (historyPrefix ?? "") + promptText,
+			resumeTurn,
 			newChatPromptPrefix: nestedWorkspaceSkillsPrompt(session.customSkills, session.cwd),
-			images,
+			images: message.images,
 			modeId,
 			reviewPolicy,
 			onEvent: async (event) => await this.handleRunEvent(session, turn, progress, event),
@@ -205,7 +222,18 @@ export class MessageRunner {
 						onToolApproval: async (request, signal) =>
 							await this.approver.decide(
 								session,
-								progress.toolUseCache,
+								progress,
+								request,
+								AbortSignal.any([signal, turn.signal]),
+							),
+					}
+				: {}),
+			...(this.notifier.clientCapabilities?.elicitation?.url != null
+				? {
+						onMcpElicitation: async (request, signal) =>
+							await this.elicitor.ask(
+								session,
+								progress,
 								request,
 								AbortSignal.any([signal, turn.signal]),
 							),
@@ -223,7 +251,7 @@ export class MessageRunner {
 			if (turn.signal.aborted) {
 				return "cancelled";
 			}
-			throw new CursorRunError(failureFromThrown(error), progress.toolsRan);
+			throw new CursorRunError(failureFromThrown(error));
 		}
 		await this.endRun(session, turn);
 		if (turn.signal.aborted) {
@@ -251,7 +279,10 @@ export class MessageRunner {
 			return "max_turn_requests";
 		}
 
-		throw new CursorRunError(failure, progress.toolsRan);
+		if (resultEvent.resumable === true) {
+			progress.interrupted = { modeId };
+		}
+		throw new CursorRunError(failure);
 	}
 
 	async ensureLegacyBackendSessionId(session: SessionState): Promise<void> {
@@ -278,10 +309,27 @@ export class MessageRunner {
 		}
 	}
 
+	/** Cursor saved nothing of the interrupted run, so it must get everything again. */
+	private async handlePromptResent(
+		session: SessionState,
+		turn: PromptTurn,
+		progress: MessageProgress,
+	): Promise<void> {
+		for (const entry of turn.steered.slice(progress.earlierSteers)) {
+			if (entry.state === "delivered") {
+				entry.state = "run";
+			}
+		}
+		if (session.historyPromptPrefix !== progress.historyPrefix) {
+			session.historyPromptPrefix = progress.historyPrefix;
+			await persistSessionMeta(session);
+		}
+	}
+
 	private async handleRunEvent(
 		session: SessionState,
 		turn: PromptTurn,
-		progress: RunProgress,
+		progress: MessageProgress,
 		event: CursorStreamEvent,
 	): Promise<void> {
 		if (event.type === "connection_state") {
@@ -305,6 +353,11 @@ export class MessageRunner {
 				"Cursor warning",
 				String(event.text),
 			);
+			return;
+		}
+
+		if (event.type === "system" && event.subtype === "prompt_resent") {
+			await this.handlePromptResent(session, turn, progress);
 			return;
 		}
 
@@ -353,6 +406,7 @@ export class MessageRunner {
 		const mapped = mapCursorEventToAcp(event, {
 			sessionId: session.sessionId,
 			toolUseCache: progress.toolUseCache,
+			knownToolCalls: progress.knownToolCalls,
 			logger: this.logger,
 			terminalOutput: terminalOutputMode(this.notifier.clientCapabilities?._meta),
 			streamedShellOutput: progress.streamedShellOutput,

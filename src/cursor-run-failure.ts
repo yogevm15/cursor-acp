@@ -136,12 +136,9 @@ export function failureFromThrown(error: unknown): CursorRunFailure {
 	return classifyCursorFailure({ message: errorMessage(error), ...sdkErrorDetails(error) });
 }
 
-/** A failed Cursor run, with whether any tool call ran before it failed. */
+/** A failed Cursor run. */
 export class CursorRunError extends Error {
-	constructor(
-		readonly failure: CursorRunFailure,
-		readonly toolsRan: boolean,
-	) {
+	constructor(readonly failure: CursorRunFailure) {
 		super(failure.message);
 		this.name = "CursorRunError";
 	}
@@ -206,7 +203,7 @@ export function describeCursorFailure(
 	return { title, description: parts.join(" ") };
 }
 
-/** Sent instead of the original prompt when tools already ran in a failed attempt. */
+/** Sent when tools already ran in a failed attempt and its turn cannot be resumed. */
 export function continuationPrompt(originalPrompt: string): string {
 	return [
 		"Your previous response was interrupted by a temporary Cursor server error.",

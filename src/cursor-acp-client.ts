@@ -1,5 +1,8 @@
 import type {
 	AuthStatusUpdateNotification,
+	CompleteElicitationNotification,
+	CreateElicitationRequest,
+	CreateElicitationResponse,
 	ReadTextFileRequest,
 	ReadTextFileResponse,
 	RequestPermissionRequest,
@@ -18,6 +21,12 @@ export type CursorAcpClient = {
 		params: RequestPermissionRequest,
 		signal?: AbortSignal,
 	): Promise<RequestPermissionResponse>;
+	/** An abort of `signal` withdraws the request and rejects at once. */
+	createElicitation(
+		params: CreateElicitationRequest,
+		signal?: AbortSignal,
+	): Promise<CreateElicitationResponse>;
+	completeElicitation(params: CompleteElicitationNotification): Promise<void>;
 	readTextFile(params: ReadTextFileRequest): Promise<ReadTextFileResponse>;
 	writeTextFile(params: WriteTextFileRequest): Promise<WriteTextFileResponse>;
 	extMethod(method: string, params: Record<string, unknown>): Promise<Record<string, unknown>>;

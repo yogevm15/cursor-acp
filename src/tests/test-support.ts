@@ -75,7 +75,7 @@ export type LegacyPromptHandler = (
 	promptText: string,
 	options: Pick<
 		RunPromptOptions,
-		"backendSessionId" | "reviewPolicy" | "onEvent" | "onToolApproval"
+		"backendSessionId" | "reviewPolicy" | "onEvent" | "onToolApproval" | "onMcpElicitation"
 	>,
 ) => Promise<{
 	events: CursorStreamEvent[];

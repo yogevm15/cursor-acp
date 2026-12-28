@@ -4,6 +4,9 @@ import path from "node:path";
 import type {
 	AuthStatusUpdateNotification,
 	ClientCapabilities,
+	CompleteElicitationNotification,
+	CreateElicitationRequest,
+	CreateElicitationResponse,
 	RequestPermissionRequest,
 	RequestPermissionResponse,
 	SessionNotification,
@@ -54,6 +57,9 @@ export class FakeClient implements CursorAcpClient {
 	updates: SessionNotification[] = [];
 	authStatusUpdates: AuthStatusUpdateNotification[] = [];
 	permissionCalls: RequestPermissionRequest[] = [];
+	elicitations: CreateElicitationRequest[] = [];
+	completedElicitations: string[] = [];
+	elicitationAction = "accept";
 	extMethodCalls: { method: string; params: Record<string, unknown> }[] = [];
 	extNotificationCalls: { method: string; params: Record<string, unknown> }[] = [];
 	extMethodResponses: Record<string, Record<string, unknown>> = {};
@@ -83,6 +89,18 @@ export class FakeClient implements CursorAcpClient {
 				optionId: allowOption?.optionId ?? params.options[0]?.optionId ?? "allow-once",
 			},
 		};
+	}
+
+	async createElicitation(
+		params: CreateElicitationRequest,
+		_signal?: AbortSignal,
+	): Promise<CreateElicitationResponse> {
+		this.elicitations.push(params);
+		return { action: this.elicitationAction };
+	}
+
+	async completeElicitation(params: CompleteElicitationNotification): Promise<void> {
+		this.completedElicitations.push(params.elicitationId);
 	}
 
 	async extMethod(
@@ -122,6 +140,7 @@ export function createAgentTestHarness(
 	const cancelRun = vi.fn<() => void>();
 	const legacyPromptCalls: {
 		promptText: string;
+		resumeTurn?: boolean;
 		backendSessionId?: string;
 		reviewPolicy?: RunPromptOptions["reviewPolicy"];
 		modelId?: string;
@@ -150,6 +169,7 @@ export function createAgentTestHarness(
 		startPrompt(options: RunPromptOptions) {
 			legacyPromptCalls.push({
 				promptText: options.prompt,
+				resumeTurn: options.resumeTurn,
 				backendSessionId: options.backendSessionId,
 				reviewPolicy: options.reviewPolicy,
 				modelId: options.modelId,
@@ -165,6 +185,7 @@ export function createAgentTestHarness(
 						reviewPolicy: options.reviewPolicy,
 						onEvent: options.onEvent,
 						onToolApproval: options.onToolApproval,
+						onMcpElicitation: options.onMcpElicitation,
 					});
 				}
 				return {

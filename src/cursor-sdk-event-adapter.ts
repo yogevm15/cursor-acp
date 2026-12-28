@@ -146,6 +146,7 @@ export function sdkRunResultToCursorResultEvent(args: {
 	errorCode?: string;
 	requestId?: string;
 	retryable?: boolean;
+	resumable?: boolean;
 }): CursorStreamEvent {
 	if (args.status === "finished") {
 		return {
@@ -166,6 +167,7 @@ export function sdkRunResultToCursorResultEvent(args: {
 		...(args.errorCode ? { error_code: args.errorCode } : {}),
 		...(args.requestId ? { request_id: args.requestId } : {}),
 		...(args.retryable !== undefined ? { retryable: args.retryable } : {}),
+		...(args.resumable ? { resumable: true } : {}),
 	};
 }
 

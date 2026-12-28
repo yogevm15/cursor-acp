@@ -76,6 +76,69 @@ it("ends the prompt when the session closes while a permission request is open",
 	);
 });
 
+it("forwards the browser step of an MCP server to the client", async () => {
+	const answers: unknown[] = [];
+	const runner: CursorRunner = {
+		listModels: async () => [],
+		createChat: async () => "pending-1",
+		startPrompt: ({ onMcpElicitation }) => ({
+			completed: (async () => {
+				answers.push(
+					await onMcpElicitation?.(
+						{
+							callId: "call-1",
+							serverName: "tracker",
+							elicitationId: "e1",
+							url: "https://tracker.example/connect",
+							message: "Connect your account",
+						},
+						new AbortController().signal,
+					),
+				);
+				return successResult();
+			})(),
+			cancel: () => {},
+		}),
+	};
+	const auth = {
+		status: async () => ({ loggedIn: true as const, account: "u@e", raw: "" }),
+	} as CursorAuthClient;
+	const received: unknown[] = [];
+	const client = createClientApp()
+		.onNotification(methods.client.session.update, () => {})
+		.onRequest(methods.client.elicitation.create, ({ params }) => {
+			received.push(params);
+			return { action: "accept" };
+		})
+		.onRequest(methods.client.session.requestPermission, ({ params }) => ({
+			outcome: { outcome: "selected", optionId: params.options[0]!.optionId },
+		}))
+		.onNotification(methods.client.elicitation.complete, ({ params }) => {
+			received.push(params);
+		});
+
+	await client.connectWith(
+		createCursorAcpApp({ runner, auth, logger: noopLogger }),
+		async (peer) => {
+			await peer.request(methods.agent.initialize, {
+				protocolVersion: 1,
+				clientCapabilities: { elicitation: { url: {} } },
+			});
+			const { sessionId } = await peer.request(methods.agent.session.new, {
+				cwd: "/tmp/project",
+				mcpServers: [],
+			});
+			await peer.request(methods.agent.session.prompt, {
+				sessionId,
+				prompt: [{ type: "text", text: "list my issues" }],
+			});
+		},
+	);
+
+	expect(answers).toEqual(["accept"]);
+	expect(received).toMatchObject([{ mode: "url", elicitationId: "e1" }, { elicitationId: "e1" }]);
+});
+
 describe("runAcp", () => {
 	afterEach(() => {
 		vi.restoreAllMocks();
