@@ -379,7 +379,6 @@ describe("ACP SDK 2.12 + Cursor SDK 1.5 features", () => {
 		});
 		await agent.initialize(initRequest());
 		const created = await agent.newSession(newSessionRequest({ cwd: tempDir }));
-		client.updates.length = 0;
 
 		await agent.prompt({
 			sessionId: created.sessionId,
@@ -448,14 +447,13 @@ describe("ACP SDK 2.12 + Cursor SDK 1.5 features", () => {
 			sessionId: created.sessionId,
 			prompt: [{ type: "text", text: "first" }],
 		});
-		await new Promise((resolve) => setTimeout(resolve, 40));
 
-		const usageUpdates = client.updates
-			.map((u) => u.update)
-			.filter((u) => u.sessionUpdate === "usage_update");
-		expect(getChatCost).toHaveBeenCalledTimes(2);
-		expect(usageUpdates[usageUpdates.length - 1]).toMatchObject({
-			cost: { amount: 0.12, currency: "USD", _meta: { rawCostUsd: 0.25 } },
+		await vi.waitFor(() => {
+			expect(client.updates[client.updates.length - 1]?.update).toMatchObject({
+				sessionUpdate: "usage_update",
+				cost: { amount: 0.12, currency: "USD", _meta: { rawCostUsd: 0.25 } },
+			});
 		});
+		expect(getChatCost).toHaveBeenCalledTimes(2);
 	});
 });

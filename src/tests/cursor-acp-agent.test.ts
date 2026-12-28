@@ -1,17 +1,11 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import type {
-	ClientCapabilities,
-	RequestPermissionRequest,
-	RequestPermissionResponse,
-	SessionNotification,
-} from "@agentclientprotocol/sdk/unstable";
+import type { ClientCapabilities, SessionNotification } from "@agentclientprotocol/sdk/unstable";
 import { CursorAcpAgent } from "../cursor-acp-agent.js";
-import type { CursorAcpClient } from "../cursor-acp-client.js";
-import type { CursorStreamEvent, RunPromptOptions } from "../cursor-cli-runner.js";
 import type { SteerOutcome } from "../cursor-runner.js";
+import type { CursorModelDescriptor } from "../model-types.js";
 import {
 	findHistoryForkPoint,
 	readSessionMeta,
@@ -20,296 +14,27 @@ import {
 	recordUserMessage,
 	sessionFilePath,
 } from "../session-storage.js";
-import type { CursorModelDescriptor } from "../model-types.js";
+import {
+	assistantText,
+	chunkMessageIds,
+	createAgentTestHarness,
+	FakeClient,
+	historyLines,
+	isAgentText,
+	shellToolCall,
+	successResult,
+	thinkingText,
+	useTempConfigDir,
+	waitForScheduledUpdates,
+} from "./agent-test-harness.js";
 import {
 	agentTestAccess,
 	getSessionState,
 	initRequest,
 	newSessionRequest,
 } from "./test-support.js";
-import type { LegacyPromptHandler, TestCliRunner } from "./test-support.js";
 
-class FakeClient implements CursorAcpClient {
-	updates: SessionNotification[] = [];
-	permissionCalls: RequestPermissionRequest[] = [];
-	extMethodCalls: { method: string; params: Record<string, unknown> }[] = [];
-	extNotificationCalls: { method: string; params: Record<string, unknown> }[] = [];
-	extMethodResponses: Record<string, Record<string, unknown>> = {};
-
-	async sessionUpdate(params: SessionNotification): Promise<void> {
-		this.updates.push(params);
-	}
-
-	async requestPermission(params: RequestPermissionRequest): Promise<RequestPermissionResponse> {
-		this.permissionCalls.push(params);
-		const allowOption = params.options.find((option) => option.kind.startsWith("allow"));
-		return {
-			outcome: {
-				outcome: "selected",
-				optionId: allowOption?.optionId ?? params.options[0]?.optionId ?? "allow-once",
-			},
-		};
-	}
-
-	async extMethod(
-		method: string,
-		params: Record<string, unknown>,
-	): Promise<Record<string, unknown>> {
-		this.extMethodCalls.push({ method, params });
-		return this.extMethodResponses[method] ?? {};
-	}
-
-	async extNotification(method: string, params: Record<string, unknown>): Promise<void> {
-		this.extNotificationCalls.push({ method, params });
-	}
-
-	async readTextFile(): Promise<{ content: string }> {
-		return { content: "" };
-	}
-
-	async writeTextFile(): Promise<Record<string, never>> {
-		return {};
-	}
-}
-
-function createAgentTestHarness(
-	backendOptions: {
-		models?: CursorModelDescriptor[];
-		promptRetryDelaysMs?: number[];
-		forkChat?: TestCliRunner["forkChat"];
-		getChatCost?: TestCliRunner["getChatCost"];
-		closeChat?: TestCliRunner["closeChat"];
-		dispose?: TestCliRunner["dispose"];
-		/** The login check waits for this promise. */
-		authStatusBlocker?: Promise<void>;
-	} = {},
-) {
-	const client = new FakeClient();
-	let legacyPromptHandler: LegacyPromptHandler | undefined;
-	let steerHandler: ((text: string) => Promise<SteerOutcome>) | undefined;
-	const legacyPromptCalls: {
-		promptText: string;
-		backendSessionId?: string;
-		reviewPolicy?: RunPromptOptions["reviewPolicy"];
-		thinkingLevel?: string;
-		fastValue?: string;
-		contextValue?: string;
-	}[] = [];
-
-	const runner: TestCliRunner = {
-		async createChat() {
-			return "legacy-chat-1";
-		},
-		...(backendOptions.forkChat ? { forkChat: backendOptions.forkChat } : {}),
-		...(backendOptions.getChatCost ? { getChatCost: backendOptions.getChatCost } : {}),
-		...(backendOptions.closeChat ? { closeChat: backendOptions.closeChat } : {}),
-		...(backendOptions.dispose ? { dispose: backendOptions.dispose } : {}),
-		async listModels() {
-			return (
-				backendOptions.models ?? [
-					{ modelId: "auto", name: "Auto", current: true },
-					{ modelId: "gpt-5.4-medium", name: "GPT-5.4" },
-					{ modelId: "gpt-5.4-medium-fast", name: "GPT-5.4 Fast" },
-					{ modelId: "gpt-5.2", name: "GPT-5.2" },
-					{ modelId: "claude-4.5-opus-high", name: "Opus 4.5" },
-				]
-			);
-		},
-		startPrompt(options: RunPromptOptions) {
-			legacyPromptCalls.push({
-				promptText: options.prompt,
-				backendSessionId: options.backendSessionId,
-				reviewPolicy: options.reviewPolicy,
-				thinkingLevel: options.thinkingLevel,
-				fastValue: options.fastValue,
-				contextValue: options.contextValue,
-			});
-			const completed = (async () => {
-				if (legacyPromptHandler) {
-					return await legacyPromptHandler(options.prompt, {
-						backendSessionId: options.backendSessionId,
-						reviewPolicy: options.reviewPolicy,
-						onEvent: options.onEvent,
-					});
-				}
-				return {
-					events: [],
-					resultEvent: { type: "result", subtype: "success", is_error: false },
-					stderr: "",
-					exitCode: 0,
-				};
-			})();
-			return {
-				completed,
-				cancel() {},
-				...(steerHandler ? { steer: steerHandler } : {}),
-			};
-		},
-	};
-
-	const agent = new CursorAcpAgent(client, {
-		auth: {
-			async status() {
-				await backendOptions.authStatusBlocker;
-				return { loggedIn: true as const, account: "u@e", raw: "" };
-			},
-			async ensureLoggedIn() {
-				return { loggedIn: true as const, account: "u@e", raw: "" };
-			},
-			async login() {
-				return { code: 0, stdout: "", stderr: "" };
-			},
-			async logout() {
-				return { code: 0, stdout: "", stderr: "" };
-			},
-		},
-		runner,
-		promptRetryDelaysMs: backendOptions.promptRetryDelaysMs ?? [],
-		costRefreshDelaysMs: [0],
-	});
-
-	return {
-		agent,
-		client,
-		legacyPromptCalls,
-		setLegacyPromptHandler(handler: LegacyPromptHandler) {
-			legacyPromptHandler = handler;
-		},
-		setSteerHandler(handler: (text: string) => Promise<SteerOutcome>) {
-			steerHandler = handler;
-		},
-	};
-}
-
-function createLoggedOutAgentTestHarness() {
-	const client = new FakeClient();
-
-	const agent = new CursorAcpAgent(client, {
-		auth: {
-			async status() {
-				return { loggedIn: false as const, raw: "" };
-			},
-			async ensureLoggedIn() {
-				return { loggedIn: false as const, raw: "" };
-			},
-			async login() {
-				return { code: 0, stdout: "", stderr: "" };
-			},
-			async logout() {
-				return { code: 0, stdout: "", stderr: "" };
-			},
-		},
-		runner: {
-			async listModels() {
-				return [{ modelId: "auto", name: "Auto", current: true }];
-			},
-			async createChat() {
-				return "legacy-chat-1";
-			},
-			startPrompt() {
-				return {
-					completed: Promise.resolve({
-						events: [],
-						resultEvent: { type: "result", subtype: "success", is_error: false },
-						stderr: "",
-						exitCode: 0,
-					}),
-					cancel() {},
-				};
-			},
-		},
-	});
-
-	return { agent };
-}
-
-async function waitForScheduledUpdates(): Promise<void> {
-	await new Promise((resolve) => setTimeout(resolve, 0));
-}
-
-function assistantText(text: string): CursorStreamEvent {
-	return { type: "assistant", message: { content: [{ type: "text", text }] } };
-}
-
-function thinkingText(text: string): CursorStreamEvent {
-	return { type: "thinking", subtype: "delta", text };
-}
-
-function shellToolCall(callId: string, subtype: "started" | "completed"): CursorStreamEvent {
-	return {
-		type: "tool_call",
-		subtype,
-		call_id: callId,
-		tool_call: {
-			shellToolCall: {
-				args: { command: "ls" },
-				...(subtype === "completed" ? { result: { success: { stdout: "a.txt" } } } : {}),
-			},
-		},
-	};
-}
-
-function successResult() {
-	return {
-		events: [],
-		resultEvent: { type: "result", subtype: "success", is_error: false },
-		stderr: "",
-		exitCode: 0,
-	};
-}
-
-function isAgentText(text: string): (notification: SessionNotification) => boolean {
-	return (notification) =>
-		notification.update.sessionUpdate === "agent_message_chunk" &&
-		notification.update.content.type === "text" &&
-		notification.update.content.text === text;
-}
-
-/** The ACP `messageId` of each text and thought chunk, as `kind:text:id`. */
-function chunkMessageIds(updates: SessionNotification[]): Array<[string, string, string]> {
-	return updates.flatMap((notification): Array<[string, string, string]> => {
-		const update = notification.update;
-		if (
-			(update.sessionUpdate === "agent_message_chunk" ||
-				update.sessionUpdate === "agent_thought_chunk") &&
-			update.content.type === "text"
-		) {
-			return [[update.sessionUpdate, update.content.text, update.messageId ?? ""]];
-		}
-		return [];
-	});
-}
-
-/** The user and assistant entries of a session history file, as `role: text`. */
-async function historyLines(cwd: string, sessionId: string): Promise<string[]> {
-	const content = await readFile(sessionFilePath(cwd, sessionId), "utf8");
-	return content
-		.trim()
-		.split("\n")
-		.map((line) => JSON.parse(line) as { type: string; message?: { content: string } })
-		.filter((entry) => entry.type === "user" || entry.type === "assistant")
-		.map((entry) => `${entry.type}: ${entry.message?.content ?? ""}`);
-}
-
-const originalCursorAcpConfigDir = process.env.CURSOR_ACP_CONFIG_DIR;
-let tempConfigDir: string | undefined;
-
-beforeEach(async () => {
-	tempConfigDir = await mkdtemp(path.join(os.tmpdir(), "cursor-acp-agent-config-"));
-	process.env.CURSOR_ACP_CONFIG_DIR = tempConfigDir;
-});
-
-afterEach(async () => {
-	if (originalCursorAcpConfigDir) {
-		process.env.CURSOR_ACP_CONFIG_DIR = originalCursorAcpConfigDir;
-	} else {
-		delete process.env.CURSOR_ACP_CONFIG_DIR;
-	}
-	if (tempConfigDir) {
-		await rm(tempConfigDir, { recursive: true, force: true });
-		tempConfigDir = undefined;
-	}
-});
+useTempConfigDir();
 
 describe("CursorAcpAgent", () => {
 	it("handles adapter slash commands without a Cursor run", async () => {
@@ -323,7 +48,7 @@ describe("CursorAcpAgent", () => {
 		);
 		const session = await agent.newSession(
 			newSessionRequest({
-				cwd: "/tmp",
+				cwd: "/tmp/project",
 				mcpServers: [],
 			}),
 		);
@@ -351,7 +76,7 @@ describe("CursorAcpAgent", () => {
 		);
 		await agent.newSession(
 			newSessionRequest({
-				cwd: "/tmp",
+				cwd: "/tmp/project",
 				mcpServers: [],
 			}),
 		);
@@ -482,7 +207,9 @@ describe("CursorAcpAgent", () => {
 	});
 
 	it("creates sessions before auth and asks for login at the first prompt", async () => {
-		const { agent } = createLoggedOutAgentTestHarness();
+		const { agent } = createAgentTestHarness({
+			auth: { status: async () => ({ loggedIn: false, raw: "" }) },
+		});
 
 		await agent.initialize(
 			initRequest({
@@ -493,7 +220,7 @@ describe("CursorAcpAgent", () => {
 
 		const session = await agent.newSession(
 			newSessionRequest({
-				cwd: "/tmp",
+				cwd: "/tmp/project",
 				mcpServers: [],
 			}),
 		);
@@ -520,7 +247,7 @@ describe("CursorAcpAgent", () => {
 
 		const session = await agent.newSession(
 			newSessionRequest({
-				cwd: "/tmp",
+				cwd: "/tmp/project",
 				mcpServers: [],
 			}),
 		);
@@ -547,7 +274,7 @@ describe("CursorAcpAgent", () => {
 
 		const session = await agent.newSession(
 			newSessionRequest({
-				cwd: "/tmp",
+				cwd: "/tmp/project",
 				mcpServers: [],
 			}),
 		);
@@ -567,7 +294,7 @@ describe("CursorAcpAgent", () => {
 
 		const session = await agent.newSession(
 			newSessionRequest({
-				cwd: "/tmp",
+				cwd: "/tmp/project",
 				mcpServers: [],
 				modeId: "auto-review",
 			}),
@@ -604,7 +331,7 @@ describe("CursorAcpAgent", () => {
 
 		const session = await agent.newSession(
 			newSessionRequest({
-				cwd: "/tmp",
+				cwd: "/tmp/project",
 				mcpServers: [],
 				modeId: "yolo",
 			}),
@@ -633,7 +360,7 @@ describe("CursorAcpAgent", () => {
 
 		const session = await agent.newSession(
 			newSessionRequest({
-				cwd: "/tmp",
+				cwd: "/tmp/project",
 				mcpServers: [],
 				default_mode: "yolo",
 			}),
@@ -662,7 +389,7 @@ describe("CursorAcpAgent", () => {
 
 		const session = await agent.newSession(
 			newSessionRequest({
-				cwd: "/tmp",
+				cwd: "/tmp/project",
 				mcpServers: [],
 				default_model: "gpt-5.2",
 			}),
@@ -685,7 +412,7 @@ describe("CursorAcpAgent", () => {
 
 		const session = await agent.newSession(
 			newSessionRequest({
-				cwd: "/tmp",
+				cwd: "/tmp/project",
 				mcpServers: [],
 				default_model: "gpt-5.4-medium[fast=true]",
 			}),
@@ -708,7 +435,7 @@ describe("CursorAcpAgent", () => {
 
 		const session = await agent.newSession(
 			newSessionRequest({
-				cwd: "/tmp",
+				cwd: "/tmp/project",
 				mcpServers: [],
 				default_config_options: {
 					mode: "yolo",
@@ -747,7 +474,7 @@ describe("CursorAcpAgent", () => {
 
 		const session = await agent.newSession(
 			newSessionRequest({
-				cwd: "/tmp",
+				cwd: "/tmp/project",
 				mcpServers: [],
 				default_config_options: {
 					model: "gpt-5.4-medium",
@@ -790,7 +517,7 @@ describe("CursorAcpAgent", () => {
 
 		const session = await agent.newSession(
 			newSessionRequest({
-				cwd: "/tmp",
+				cwd: "/tmp/project",
 				mcpServers: [],
 				default_model: "composer-2.5-fast",
 			}),
@@ -848,7 +575,7 @@ describe("CursorAcpAgent", () => {
 		);
 		const session = await agent.newSession(
 			newSessionRequest({
-				cwd: "/tmp",
+				cwd: "/tmp/project",
 				mcpServers: [],
 			}),
 		);
@@ -929,7 +656,7 @@ describe("CursorAcpAgent", () => {
 		await agent.initialize(initRequest({ clientCapabilities: {} }));
 		const session = await agent.newSession(
 			newSessionRequest({
-				cwd: "/tmp",
+				cwd: "/tmp/project",
 				mcpServers: [],
 				default_config_options: { model: "claude-opus-5-5" },
 			}),
@@ -1184,7 +911,7 @@ describe("CursorAcpAgent", () => {
 		);
 		const session = await agent.newSession(
 			newSessionRequest({
-				cwd: "/tmp",
+				cwd: "/tmp/project",
 				mcpServers: [],
 				default_model: "gpt-5.3-codex",
 			}),
@@ -1229,7 +956,7 @@ describe("CursorAcpAgent", () => {
 		);
 		const session = await agent.newSession(
 			newSessionRequest({
-				cwd: "/tmp",
+				cwd: "/tmp/project",
 				mcpServers: [],
 				default_model: "composer-2.5",
 			}),
@@ -1335,7 +1062,7 @@ describe("CursorAcpAgent", () => {
 
 		const session = await agent.newSession(
 			newSessionRequest({
-				cwd: "/tmp",
+				cwd: "/tmp/project",
 				mcpServers: [],
 			}),
 		);
@@ -1362,7 +1089,7 @@ describe("CursorAcpAgent", () => {
 
 		const session = await agent.newSession(
 			newSessionRequest({
-				cwd: "/tmp",
+				cwd: "/tmp/project",
 				mcpServers: [],
 			}),
 		);
@@ -1383,7 +1110,7 @@ describe("CursorAcpAgent", () => {
 
 		const session = await agent.newSession(
 			newSessionRequest({
-				cwd: "/tmp",
+				cwd: "/tmp/project",
 				mcpServers: [],
 			}),
 		);
@@ -1408,7 +1135,7 @@ describe("CursorAcpAgent", () => {
 
 			const session = await agent.newSession(
 				newSessionRequest({
-					cwd: "/tmp",
+					cwd: "/tmp/project",
 					mcpServers: [],
 				}),
 			);
@@ -1434,7 +1161,7 @@ describe("CursorAcpAgent", () => {
 
 		const session = await agent.newSession(
 			newSessionRequest({
-				cwd: "/tmp",
+				cwd: "/tmp/project",
 				mcpServers: [],
 				default_mode: "yolo",
 			}),
@@ -1471,7 +1198,7 @@ describe("CursorAcpAgent", () => {
 		);
 		const session = await agent.newSession(
 			newSessionRequest({
-				cwd: "/tmp",
+				cwd: "/tmp/project",
 				mcpServers: [],
 			}),
 		);
@@ -1496,7 +1223,7 @@ describe("CursorAcpAgent", () => {
 		);
 		const session = await agent.newSession(
 			newSessionRequest({
-				cwd: "/tmp",
+				cwd: "/tmp/project",
 				mcpServers: [],
 			}),
 		);
@@ -1523,7 +1250,7 @@ describe("CursorAcpAgent", () => {
 		);
 		const session = await agent.newSession(
 			newSessionRequest({
-				cwd: "/tmp",
+				cwd: "/tmp/project",
 				mcpServers: [],
 			}),
 		);
@@ -1550,7 +1277,7 @@ describe("CursorAcpAgent", () => {
 		);
 		const session = await agent.newSession(
 			newSessionRequest({
-				cwd: "/tmp",
+				cwd: "/tmp/project",
 				mcpServers: [],
 			}),
 		);
@@ -1605,7 +1332,7 @@ describe("CursorAcpAgent", () => {
 		);
 		const session = await agent.newSession(
 			newSessionRequest({
-				cwd: "/tmp",
+				cwd: "/tmp/project",
 				mcpServers: [],
 				modeId: "auto-review",
 			}),
@@ -1651,7 +1378,7 @@ describe("CursorAcpAgent", () => {
 		);
 		const session = await agent.newSession(
 			newSessionRequest({
-				cwd: "/tmp",
+				cwd: "/tmp/project",
 				mcpServers: [],
 			}),
 		);
@@ -1709,7 +1436,7 @@ describe("CursorAcpAgent", () => {
 				}),
 			);
 			const session = await harness.agent.newSession(
-				newSessionRequest({ cwd: "/tmp", mcpServers: [] }),
+				newSessionRequest({ cwd: "/tmp/project", mcpServers: [] }),
 			);
 
 			const releases: Array<() => void> = [];
@@ -1735,14 +1462,10 @@ describe("CursorAcpAgent", () => {
 				sessionId: session.sessionId,
 				prompt: [{ type: "text", text: "run something" }],
 			});
-			while (harness.legacyPromptCalls.length === 0) {
-				await new Promise((resolve) => setTimeout(resolve, 0));
-			}
+			await vi.waitFor(() => expect(harness.legacyPromptCalls).not.toHaveLength(0));
 
 			const releaseNext = async () => {
-				while (releases.length === 0) {
-					await new Promise((resolve) => setTimeout(resolve, 0));
-				}
+				await vi.waitFor(() => expect(releases).not.toHaveLength(0));
 				releases.shift()?.();
 			};
 			return { ...harness, session, first, releaseNext };
@@ -1782,9 +1505,7 @@ describe("CursorAcpAgent", () => {
 				sessionId: session.sessionId,
 				prompt: [{ type: "text", text: "also do this" }],
 			});
-			while (steered.length === 0) {
-				await new Promise((resolve) => setTimeout(resolve, 0));
-			}
+			await vi.waitFor(() => expect(steered).not.toHaveLength(0));
 			await releaseNext();
 
 			await expect(first).resolves.toMatchObject({ stopReason: "end_turn" });
@@ -1921,7 +1642,6 @@ describe("CursorAcpAgent", () => {
 				sessionId: session.sessionId,
 				prompt: [{ type: "text", text: "second" }],
 			});
-			await new Promise((resolve) => setTimeout(resolve, 0));
 			expect(legacyPromptCalls).toHaveLength(1);
 
 			await releaseNext();
@@ -1943,7 +1663,6 @@ describe("CursorAcpAgent", () => {
 				sessionId: session.sessionId,
 				prompt: [{ type: "text", text: "/mode yolo" }],
 			});
-			await new Promise((resolve) => setTimeout(resolve, 0));
 			await releaseNext();
 
 			await expect(first).resolves.toMatchObject({ stopReason: "end_turn" });
@@ -1971,7 +1690,9 @@ describe("CursorAcpAgent", () => {
 				return "complete_delivered";
 			});
 			await harness.agent.initialize(initRequest());
-			const session = await harness.agent.newSession(newSessionRequest({ cwd: "/tmp" }));
+			const session = await harness.agent.newSession(
+				newSessionRequest({ cwd: "/tmp/project" }),
+			);
 
 			const turn = harness.agent.prompt({
 				sessionId: session.sessionId,
@@ -1997,7 +1718,9 @@ describe("CursorAcpAgent", () => {
 			const harness = createAgentTestHarness();
 			harness.setSteerHandler(async () => "complete_delivered");
 			await harness.agent.initialize(initRequest());
-			const session = await harness.agent.newSession(newSessionRequest({ cwd: "/tmp" }));
+			const session = await harness.agent.newSession(
+				newSessionRequest({ cwd: "/tmp/project" }),
+			);
 			let deliver!: () => void;
 			const delivered = new Promise<void>((resolve) => {
 				deliver = resolve;
@@ -2013,9 +1736,9 @@ describe("CursorAcpAgent", () => {
 				sessionId: session.sessionId,
 				prompt: [{ type: "text", text: "do it" }],
 			});
-			while (!harness.client.updates.some(isAgentText("Working on it."))) {
-				await new Promise((resolve) => setTimeout(resolve, 0));
-			}
+			await vi.waitFor(() =>
+				expect(harness.client.updates.some(isAgentText("Working on it."))).toBe(true),
+			);
 			await harness.agent.extMethod("_session/steering", {
 				sessionId: session.sessionId,
 				prompt: [{ type: "text", text: "and that" }],
@@ -2023,7 +1746,7 @@ describe("CursorAcpAgent", () => {
 			deliver();
 			await turn;
 
-			expect(await historyLines("/tmp", session.sessionId)).toEqual([
+			expect(await historyLines("/tmp/project", session.sessionId)).toEqual([
 				"user: do it",
 				"assistant: Working on it.",
 				"user: and that",
@@ -2037,12 +1760,10 @@ describe("CursorAcpAgent", () => {
 
 			const resumed = agent.resumeSession({
 				sessionId: session.sessionId,
-				cwd: "/tmp",
+				cwd: "/tmp/project",
 				mcpServers: [],
 			});
-			while (!previous.cancelled) {
-				await new Promise((resolve) => setTimeout(resolve, 0));
-			}
+			await vi.waitFor(() => expect(previous.activeTurn?.signal.aborted).toBe(true));
 			await releaseNext();
 			await resumed;
 
@@ -2090,7 +1811,6 @@ describe("CursorAcpAgent", () => {
 				sessionId: session.sessionId,
 				prompt: [{ type: "text", text: "second" }],
 			});
-			await new Promise((resolve) => setTimeout(resolve, 0));
 			await agent.cancel({ sessionId: session.sessionId });
 			await releaseNext();
 
@@ -2111,7 +1831,7 @@ describe("CursorAcpAgent", () => {
 		);
 		const session = await agent.newSession(
 			newSessionRequest({
-				cwd: "/tmp",
+				cwd: "/tmp/project",
 				mcpServers: [],
 			}),
 		);
@@ -2134,9 +1854,7 @@ describe("CursorAcpAgent", () => {
 			sessionId: session.sessionId,
 			prompt: [{ type: "text", text: "run something" }],
 		});
-		while (legacyPromptCalls.length === 0) {
-			await new Promise((resolve) => setTimeout(resolve, 0));
-		}
+		await vi.waitFor(() => expect(legacyPromptCalls).not.toHaveLength(0));
 
 		await expect(
 			agent.unstable_setSessionModel({
@@ -2194,18 +1912,7 @@ describe("CursorAcpAgent", () => {
 	});
 
 	describe("saved Cursor agents", () => {
-		let tempRoot: string;
 		const noticeCapabilities = { session: { notices: {} } } as ClientCapabilities;
-
-		beforeEach(async () => {
-			tempRoot = await mkdtemp(path.join(os.tmpdir(), "cursor-acp-agent-fork-"));
-			process.env.CURSOR_ACP_CONFIG_DIR = tempRoot;
-		});
-
-		afterEach(async () => {
-			delete process.env.CURSOR_ACP_CONFIG_DIR;
-			await rm(tempRoot, { recursive: true, force: true });
-		});
 
 		async function seedSourceSession() {
 			await recordSessionMeta("/tmp/source", "source", {
@@ -2494,9 +2201,9 @@ describe("CursorAcpAgent", () => {
 				sessionId: session.sessionId,
 				prompt: [{ type: "text", text: "go" }],
 			});
-			while (!client.updates.some(isAgentText("Half of the answer"))) {
-				await new Promise((resolve) => setTimeout(resolve, 0));
-			}
+			await vi.waitFor(() =>
+				expect(client.updates.some(isAgentText("Half of the answer"))).toBe(true),
+			);
 			await agent.cancel({ sessionId: session.sessionId });
 			release();
 
@@ -2647,7 +2354,7 @@ describe("CursorAcpAgent", () => {
 			await agent.initialize(initRequest());
 
 			await expect(
-				agent.unstable_forkSession({ sessionId: "missing", cwd: "/tmp" }),
+				agent.unstable_forkSession({ sessionId: "missing", cwd: "/tmp/project" }),
 			).rejects.toThrow("Invalid params");
 		});
 
@@ -2690,7 +2397,7 @@ describe("CursorAcpAgent", () => {
 					clientCapabilities: notices ? { session: { notices } } : {},
 				}),
 			);
-			await agent.loadSession({ sessionId: "missing", cwd: "/tmp", mcpServers: [] });
+			await agent.loadSession({ sessionId: "missing", cwd: "/tmp/project", mcpServers: [] });
 			await waitForScheduledUpdates();
 
 			const notice = client.updates.find((u) => u.update.sessionUpdate === "notice");
@@ -2715,7 +2422,7 @@ describe("CursorAcpAgent", () => {
 					clientCapabilities: subagents ? { subagents } : {},
 				}),
 			);
-			const session = await agent.newSession(newSessionRequest({ cwd: "/tmp" }));
+			const session = await agent.newSession(newSessionRequest({ cwd: "/tmp/project" }));
 			setLegacyPromptHandler(async (_prompt, { onEvent }) => {
 				await onEvent?.({
 					type: "tool_call",
@@ -2799,7 +2506,9 @@ describe("CursorAcpAgent", () => {
 					clientCapabilities: { session: { notices: {} } },
 				}),
 			);
-			const session = await harness.agent.newSession(newSessionRequest({ cwd: "/tmp" }));
+			const session = await harness.agent.newSession(
+				newSessionRequest({ cwd: "/tmp/project" }),
+			);
 			return { ...harness, sessionId: session.sessionId };
 		}
 

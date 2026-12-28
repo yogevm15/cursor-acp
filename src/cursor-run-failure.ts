@@ -1,3 +1,4 @@
+import type { Usage } from "@agentclientprotocol/sdk/unstable";
 import type { CursorStreamEvent } from "./cursor-runner.js";
 import { errorMessage, isObject } from "./utils.js";
 
@@ -136,11 +137,12 @@ export function failureFromThrown(error: unknown): CursorRunFailure {
 	return classifyCursorFailure({ message: errorMessage(error), ...sdkErrorDetails(error) });
 }
 
-/** A failed Cursor run, with whether any tool call ran before it failed. */
+/** A failed Cursor run, with whether any tool call ran before it failed and what it used. */
 export class CursorRunError extends Error {
 	constructor(
 		readonly failure: CursorRunFailure,
 		readonly toolsRan: boolean,
+		readonly usage?: Usage,
 	) {
 		super(failure.message);
 		this.name = "CursorRunError";

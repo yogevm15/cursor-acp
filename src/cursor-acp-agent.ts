@@ -19,7 +19,6 @@ import {
 	LogoutRequest,
 	LogoutResponse,
 	NewSessionRequest,
-	NewSessionResponse,
 	PromptRequest,
 	PromptResponse,
 	ReadTextFileRequest,
@@ -50,8 +49,8 @@ import {
 	looseSessionDefaults,
 	type LooseSessionDefaults,
 } from "./acp-request-extensions.js";
-import { AssistantReply } from "./assistant-reply.js";
-import { CursorAuth, CursorAuthClient } from "./auth.js";
+import { AssistantReply, type ReplyText } from "./assistant-reply.js";
+import { CursorAuth, type CursorAuthClient, type ParsedAuthStatus } from "./auth.js";
 import type { CursorAcpClient } from "./cursor-acp-client.js";
 import {
 	addAcpUsage,
@@ -74,8 +73,9 @@ import type {
 	RunPromptOptions,
 	RunPromptResult,
 } from "./cursor-runner.js";
-import { CursorSdkRunner } from "./cursor-sdk-runner.js";
+import { CursorSdkRunner, isPendingAgentId } from "./cursor-sdk-runner.js";
 import type {
+	ExtendedLoadSessionResponse,
 	ExtendedNewSessionResponse,
 	ExtendedResumeSessionResponse,
 	LegacySessionModels,
@@ -149,7 +149,9 @@ import {
 	findHistoryForkPoint,
 	findSessionFile,
 	getCursorAcpConfigDir,
+	isSafeSessionId,
 	listSessions,
+	moveSessionFile,
 	readSessionMeta,
 	recordAssistantMessage,
 	recordSessionMeta,
@@ -158,6 +160,7 @@ import {
 	replaySessionHistory,
 	sanitizeSessionTitle,
 	sessionFilePath,
+	type SessionMeta,
 } from "./session-storage.js";
 import { errorMessage, isObject, Logger, unreachable } from "./utils.js";
 import {
@@ -425,6 +428,16 @@ function withReplyMessageId(
 	return notification;
 }
 
+/** Waits until the promise settles, but not longer than the timeout. */
+async function settleWithin(promise: Promise<unknown>, timeoutMs: number): Promise<void> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const timeout = new Promise<void>((resolve) => {
+		timer = setTimeout(resolve, timeoutMs);
+	});
+	await Promise.race([promise.catch(() => undefined), timeout]);
+	clearTimeout(timer);
+}
+
 /** True while a turn runs, also between its Cursor runs. */
 function isBusy(session: SessionState): boolean {
 	return Boolean(session.activeTurn || session.activeRun);
@@ -433,7 +446,7 @@ function isBusy(session: SessionState): boolean {
 /** The running turn, when a message sent now can still join it. */
 function steerableTurn(session: SessionState): PromptTurn | undefined {
 	const turn = session.activeTurn;
-	return turn && !turn.closed && !session.cancelled ? turn : undefined;
+	return turn && !turn.closed && !turn.signal.aborted ? turn : undefined;
 }
 
 /** `_meta.steering.idleBehavior` of a steering request. */
@@ -483,14 +496,71 @@ interface PromptTurn {
 	steered: SteeredMessage[];
 	/** Set when the turn runs no more messages; a message sent then waits for the next turn. */
 	closed: boolean;
+	/** Aborted by `session/cancel` and when the session is closed. */
+	signal: AbortSignal;
+	cancel: () => void;
+	/** Whether any run of the turn has called a tool. */
+	toolsRan: boolean;
+	/** Later parts of the turn's history. They wait for `startHistory`. */
+	historyWrites: Promise<void>;
+	/** Called when the message that started the turn is in the history. */
+	startHistory: () => void;
 	/** Settles when the turn has ended. */
 	done: Promise<PromptResponse>;
+}
+
+/** What the events of one Cursor run have shown so far. */
+interface RunProgress {
+	toolsRan: boolean;
+	usage?: Usage;
+	rejectedToolCalls: RejectedToolCall[];
+	toolUseCache: Record<string, CachedToolUse>;
+	streamedShellOutput: Set<string>;
 }
 
 interface PromptAttemptResult {
 	stopReason: PromptResponse["stopReason"];
 	rejectedToolCalls: RejectedToolCall[];
 	usage?: Usage;
+}
+
+/** The settings that a session keeps when it is saved, resumed, or forked. */
+type SessionSettings = Pick<
+	SessionMeta,
+	"modeId" | "modelId" | "thinkingLevel" | "fastValue" | "contextValue"
+>;
+
+/** The settings to save or copy: what the user chose, or else what the model uses. */
+function sessionSettings(session: SessionState): SessionSettings {
+	return {
+		modeId: session.modeId,
+		modelId: session.configuredModelId ?? session.modelId,
+		thinkingLevel: session.configuredThinkingLevel ?? session.thinkingLevel,
+		fastValue: session.configuredFastValue ?? session.fastValue,
+		contextValue: session.configuredContextValue ?? session.contextValue,
+	};
+}
+
+/** The part that the requests to create, load, resume, and fork a session share. */
+type SessionRequest = Pick<
+	ResumeSessionRequest,
+	"cwd" | "additionalDirectories" | "mcpServers" | "configOptions"
+>;
+
+/** What a new session state takes over from the request, a saved session, or a fork source. */
+interface InitialSessionState {
+	settings?: SessionSettings;
+	backendSessionId?: string;
+	/** Backend chats that the session used before. */
+	costChatIds?: string[];
+	historyPromptPrefix?: string;
+	title?: string;
+}
+
+interface SavedSession extends InitialSessionState {
+	filePath: string;
+	/** Whether the session was saved for another `cwd`, so its metadata must be saved again. */
+	moved: boolean;
 }
 
 export interface SessionState {
@@ -510,26 +580,22 @@ export interface SessionState {
 	configuredContextValue?: string;
 	/** Estimated tokens in the context window after the last completed turn. */
 	contextTokensUsed?: number;
-	/** Set by `session/cancel` for the current turn; a new turn clears it. */
-	cancelled: boolean;
 	activeRun?: ActiveRunState;
 	/** The current `session/prompt` turn, from its first moment, including all of its runs. */
 	activeTurn?: PromptTurn;
-	/** Keeps writes to the session history in order. */
-	historyWrites?: Promise<void>;
+	/** Set by `session/delete`, so that a run that ends later does not create the file again. */
+	deleted?: boolean;
 	/** Incremented by `session/cancel`, so queued follow-up prompts know they were cancelled. */
 	cancelGeneration: number;
-	/** Aborted by `session/cancel` to stop waiting before an automatic retry. */
-	retryWait?: AbortController;
 	/** Present only when the client advertised `subagents`. */
 	subagents?: SubagentTracker;
 	backendSessionId?: string;
-	/** Earlier visible history for a forked session whose Cursor agent was not copied. */
+	/** Earlier visible history for a session whose Cursor agent does not have it. */
 	historyPromptPrefix?: string;
 	/** Every backend chat of the session; the session cost is the sum of their costs. */
 	costChatIds: Set<string>;
-	/** Last read cost of each backend chat; `undefined` when the backend reported none. */
-	chatCosts: Map<string, ChatCost | undefined>;
+	/** Last cost that the backend reported for each backend chat. */
+	chatCosts: Map<string, ChatCost>;
 	/** Last session cost sent to the client. */
 	cost?: ChatCost;
 	/** Serializes cost reads for the session. */
@@ -561,7 +627,8 @@ export interface CursorAcpAgentOptions {
 }
 
 export class CursorAcpAgent {
-	private readonly sessions: Record<string, SessionState> = {};
+	/** Without a prototype, because clients choose the keys. */
+	private readonly sessions = Object.create(null) as Record<string, SessionState>;
 	private clientCapabilities?: ClientCapabilities;
 	private defaultModeId?: SessionModeId;
 	private defaultModelId?: string;
@@ -662,18 +729,23 @@ export class CursorAcpAgent {
 	async newSession(params: NewSessionRequest): Promise<ExtendedNewSessionResponse> {
 		this.validateInitialConfigOptions(params.configOptions);
 		const sessionId = randomUUID();
-		return await this.createSession({
+		const { session, response } = await this.createSession(
 			sessionId,
-			cwd: params.cwd,
-			additionalDirectories: params.additionalDirectories,
-			mcpServers: params.mcpServers,
-			initialConfigOptions: params.configOptions,
-			preferredModeId: this.extractRequestedInitialMode(params),
-			preferredModelId: this.extractRequestedInitialModel(params),
-			preferredThinkingLevel: this.extractRequestedInitialThinking(params),
-			preferredFastValue: this.extractRequestedInitialFast(params),
-			preferredContextValue: this.extractRequestedInitialContext(params),
-		});
+			{ ...params, cwd: path.resolve(params.cwd) },
+			{
+				settings: {
+					modeId: this.extractRequestedInitialMode(params),
+					modelId: this.extractRequestedInitialModel(params),
+					thinkingLevel: this.extractRequestedInitialThinking(params),
+					fastValue: this.extractRequestedInitialFast(params),
+					contextValue: this.extractRequestedInitialContext(params),
+				},
+			},
+		);
+		return await this.withDeferredSessionNotifications(session, async () => ({
+			sessionId,
+			...response,
+		}));
 	}
 
 	/**
@@ -682,14 +754,17 @@ export class CursorAcpAgent {
 	 * Air fork point ends the copied history at that assistant message.
 	 */
 	async unstable_forkSession(params: ForkSessionRequest): Promise<ForkSessionResponse> {
+		if (params.cursorId != null) {
+			throw RequestError.invalidParams({ cursorId: params.cursorId }, "Unknown fork cursor");
+		}
+		this.validateInitialConfigOptions(params.configOptions);
+		const cwd = path.resolve(params.cwd);
 		const source = this.sessions[params.sessionId];
-		const sourceFilePath = await findSessionFile(params.sessionId, source?.cwd ?? params.cwd);
+		const sourceFilePath = await findSessionFile(params.sessionId, source?.cwd ?? cwd);
 		if (!source && !sourceFilePath) {
 			throw RequestError.invalidParams(undefined, `Session not found: ${params.sessionId}`);
 		}
 		const meta = sourceFilePath ? await readSessionMeta(sourceFilePath) : {};
-		const sourceCwd = source?.cwd ?? meta.cwd ?? params.cwd;
-		const sourceBackendSessionId = source ? source.backendSessionId : meta.backendSessionId;
 		const forkMessageId = airForkMessageId(params._meta);
 		const forkPoint =
 			forkMessageId && sourceFilePath
@@ -708,112 +783,179 @@ export class CursorAcpAgent {
 			forkPoint && !forkPoint.latest
 				? undefined
 				: await this.forkBackendSession({
-						sourceSessionId: params.sessionId,
-						sourceCwd,
-						sourceBackendSessionId,
-						cwd: params.cwd,
+						sessionId: params.sessionId,
+						sourceCwd: source?.cwd ?? meta.cwd ?? cwd,
+						backendSessionId: source ? source.backendSessionId : meta.backendSessionId,
+						cwd,
 					});
-		let filePath: string | undefined;
+		let historyPromptPrefix: string | undefined;
 		if (sourceFilePath) {
 			await copySessionHistory({
 				sourceFilePath,
 				sourceSessionId: params.sessionId,
-				cwd: params.cwd,
+				cwd,
 				sessionId,
 				messageCount: forkPoint?.messageCount,
 			});
-			filePath = sessionFilePath(params.cwd, sessionId);
-		}
-		const historyPromptPrefix =
-			!backendSessionId && filePath
-				? await buildHistoryPromptPrefix(filePath, sessionId)
-				: undefined;
-
-		const response = await this.createSession({
-			sessionId,
-			cwd: params.cwd,
-			additionalDirectories: params.additionalDirectories,
-			mcpServers: params.mcpServers ?? source?.mcpServers,
-			preferredModeId: source?.modeId ?? meta.modeId,
-			preferredModelId: source ? (source.configuredModelId ?? source.modelId) : meta.modelId,
-			preferredThinkingLevel: source
-				? (source.configuredThinkingLevel ?? source.thinkingLevel)
-				: meta.thinkingLevel,
-			preferredFastValue: source
-				? (source.configuredFastValue ?? source.fastValue)
-				: meta.fastValue,
-			preferredContextValue: source
-				? (source.configuredContextValue ?? source.contextValue)
-				: meta.contextValue,
-			preferredBackendSessionId: backendSessionId,
-			historyPromptPrefix,
-		});
-		const session = this.requireSession(sessionId);
-		await this.persistSessionMeta(session);
-
-		// Like `session/resume`, a fork does not replay the history: the client has it.
-		return await this.withDeferredSessionNotifications(session, async () => {
-			if (historyPromptPrefix) {
-				await this.emitNotice(
-					session,
-					"warning",
-					"Cursor context not copied",
-					"The adapter sends the visible history with the next prompt. Tool results and file contents from the earlier turns can be missing.",
+			if (!backendSessionId) {
+				historyPromptPrefix = await buildHistoryPromptPrefix(
+					sessionFilePath(cwd, sessionId),
+					sessionId,
 				);
 			}
-			return { ...this.buildResumeResponse(session, response), sessionId };
+		}
+
+		const { session, response } = await this.createSession(
+			sessionId,
+			{ ...params, cwd, mcpServers: params.mcpServers ?? source?.mcpServers },
+			{
+				settings: source ? sessionSettings(source) : meta,
+				backendSessionId,
+				historyPromptPrefix,
+			},
+		);
+		// Like `session/resume`, a fork does not replay the history: the client has it.
+		return await this.withDeferredSessionNotifications(session, async () => {
+			await this.persistSessionMeta(session);
+			await this.noticeMissingContext(session);
+			return { sessionId, ...response };
 		});
 	}
 
 	/** Returns the ID of the copied Cursor agent, or `undefined` when it was not copied. */
 	private async forkBackendSession(options: {
-		sourceSessionId: string;
+		sessionId: string;
 		sourceCwd: string;
-		sourceBackendSessionId: string | undefined;
+		backendSessionId: string | undefined;
 		cwd: string;
 	}): Promise<string | undefined> {
-		if (!options.sourceBackendSessionId || !this.runner.forkChat) {
+		if (!options.backendSessionId || !this.runner.forkChat) {
 			return undefined;
 		}
 		try {
 			return await this.runner.forkChat({
-				backendSessionId: options.sourceBackendSessionId,
+				backendSessionId: options.backendSessionId,
 				sourceWorkspace: options.sourceCwd,
 				workspace: options.cwd,
 			});
 		} catch (error) {
 			this.logger.error(
-				`[cursor-acp] Unable to copy the Cursor agent of session ${options.sourceSessionId}`,
+				`[cursor-acp] Unable to copy the Cursor agent of session ${options.sessionId}`,
 				error,
 			);
 			return undefined;
 		}
 	}
 
-	async resumeSession(params: ResumeSessionRequest): Promise<ResumeSessionResponse> {
-		this.validateInitialConfigOptions(params.configOptions);
-		const filePath = await findSessionFile(params.sessionId, params.cwd);
-		const meta = filePath ? await readSessionMeta(filePath) : {};
-		const response = await this.createSession({
-			sessionId: params.sessionId,
-			cwd: params.cwd,
-			additionalDirectories: params.additionalDirectories,
-			mcpServers: params.mcpServers,
-			initialConfigOptions: params.configOptions,
-			preferredModeId: meta.modeId,
-			preferredModelId: meta.modelId,
-			preferredThinkingLevel: meta.thinkingLevel,
-			preferredFastValue: meta.fastValue,
-			preferredContextValue: meta.contextValue,
-			preferredBackendSessionId: meta.backendSessionId,
-			costChatIds: meta.backendSessionIds,
-			title: meta.title,
-		});
+	private async noticeMissingContext(session: SessionState): Promise<void> {
+		if (session.historyPromptPrefix) {
+			await this.emitNotice(
+				session,
+				"warning",
+				"Cursor context not copied",
+				"The adapter sends the visible history with the next prompt. Tool results and file contents from the earlier turns can be missing.",
+			);
+		}
+	}
 
-		// Unlike `session/load`, `session/resume` does not replay the history.
-		const session = this.requireSession(params.sessionId);
+	/** Unlike `session/load`, `session/resume` does not replay the history. */
+	async resumeSession(params: ResumeSessionRequest): Promise<ResumeSessionResponse> {
+		return await this.openSavedSession(params, { replay: false });
+	}
+
+	/** Without a saved session, a new and empty session gets the requested ID. */
+	private async openSavedSession(
+		params: ResumeSessionRequest,
+		{ replay }: { replay: boolean },
+	): Promise<ExtendedResumeSessionResponse> {
+		const { sessionId } = params;
+		if (!isSafeSessionId(sessionId)) {
+			throw RequestError.invalidParams({ sessionId }, `Invalid session ID: ${sessionId}`);
+		}
+		this.validateInitialConfigOptions(params.configOptions);
+		const cwd = path.resolve(params.cwd);
+		// First, because a running turn still writes to the file.
+		await this.closeSession({ sessionId });
+		const saved = await this.readSavedSession(sessionId, cwd);
+		const { session, response } = await this.createSession(
+			sessionId,
+			{ ...params, cwd },
+			saved,
+		);
 		this.scheduleCostRefresh(session, [0]);
-		return this.buildResumeResponse(session, response);
+
+		return await this.withDeferredSessionNotifications(session, async () => {
+			if (!saved) {
+				this.logger.error(
+					`[cursor-acp] Session file not found for sessionId: ${sessionId}, creating new session`,
+				);
+				await this.emitNotice(
+					session,
+					"warning",
+					"Saved session not found",
+					"The adapter started a new, empty session with the same ID.",
+				);
+				return response;
+			}
+			if (saved.moved) {
+				if (session.backendSessionId) {
+					await this.persistSessionMeta(session);
+				} else {
+					// The saved agent was not copied; its ID must not be used in this workspace.
+					await this.ensureLegacyBackendSessionId(session);
+				}
+			}
+			if (replay) {
+				await this.replayStoredSessionHistory(session, saved.filePath);
+			}
+			await this.noticeMissingContext(session);
+			return response;
+		});
+	}
+
+	/**
+	 * Reads a saved session. Its file and its Cursor agent belong to one workspace, so for
+	 * another `cwd` the file is moved and the agent is copied.
+	 */
+	private async readSavedSession(
+		sessionId: string,
+		cwd: string,
+	): Promise<SavedSession | undefined> {
+		const storedPath = await findSessionFile(sessionId, cwd);
+		if (!storedPath) {
+			return undefined;
+		}
+		const meta = await readSessionMeta(storedPath);
+		let filePath = storedPath;
+		try {
+			filePath = await moveSessionFile(storedPath, cwd, sessionId);
+		} catch (error) {
+			this.logger.warn?.(`[cursor-acp] Unable to move session ${sessionId} to ${cwd}`, error);
+		}
+
+		const sourceCwd = meta.cwd ?? cwd;
+		const backendSessionId =
+			sourceCwd === cwd
+				? meta.backendSessionId
+				: await this.forkBackendSession({
+						sessionId,
+						sourceCwd,
+						backendSessionId: meta.backendSessionId,
+						cwd,
+					});
+		return {
+			filePath,
+			moved: filePath !== storedPath || sourceCwd !== cwd,
+			settings: meta,
+			backendSessionId,
+			costChatIds: meta.backendSessionIds,
+			// Without a saved agent, the next prompt carries the visible history.
+			historyPromptPrefix:
+				!backendSessionId || isPendingAgentId(backendSessionId)
+					? await buildHistoryPromptPrefix(filePath, sessionId)
+					: undefined,
+			title: meta.title,
+		};
 	}
 
 	/** Compatibility alias for callers that still use the pre-1.9 `unstable_` name. */
@@ -823,7 +965,7 @@ export class CursorAcpAgent {
 
 	async unstable_listSessions(params: ListSessionsRequest): Promise<ListSessionsResponse> {
 		const PAGE_SIZE = 50;
-		const sessions = await listSessions(params.cwd ?? undefined);
+		const sessions = await listSessions(params.cwd ? path.resolve(params.cwd) : undefined);
 
 		let startIndex = 0;
 		if (params.cursor) {
@@ -860,75 +1002,12 @@ export class CursorAcpAgent {
 		return await this.unstable_listSessions(params);
 	}
 
-	async loadSession(params: {
-		sessionId: string;
-		cwd: string;
-		additionalDirectories?: string[];
-		mcpServers?: NewSessionRequest["mcpServers"];
-		configOptions?: InitialSessionConfigOption[];
-	}): Promise<{
-		modes: NewSessionResponse["modes"];
-		models?: LegacySessionModels;
-		configOptions?: NewSessionResponse["configOptions"];
-	}> {
-		this.validateInitialConfigOptions(params.configOptions);
-		const filePath = await findSessionFile(params.sessionId, params.cwd);
-		if (!filePath) {
-			this.logger.error(
-				`[cursor-acp] Session file not found for sessionId: ${params.sessionId}, creating new session`,
-			);
-
-			const response = await this.createSession({
-				sessionId: params.sessionId,
-				cwd: params.cwd,
-				additionalDirectories: params.additionalDirectories,
-				mcpServers: params.mcpServers,
-				initialConfigOptions: params.configOptions,
-			});
-			await this.emitNotice(
-				this.requireSession(params.sessionId),
-				"warning",
-				"Saved session not found",
-				"The adapter started a new, empty session with the same ID.",
-			);
-
-			return {
-				modes: response.modes,
-				models: response.models,
-				configOptions: response.configOptions,
-			};
-		}
-
-		const meta = await readSessionMeta(filePath);
-		const response = await this.createSession({
-			sessionId: params.sessionId,
-			cwd: params.cwd,
-			additionalDirectories: params.additionalDirectories,
-			mcpServers: params.mcpServers,
-			initialConfigOptions: params.configOptions,
-			preferredModeId: meta.modeId,
-			preferredModelId: meta.modelId,
-			preferredThinkingLevel: meta.thinkingLevel,
-			preferredFastValue: meta.fastValue,
-			preferredContextValue: meta.contextValue,
-			preferredBackendSessionId: meta.backendSessionId,
-			costChatIds: meta.backendSessionIds,
-			title: meta.title,
-		});
-
-		const session = this.requireSession(params.sessionId);
-		this.scheduleCostRefresh(session, [0]);
-
-		// The history goes out before the response, as `session/load` requires. Commands and
-		// notices follow the response, so they do not interleave with the history.
-		return await this.withDeferredSessionNotifications(session, async () => {
-			await this.replayStoredSessionHistory(session, filePath);
-			return {
-				modes: availableModes(session.modeId),
-				models: response.models,
-				configOptions: this.buildConfigOptions(session, response.models),
-			};
-		});
+	/**
+	 * The history goes out before the response, as `session/load` requires. Commands and
+	 * notices follow the response, so they do not interleave with the history.
+	 */
+	async loadSession(params: ResumeSessionRequest): Promise<ExtendedLoadSessionResponse> {
+		return await this.openSavedSession(params, { replay: true });
 	}
 
 	async authenticate(params: AuthenticateRequest): Promise<void> {
@@ -940,10 +1019,21 @@ export class CursorAcpAgent {
 		}
 
 		this.loggedInUntil = 0;
+		const current = await this.auth.status();
+		if (current.loggedIn) {
+			return;
+		}
 		const status = await this.auth.ensureLoggedIn();
 		if (!status.loggedIn) {
 			throw RequestError.authRequired();
 		}
+		this.credentialsChanged();
+	}
+
+	/** Clears what still depends on the earlier login. */
+	private credentialsChanged(): void {
+		this.loggedInUntil = 0;
+		this.runner.credentialsChanged?.();
 	}
 
 	async authStatus(_params?: AuthStatusRequest): Promise<AuthStatusResponse> {
@@ -971,12 +1061,16 @@ export class CursorAcpAgent {
 
 	async logout(_params?: LogoutRequest): Promise<LogoutResponse> {
 		await this.auth.logout();
-		this.loggedInUntil = 0;
+		this.credentialsChanged();
 		return {};
 	}
 
 	async deleteSession(params: DeleteSessionRequest): Promise<DeleteSessionResponse> {
 		const active = this.sessions[params.sessionId];
+		if (active) {
+			active.deleted = true;
+			await this.closeSession({ sessionId: params.sessionId });
+		}
 		const filePath = await findSessionFile(params.sessionId, active?.cwd ?? process.cwd());
 		if (!active && !filePath) {
 			throw RequestError.sessionNotFound(params.sessionId);
@@ -984,10 +1078,6 @@ export class CursorAcpAgent {
 		const meta = filePath ? await readSessionMeta(filePath) : {};
 		const backendSessionId = active?.backendSessionId ?? meta.backendSessionId;
 		const sessionCwd = active?.cwd ?? meta.cwd ?? process.cwd();
-
-		if (active) {
-			await this.closeSession({ sessionId: params.sessionId });
-		}
 		if (filePath) {
 			await deleteSessionFile(filePath);
 		}
@@ -1092,7 +1182,6 @@ export class CursorAcpAgent {
 			configuredThinkingLevel,
 			configuredFastValue,
 			configuredContextValue,
-			cancelled: false,
 			cancelGeneration: 0,
 			customSlashCommands: [],
 			customSkills: [],
@@ -1131,7 +1220,14 @@ export class CursorAcpAgent {
 		if (Date.now() < this.loggedInUntil) {
 			return;
 		}
-		const status = await this.auth.status();
+		let status: ParsedAuthStatus;
+		try {
+			status = await this.auth.status();
+		} catch (error) {
+			// An outage says nothing about the login. If it lasts, the run reports it.
+			this.logger.warn?.("[cursor-acp] Unable to check the login", error);
+			return;
+		}
 		if (!status.loggedIn) {
 			throw RequestError.authRequired();
 		}
@@ -1170,7 +1266,7 @@ export class CursorAcpAgent {
 		const turn = steerableTurn(session);
 		const steered = turn && this.steerableMessage(session, message);
 		if (turn && steered) {
-			await this.steerTurn(session, turn, steered);
+			this.steerTurn(session, turn, steered);
 			await this.emitNotice(session, "info", "Message added to the running turn");
 			const result = await turn.done;
 			return { stopReason: result.stopReason };
@@ -1231,7 +1327,7 @@ export class CursorAcpAgent {
 		const turn = steerableTurn(session);
 		const steered = turn && this.steerableMessage(session, message);
 		if (turn && steered) {
-			await this.steerTurn(session, turn, steered);
+			this.steerTurn(session, turn, steered);
 			return { outcome: "injected" };
 		}
 		if (!turn && steeringIdleBehavior(params._meta) === "promptRequired") {
@@ -1274,11 +1370,7 @@ export class CursorAcpAgent {
 	 * at the next model step; when it cannot, the message gets a run of its own before the
 	 * turn ends. The reply so far and the message go to the history in the order shown.
 	 */
-	private async steerTurn(
-		session: SessionState,
-		turn: PromptTurn,
-		message: UserMessage,
-	): Promise<void> {
+	private steerTurn(session: SessionState, turn: PromptTurn, message: UserMessage): void {
 		const replyPart = turn.reply.take();
 		const steer = message.images?.length ? undefined : session.activeRun?.steer;
 		const entry: SteeredMessage = { message, state: steer ? "pending" : "run" };
@@ -1302,16 +1394,9 @@ export class CursorAcpAgent {
 			);
 		}
 
-		await this.recordHistory(session, async () => {
-			if (replyPart?.text) {
-				await recordAssistantMessage(
-					session.cwd,
-					session.sessionId,
-					replyPart.text,
-					replyPart.messageIds,
-				);
-			}
-			await recordUserMessage(session.cwd, session.sessionId, message.historyText);
+		this.queueHistory(turn, async () => {
+			await this.recordReplyPart(session, replyPart);
+			await this.recordUserText(session, message);
 		});
 	}
 
@@ -1324,14 +1409,10 @@ export class CursorAcpAgent {
 		if (pending.length === 0) {
 			return;
 		}
-		let timer: ReturnType<typeof setTimeout> | undefined;
-		await Promise.race([
+		await settleWithin(
 			Promise.all(pending.map(async (entry) => await entry.settled)),
-			new Promise<void>((resolve) => {
-				timer = setTimeout(resolve, STEER_SETTLE_TIMEOUT_MS);
-			}),
-		]);
-		clearTimeout(timer);
+			STEER_SETTLE_TIMEOUT_MS,
+		);
 		for (const entry of pending) {
 			if (entry.state === "pending") {
 				entry.state = "run";
@@ -1363,9 +1444,23 @@ export class CursorAcpAgent {
 			settle = resolve;
 		});
 		void done.catch(() => undefined);
-		const turn: PromptTurn = { reply: new AssistantReply(), steered: [], closed: false, done };
+		let startHistory!: () => void;
+		const historyStarted = new Promise<void>((resolve) => {
+			startHistory = resolve;
+		});
+		const cancellation = new AbortController();
+		const turn: PromptTurn = {
+			reply: new AssistantReply(),
+			steered: [],
+			closed: false,
+			signal: cancellation.signal,
+			cancel: () => cancellation.abort(),
+			toolsRan: false,
+			historyWrites: historyStarted,
+			startHistory,
+			done,
+		};
 		session.activeTurn = turn;
-		session.cancelled = false;
 		const result = this.executeTurn(session, turn, message);
 		settle(result);
 		try {
@@ -1384,35 +1479,79 @@ export class CursorAcpAgent {
 		message: UserMessage,
 	): Promise<PromptResponse> {
 		try {
-			const cursorMessage = await this.runSlashCommand(session, message);
+			// Updates from before the turn must not arrive in the middle of it.
+			await this.flushPendingNotifications(session);
+			const cursorMessage = await this.runSlashCommand(session, turn, message);
 			let stopReason: PromptResponse["stopReason"] = "end_turn";
 			let usage: Usage | undefined;
 			if (cursorMessage) {
 				await this.requireLogin();
 				await this.recordUserText(session, message);
+				turn.startHistory();
 				({ stopReason, usage } = await this.runWithApproval(session, turn, cursorMessage));
 			}
 			for (
 				let followUp = this.takeFollowUp(turn);
-				followUp && !session.cancelled && stopReason !== "cancelled";
+				followUp && !turn.signal.aborted && stopReason !== "cancelled";
 				followUp = this.takeFollowUp(turn)
 			) {
+				await this.requireLogin();
 				const result = await this.runWithApproval(session, turn, followUp);
 				stopReason = result.stopReason;
 				usage = addAcpUsage(usage, result.usage);
 			}
-			return promptResponse(session.cancelled ? "cancelled" : stopReason, usage);
+			return promptResponse(turn.signal.aborted ? "cancelled" : stopReason, usage);
+		} catch (error) {
+			turn.closed = true;
+			if (turn.signal.aborted) {
+				this.logger.warn?.("[cursor-acp] A cancelled turn failed", error);
+				return promptResponse("cancelled", undefined);
+			}
+			if (turn.steered.some((entry) => entry.state === "run")) {
+				await this.emitNotice(
+					session,
+					"warning",
+					"Added message not sent",
+					"The turn failed before Cursor received the message that you added. Send it again.",
+				);
+			}
+			throw error;
 		} finally {
 			// Before the first wait: after the last follow-up check, nothing can join the turn.
 			turn.closed = true;
-			await this.recordReplyPart(session, turn);
+			this.queueHistory(turn, async () => {
+				await this.recordReplyPart(session, turn.reply.take());
+			});
+			turn.startHistory();
+			await turn.historyWrites;
 		}
 	}
 
-	private async recordUserText(session: SessionState, message: UserMessage): Promise<void> {
-		await this.recordHistory(session, async () => {
-			await recordUserMessage(session.cwd, session.sessionId, message.historyText);
+	/** Saves a later part of the turn. The turn goes on when that fails. */
+	private queueHistory(turn: PromptTurn, write: () => Promise<void>): void {
+		turn.historyWrites = turn.historyWrites.then(write).catch((error: unknown) => {
+			this.logger.error("[cursor-acp] Unable to save the session history", error);
 		});
+	}
+
+	private async recordUserText(session: SessionState, message: UserMessage): Promise<void> {
+		if (!session.deleted) {
+			await recordUserMessage(session.cwd, session.sessionId, message.historyText);
+		}
+	}
+
+	private async recordReplyPart(
+		session: SessionState,
+		part: ReplyText | undefined,
+	): Promise<void> {
+		if (part?.text && !session.deleted) {
+			await recordAssistantMessage(
+				session.cwd,
+				session.sessionId,
+				part.text,
+				part.messageIds,
+			);
+		}
 	}
 
 	/**
@@ -1422,6 +1561,7 @@ export class CursorAcpAgent {
 	 */
 	private async runSlashCommand(
 		session: SessionState,
+		turn: PromptTurn,
 		message: UserMessage,
 	): Promise<UserMessage | undefined> {
 		const slash = parseLeadingSlashCommand(message.text);
@@ -1432,44 +1572,24 @@ export class CursorAcpAgent {
 		const handled = await handleSlashCommand(slash.command, slash.args, {
 			session,
 			auth: this.auth,
+			signal: turn.signal,
 			listModels: async () => await this.runner.listModels(),
 			availableCommands: this.availableCommandsForSession(session),
 			onModeChanged: async (modeId) => {
 				await this.applySessionMode(session, modeId);
-				await this.emitOrQueueNotification(session, {
-					sessionId: session.sessionId,
-					update: {
-						sessionUpdate: "current_mode_update",
-						currentModeId: session.modeId,
-					},
-				});
-				await this.emitOrQueueNotification(session, {
-					sessionId: session.sessionId,
-					update: {
-						sessionUpdate: "config_option_update",
-						configOptions: this.buildConfigOptions(session),
-					},
-				});
+				await this.emitModeUpdate(session);
 			},
 			onModelChanged: async (modelId) => {
 				session.modelId = modelId;
 				session.configuredModelId = modelId;
 				this.syncModelParameters(session);
 				await this.persistSessionMeta(session);
-				await this.emitOrQueueNotification(session, {
-					sessionId: session.sessionId,
-					update: {
-						sessionUpdate: "config_option_update",
-						configOptions: this.buildConfigOptions(session),
-					},
-				});
+				await this.emitConfigOptions(session);
 				await this.emitUsageUpdate(session);
 			},
-			onLoginChanged: () => {
-				this.loggedInUntil = 0;
-			},
+			onLoginChanged: () => this.credentialsChanged(),
 			onSummarize: this.runner.summarizeChat
-				? async () => await this.summarizeSession(session)
+				? async () => await this.summarizeSession(session, turn)
 				: undefined,
 		});
 		if (!handled.handled) {
@@ -1477,26 +1597,15 @@ export class CursorAcpAgent {
 		}
 
 		await this.recordUserText(session, message);
-		if (handled.responseText && !session.cancelled) {
-			const messageId = randomUUID();
+		turn.startHistory();
+		if (handled.responseText && !turn.signal.aborted) {
 			await this.client.sessionUpdate({
 				sessionId: session.sessionId,
 				update: {
 					sessionUpdate: "agent_message_chunk",
-					content: {
-						type: "text",
-						text: handled.responseText,
-					},
-					messageId,
+					content: { type: "text", text: handled.responseText },
+					messageId: turn.reply.text(handled.responseText),
 				},
-			});
-			await this.recordHistory(session, async () => {
-				await recordAssistantMessage(
-					session.cwd,
-					session.sessionId,
-					handled.responseText!,
-					messageId,
-				);
 			});
 		}
 		return undefined;
@@ -1511,9 +1620,8 @@ export class CursorAcpAgent {
 		turn: PromptTurn,
 		message: UserMessage,
 	): Promise<{ stopReason: PromptResponse["stopReason"]; usage?: Usage }> {
-		await this.requireLogin();
 		const first = await this.runPromptAttemptWithRetries(session, turn, message, false);
-		if (first.stopReason === "cancelled" || session.cancelled) {
+		if (first.stopReason === "cancelled" || turn.signal.aborted) {
 			return { stopReason: "cancelled", usage: first.usage };
 		}
 
@@ -1533,69 +1641,31 @@ export class CursorAcpAgent {
 			rejected.title,
 		);
 		const approved = await this.requestPermissionToRetry(session.sessionId, rejected);
-		if (session.cancelled) {
+		if (turn.signal.aborted) {
 			return { stopReason: "cancelled", usage: first.usage };
 		}
 		if (approved === "reject") {
 			return first;
 		}
 		if (approved === "allow_always") {
-			this.setSessionModeState(session, "yolo");
-			await this.persistSessionMeta(session);
-			await this.client.sessionUpdate({
-				sessionId: session.sessionId,
-				update: {
-					sessionUpdate: "current_mode_update",
-					currentModeId: session.modeId,
-				},
-			});
+			await this.applySessionMode(session, "yolo");
+			await this.emitModeUpdate(session);
 		}
 
 		const retry = await this.runPromptAttemptWithRetries(session, turn, message, true);
 		return { stopReason: retry.stopReason, usage: addAcpUsage(first.usage, retry.usage) };
 	}
 
-	/** Writes to the session history in call order. */
-	private async recordHistory(session: SessionState, write: () => Promise<void>): Promise<void> {
-		const result = (session.historyWrites ?? Promise.resolve()).then(write);
-		session.historyWrites = result.catch(() => undefined);
-		await result;
-	}
-
-	/** Saves the reply text that is not in the history yet, also when the turn failed. */
-	private async recordReplyPart(session: SessionState, turn: PromptTurn): Promise<void> {
-		const part = turn.reply.take();
-		if (!part?.text) {
-			return;
-		}
-		try {
-			await this.recordHistory(session, async () => {
-				await recordAssistantMessage(
-					session.cwd,
-					session.sessionId,
-					part.text,
-					part.messageIds,
-				);
-			});
-		} catch (error) {
-			this.logger.error(
-				"[cursor-acp] Unable to save the reply to the session history",
-				error,
-			);
-		}
-	}
-
 	async cancel(params: CancelNotification): Promise<void> {
 		const session = this.sessions[params.sessionId];
 		if (session) {
-			await this.cancelSession(session);
+			this.cancelSession(session);
 		}
 	}
 
-	private async cancelSession(session: SessionState): Promise<void> {
-		session.cancelled = true;
+	private cancelSession(session: SessionState): void {
 		session.cancelGeneration += 1;
-		session.retryWait?.abort();
+		session.activeTurn?.cancel();
 		session.activeRun?.cancel();
 	}
 
@@ -1605,11 +1675,8 @@ export class CursorAcpAgent {
 		if (!turn) {
 			return;
 		}
-		await this.cancelSession(session);
-		await Promise.race([
-			turn.done.catch(() => undefined),
-			sleep(SHUTDOWN_TIMEOUT_MS, undefined, { ref: false }),
-		]);
+		this.cancelSession(session);
+		await settleWithin(turn.done, SHUTDOWN_TIMEOUT_MS);
 	}
 
 	/** Stops the session and frees its Cursor agent. A later resume or load restores it. */
@@ -1682,13 +1749,11 @@ export class CursorAcpAgent {
 		const response = await this.withSessionConfigMutation(session, async () => {
 			return await this.setSessionConfigOptionLocked(session, params.configId, value);
 		});
-		await this.emitOrQueueNotification(session, {
-			sessionId: session.sessionId,
-			update: {
-				sessionUpdate: "config_option_update",
-				configOptions: response.configOptions,
-			},
-		});
+		if (params.configId === "mode") {
+			await this.emitModeUpdate(session);
+		} else {
+			await this.emitConfigOptions(session);
+		}
 		await this.emitUsageUpdate(session);
 		return response;
 	}
@@ -1733,7 +1798,7 @@ export class CursorAcpAgent {
 		const abort = new AbortController();
 		session.costRefreshAbort = abort;
 		const previous = session.costRefresh ?? Promise.resolve();
-		const refresh = previous.then(async () => {
+		session.costRefresh = previous.then(async () => {
 			for (const delayMs of delaysMs) {
 				if (abort.signal.aborted || this.sessions[session.sessionId] !== session) {
 					return;
@@ -1755,30 +1820,30 @@ export class CursorAcpAgent {
 				}
 			}
 		});
-		session.costRefresh = refresh.catch((error: unknown) => {
-			this.logger.warn?.("[cursor-acp] Unable to read the session cost", error);
-		});
 	}
 
 	private async refreshSessionCost(session: SessionState): Promise<void> {
 		for (const chatId of session.costChatIds) {
 			// Only the current chat gets new usage; retry earlier chats if cost had not landed yet.
-			if (
-				chatId === session.backendSessionId ||
-				session.chatCosts.get(chatId) === undefined
-			) {
-				session.chatCosts.set(chatId, await this.runner.getChatCost!(chatId));
+			if (chatId !== session.backendSessionId && session.chatCosts.has(chatId)) {
+				continue;
+			}
+			try {
+				const cost = await this.runner.getChatCost!(chatId);
+				if (cost) {
+					session.chatCosts.set(chatId, cost);
+				}
+			} catch (error) {
+				this.logger.warn?.(`[cursor-acp] Unable to read the cost of ${chatId}`, error);
 			}
 		}
 
 		let total: ChatCost | undefined;
 		for (const cost of session.chatCosts.values()) {
-			if (cost) {
-				total = {
-					chargedCents: (total?.chargedCents ?? 0) + cost.chargedCents,
-					rawCostCents: (total?.rawCostCents ?? 0) + cost.rawCostCents,
-				};
-			}
+			total = {
+				chargedCents: (total?.chargedCents ?? 0) + cost.chargedCents,
+				rawCostCents: (total?.rawCostCents ?? 0) + cost.rawCostCents,
+			};
 		}
 		if (
 			!total ||
@@ -1975,6 +2040,7 @@ export class CursorAcpAgent {
 		}
 
 		await this.applySessionMode(session, modeId);
+		await this.emitModeUpdate(session);
 		return {};
 	}
 
@@ -1986,93 +2052,70 @@ export class CursorAcpAgent {
 		return await this.client.writeTextFile(params);
 	}
 
-	private async createSession(params: {
-		sessionId: string;
-		cwd: string;
-		additionalDirectories?: string[];
-		mcpServers?: NewSessionRequest["mcpServers"];
-		initialConfigOptions?: InitialSessionConfigOption[];
-		preferredModeId?: SessionModeId;
-		preferredModelId?: string;
-		preferredThinkingLevel?: string;
-		preferredFastValue?: string;
-		preferredContextValue?: string;
-		preferredBackendSessionId?: string;
-		historyPromptPrefix?: string;
-		/** Backend chats the session used before; defaults to the preferred backend chat. */
-		costChatIds?: string[];
-		title?: string;
-	}): Promise<ExtendedNewSessionResponse> {
-		const previous = this.sessions[params.sessionId];
-		if (previous) {
-			// The new state replaces the old one, so a turn of the old one would have no owner.
-			await this.stopSession(previous);
-		}
-		const modeId = params.preferredModeId ?? this.defaultModeId ?? DEFAULT_MODE_ID;
-		const configuredModelId = params.preferredModelId ?? this.defaultModelId;
-		const configuredThinkingLevel = params.preferredThinkingLevel ?? this.defaultThinkingLevel;
-		const configuredFastValue = params.preferredFastValue ?? this.defaultFastValue;
-		const configuredContextValue = params.preferredContextValue ?? this.defaultContextValue;
+	/**
+	 * Its notifications stay queued until `withDeferredSessionNotifications`, because the
+	 * client does not know a new session before the response.
+	 */
+	private async createSession(
+		sessionId: string,
+		request: SessionRequest,
+		initial: InitialSessionState = {},
+	): Promise<{ session: SessionState; response: ExtendedResumeSessionResponse }> {
+		const { cwd, additionalDirectories, mcpServers, configOptions } = request;
+		const { settings, backendSessionId } = initial;
+		const configuredModelId = settings?.modelId ?? this.defaultModelId;
 		const session: SessionState = {
-			sessionId: params.sessionId,
-			cwd: params.cwd,
-			workspaceRoots: await this.resolveSessionWorkspaceRoots(
-				params.cwd,
-				params.additionalDirectories,
-			),
-			mcpServers: params.mcpServers,
-			modeId,
+			sessionId,
+			cwd,
+			workspaceRoots: await this.resolveSessionWorkspaceRoots(cwd, additionalDirectories),
+			mcpServers,
+			modeId: settings?.modeId ?? this.defaultModeId ?? DEFAULT_MODE_ID,
 			modelId: configuredModelId,
 			configuredModelId,
-			configuredThinkingLevel,
-			configuredFastValue,
-			configuredContextValue,
-			cancelled: false,
+			configuredThinkingLevel: settings?.thinkingLevel ?? this.defaultThinkingLevel,
+			configuredFastValue: settings?.fastValue ?? this.defaultFastValue,
+			configuredContextValue: settings?.contextValue ?? this.defaultContextValue,
 			cancelGeneration: 0,
 			customSlashCommands: [],
 			customSkills: [],
 			notificationsReady: false,
 			pendingNotifications: [],
-			backendSessionId: params.preferredBackendSessionId,
-			historyPromptPrefix: params.historyPromptPrefix,
-			costChatIds: new Set(
-				params.costChatIds ??
-					(params.preferredBackendSessionId ? [params.preferredBackendSessionId] : []),
-			),
+			backendSessionId,
+			historyPromptPrefix: initial.historyPromptPrefix,
+			costChatIds: new Set([
+				...(initial.costChatIds ?? []),
+				...(backendSessionId ? [backendSessionId] : []),
+			]),
 			chatCosts: new Map(),
-			title: params.title,
+			title: initial.title,
 		};
 
-		this.sessions[session.sessionId] = session;
+		this.sessions[sessionId] = session;
 
 		await this.loadSessionSlashExtensions(session);
 		const models = await this.getAvailableModels(session);
 		session.models = models;
-		if (params.initialConfigOptions?.length) {
-			await this.applyInitialConfigOptions(session, params.initialConfigOptions);
+		if (configOptions?.length) {
+			await this.applyInitialConfigOptions(session, configOptions);
 			if (session.modelId) {
 				models.currentModelId = session.modelId;
 			}
 		}
 		await this.emitOrQueueNotification(session, {
-			sessionId: session.sessionId,
+			sessionId,
 			update: {
 				sessionUpdate: "available_commands_update",
 				availableCommands: this.availableCommandsForSession(session),
 			},
 		});
-		session.notificationsReady = true;
-		setTimeout(() => {
-			void this.flushPendingNotifications(session).catch((error: unknown) => {
-				this.logger.warn?.("[cursor-acp] Unable to flush queued notifications", error);
-			});
-		}, 0);
 
 		return {
-			sessionId: session.sessionId,
-			models: models,
-			modes: availableModes(session.modeId),
-			configOptions: this.buildConfigOptions(session, models),
+			session,
+			response: {
+				models,
+				modes: availableModes(session.modeId),
+				configOptions: this.buildConfigOptions(session, models),
+			},
 		};
 	}
 
@@ -2241,18 +2284,6 @@ export class CursorAcpAgent {
 		};
 	}
 
-	private buildResumeResponse(
-		session: SessionState,
-		fallback: ExtendedNewSessionResponse,
-	): ExtendedResumeSessionResponse {
-		const models = fallback.models;
-		return {
-			models,
-			modes: availableModes(session.modeId),
-			configOptions: this.buildConfigOptions(session, models),
-		};
-	}
-
 	/** Sends the stored history now, also while other session updates wait for a response. */
 	private async replayStoredSessionHistory(
 		session: SessionState,
@@ -2267,15 +2298,11 @@ export class CursorAcpAgent {
 		});
 	}
 
+	/** Runs the last step of a session request; queued notifications follow its response. */
 	private async withDeferredSessionNotifications<T>(
 		session: SessionState,
 		work: () => Promise<T>,
 	): Promise<T> {
-		if (!session.notificationsReady) {
-			return await work();
-		}
-
-		session.notificationsReady = false;
 		try {
 			return await work();
 		} finally {
@@ -2593,7 +2620,7 @@ export class CursorAcpAgent {
 		return `${baseDescription} (id: ${modelId})`;
 	}
 
-	private async summarizeSession(session: SessionState): Promise<string> {
+	private async summarizeSession(session: SessionState, turn: PromptTurn): Promise<string> {
 		if (!this.runner.summarizeChat) {
 			return "Conversation summarization is not available in this session.";
 		}
@@ -2603,6 +2630,7 @@ export class CursorAcpAgent {
 		await this.requireLogin();
 		const modeSettings = this.modeToRunnerOptions(session, false);
 		try {
+			turn.signal.throwIfAborted();
 			const result = await this.runner.summarizeChat({
 				backendSessionId: session.backendSessionId,
 				workspace: session.cwd,
@@ -2614,21 +2642,24 @@ export class CursorAcpAgent {
 				contextValue: session.contextValue,
 				mcpServers: session.mcpServers,
 				reviewPolicy: modeSettings.reviewPolicy,
+				signal: turn.signal,
 				onEvent: async (event) => {
 					await this.handleSummaryEvent(session, event);
 				},
 			});
 			session.contextTokensUsed = undefined;
-			if (result.summary?.trim()) {
-				return result.fallback
-					? `Conversation trimmed.\n\n${result.summary.trim()}`
-					: `Conversation summarized.\n\n${result.summary.trim()}`;
+			if (result.fallback) {
+				// Then `summary` is the trimmed transcript.
+				return "Conversation trimmed to free context.";
 			}
-			return result.fallback
-				? "Conversation trimmed to free context."
+			const summary = result.summary?.trim();
+			return summary
+				? `Conversation summarized.\n\n${summary}`
 				: "Conversation summarized to free context.";
 		} catch (error) {
 			return `Unable to summarize conversation: ${errorMessage(error)}`;
+		} finally {
+			await this.finishUnclosedCompaction(session, turn);
 		}
 	}
 
@@ -2763,14 +2794,24 @@ export class CursorAcpAgent {
 		images: RunPromptOptions["images"],
 		forceRetry: boolean,
 	): Promise<PromptAttemptResult> {
-		const rejectedToolCalls: RejectedToolCall[] = [];
-		const toolUseCache: Record<string, CachedToolUse> = {};
-		const streamedShellOutput = new Set<string>();
+		const progress: RunProgress = {
+			toolsRan: false,
+			rejectedToolCalls: [],
+			toolUseCache: {},
+			streamedShellOutput: new Set(),
+		};
+		const result = (stopReason: PromptResponse["stopReason"]): PromptAttemptResult => ({
+			stopReason,
+			rejectedToolCalls: progress.rejectedToolCalls,
+			usage: progress.usage,
+		});
 		const modeSettings = this.modeToRunnerOptions(session, forceRetry);
-		let usage: Usage | undefined;
-		let toolsRan = false;
 
 		await this.ensureLegacyBackendSessionId(session);
+		// No wait after this check: from `activeRun` on, a cancellation stops the run itself.
+		if (turn.signal.aborted) {
+			return result("cancelled");
+		}
 
 		turn.reply.endStep();
 		const run = this.runner.startPrompt({
@@ -2788,98 +2829,7 @@ export class CursorAcpAgent {
 			fastValue: session.fastValue,
 			contextValue: session.contextValue,
 			mcpServers: session.mcpServers,
-			onEvent: async (event) => {
-				if (event.type === "tool_call") {
-					toolsRan = true;
-					turn.reply.endStep();
-				}
-				// Any model output means the model received the history; a retry must not resend it.
-				if (
-					event.type !== "system" &&
-					event.type !== "result" &&
-					event.type !== "connection_state"
-				) {
-					session.historyPromptPrefix = undefined;
-				}
-				if (event.type === "connection_state") {
-					if (event.state === "reconnecting") {
-						const attempt = typeof event.attempt === "number" ? event.attempt : 1;
-						await this.emitNotice(
-							session,
-							"warning",
-							"Cursor connection interrupted",
-							`Reconnecting to Cursor (attempt ${attempt}).`,
-						);
-					} else if (event.state === "connected") {
-						await this.emitNotice(session, "info", "Cursor connection restored");
-					}
-					return;
-				}
-				if (event.type === "summary" || event.type === "summary_text") {
-					await this.handleSummaryEvent(session, event);
-					return;
-				}
-				if (
-					event.type === "system" &&
-					event.subtype === "init" &&
-					typeof event.missing_session_id === "string"
-				) {
-					await this.emitNotice(
-						session,
-						"warning",
-						"Cursor session not restored",
-						"The saved Cursor agent was not found. The adapter started a new Cursor agent, so earlier context is missing.",
-					);
-				}
-				const modelCallContextTokens = modelCallContextTokensFromEvent(event);
-				if (modelCallContextTokens !== undefined) {
-					session.contextTokensUsed = Math.round(modelCallContextTokens);
-					await this.emitUsageUpdate(session);
-					return;
-				}
-				const turnUsage = turnUsageFromEvent(event);
-				if (turnUsage) {
-					usage = addAcpUsage(usage, toAcpUsage(turnUsage.usage));
-					session.contextTokensUsed = estimateContextTokens(
-						turnUsage,
-						session.contextTokensUsed,
-					);
-					await this.emitUsageUpdate(session);
-					return;
-				}
-
-				const mapped = mapCursorEventToAcp(event, {
-					sessionId: session.sessionId,
-					toolUseCache,
-					logger: this.logger,
-					terminalOutput: terminalOutputMode(this.clientCapabilities?._meta),
-					streamedShellOutput,
-					supportsPlanUpdate: this.clientCapabilities?.plan != null,
-				});
-
-				if (mapped.backendSessionId) {
-					session.costChatIds.add(mapped.backendSessionId);
-					if (mapped.backendSessionId !== session.backendSessionId) {
-						session.backendSessionId = mapped.backendSessionId;
-						await this.persistSessionMeta(session);
-					}
-				}
-
-				if (mapped.rejectedToolCall) {
-					rejectedToolCalls.push(mapped.rejectedToolCall);
-				}
-
-				for (const notification of mapped.notifications) {
-					await this.client.sessionUpdate(withReplyMessageId(notification, turn.reply));
-				}
-
-				if (this.clientCapabilities?.subagents != null) {
-					session.subagents ??= new SubagentTracker(session.sessionId);
-					for (const notification of session.subagents.handleEvent(event)) {
-						await this.client.sessionUpdate(notification);
-					}
-				}
-			},
+			onEvent: async (event) => await this.handleRunEvent(session, turn, progress, event),
 		});
 
 		session.activeRun = run;
@@ -2889,14 +2839,14 @@ export class CursorAcpAgent {
 			completed = await run.completed;
 		} catch (error) {
 			await this.endRun(session, turn);
-			if (session.cancelled) {
-				return { stopReason: "cancelled", rejectedToolCalls, usage };
+			if (turn.signal.aborted) {
+				return result("cancelled");
 			}
-			throw new CursorRunError(failureFromThrown(error), toolsRan);
+			throw new CursorRunError(failureFromThrown(error), progress.toolsRan, progress.usage);
 		}
 		await this.endRun(session, turn);
-		if (session.cancelled) {
-			return { stopReason: "cancelled", rejectedToolCalls, usage };
+		if (turn.signal.aborted) {
+			return result("cancelled");
 		}
 
 		const resultEvent = completed.resultEvent;
@@ -2906,35 +2856,135 @@ export class CursorAcpAgent {
 
 		const subtype = typeof resultEvent.subtype === "string" ? resultEvent.subtype : "";
 		const isError = resultEvent.is_error === true;
-		if (isError && subtype !== "transport_error" && rejectedToolCalls.length > 0) {
-			return { stopReason: "end_turn", rejectedToolCalls, usage };
-		}
-
 		if (subtype === "success" && !isError) {
 			session.historyPromptPrefix = undefined;
-			return { stopReason: "end_turn", rejectedToolCalls, usage };
+			return result("end_turn");
 		}
 
+		const failure = failureFromResultEvent(resultEvent);
+		// A rejected tool call can end the run with an error that says nothing more.
+		if (isError && progress.rejectedToolCalls.length > 0 && failure.kind === "unknown") {
+			return result("end_turn");
+		}
 		if (
 			subtype.includes("max_turn") ||
 			subtype.includes("max_budget") ||
 			subtype.includes("max_structured")
 		) {
-			return { stopReason: "max_turn_requests", rejectedToolCalls, usage };
+			return result("max_turn_requests");
 		}
 
-		throw new CursorRunError(failureFromResultEvent(resultEvent), toolsRan);
+		throw new CursorRunError(failure, progress.toolsRan, progress.usage);
+	}
+
+	private async handleRunEvent(
+		session: SessionState,
+		turn: PromptTurn,
+		progress: RunProgress,
+		event: CursorStreamEvent,
+	): Promise<void> {
+		if (event.type === "connection_state") {
+			if (event.state === "reconnecting") {
+				const attempt = typeof event.attempt === "number" ? event.attempt : 1;
+				await this.emitNotice(
+					session,
+					"warning",
+					"Cursor connection interrupted",
+					`Reconnecting to Cursor (attempt ${attempt}).`,
+				);
+			} else if (event.state === "connected") {
+				await this.emitNotice(session, "info", "Cursor connection restored");
+			}
+			return;
+		}
+		if (event.type === "warning") {
+			await this.emitNotice(session, "warning", "Cursor warning", String(event.text));
+			return;
+		}
+
+		// Any model output means the model received the history; a retry must not resend it.
+		if (event.type !== "system" && event.type !== "result") {
+			session.historyPromptPrefix = undefined;
+		}
+		if (event.type === "tool_call" && event.subtype !== "updated") {
+			progress.toolsRan = true;
+			turn.toolsRan = true;
+			turn.reply.endStep();
+		}
+		if (event.type === "summary" || event.type === "summary_text") {
+			await this.handleSummaryEvent(session, event);
+			return;
+		}
+		if (
+			event.type === "system" &&
+			event.subtype === "init" &&
+			typeof event.missing_session_id === "string"
+		) {
+			await this.emitNotice(
+				session,
+				"warning",
+				"Cursor session not restored",
+				"The saved Cursor agent was not found. The adapter started a new Cursor agent, so earlier context is missing.",
+			);
+		}
+		const modelCallContextTokens = modelCallContextTokensFromEvent(event);
+		if (modelCallContextTokens !== undefined) {
+			session.contextTokensUsed = Math.round(modelCallContextTokens);
+			await this.emitUsageUpdate(session);
+			return;
+		}
+		const turnUsage = turnUsageFromEvent(event);
+		if (turnUsage) {
+			progress.usage = addAcpUsage(progress.usage, toAcpUsage(turnUsage.usage));
+			session.contextTokensUsed = estimateContextTokens(turnUsage, session.contextTokensUsed);
+			await this.emitUsageUpdate(session);
+			return;
+		}
+
+		const supportsSubagents = this.clientCapabilities?.subagents != null;
+		const mapped = mapCursorEventToAcp(event, {
+			sessionId: session.sessionId,
+			toolUseCache: progress.toolUseCache,
+			logger: this.logger,
+			terminalOutput: terminalOutputMode(this.clientCapabilities?._meta),
+			streamedShellOutput: progress.streamedShellOutput,
+			supportsPlanUpdate: this.clientCapabilities?.plan != null,
+			supportsSubagents,
+		});
+
+		if (mapped.backendSessionId) {
+			session.costChatIds.add(mapped.backendSessionId);
+			if (mapped.backendSessionId !== session.backendSessionId) {
+				session.backendSessionId = mapped.backendSessionId;
+				await this.persistSessionMeta(session);
+			}
+		}
+
+		if (mapped.rejectedToolCall) {
+			progress.rejectedToolCalls.push(mapped.rejectedToolCall);
+		}
+
+		for (const notification of mapped.notifications) {
+			await this.client.sessionUpdate(withReplyMessageId(notification, turn.reply));
+		}
+
+		if (supportsSubagents) {
+			session.subagents ??= new SubagentTracker(session.sessionId);
+			for (const notification of session.subagents.handleEvent(event)) {
+				await this.client.sessionUpdate(notification);
+			}
+		}
 	}
 
 	/** Clears the run of the session, after it has ended, and settles what depended on it. */
 	private async endRun(session: SessionState, turn: PromptTurn): Promise<void> {
 		session.activeRun = undefined;
-		await this.finishUnclosedCompaction(session);
-		await this.stopRunningSubagents(session);
+		await this.finishUnclosedCompaction(session, turn);
+		await this.stopRunningSubagents(session, turn);
 		await this.settlePendingSteers(turn);
 	}
 
-	private async finishUnclosedCompaction(session: SessionState): Promise<void> {
+	private async finishUnclosedCompaction(session: SessionState, turn: PromptTurn): Promise<void> {
 		const compactionId = session.activeCompactionId;
 		if (!compactionId) {
 			return;
@@ -2949,7 +2999,7 @@ export class CursorAcpAgent {
 				update: {
 					sessionUpdate: "compaction_update",
 					compactionId,
-					status: session.cancelled ? "cancelled" : "failed",
+					status: turn.signal.aborted ? "cancelled" : "failed",
 				},
 			});
 		} catch (error) {
@@ -2968,27 +3018,30 @@ export class CursorAcpAgent {
 		forceRetry: boolean,
 	): Promise<PromptAttemptResult> {
 		let toolsRan = false;
+		let usage: Usage | undefined;
 		for (let retries = 0; ; retries++) {
 			const attemptPrompt = toolsRan ? continuationPrompt(message.text) : message.text;
 			try {
-				return await this.runPromptAttempt(
+				const result = await this.runPromptAttempt(
 					session,
 					turn,
 					attemptPrompt,
 					message.images,
 					forceRetry,
 				);
+				return { ...result, usage: addAcpUsage(usage, result.usage) };
 			} catch (error) {
 				if (!(error instanceof CursorRunError)) {
 					throw error;
 				}
 				toolsRan ||= error.toolsRan;
+				usage = addAcpUsage(usage, error.usage);
 				const delayMs = this.promptRetryDelaysMs[retries];
 				if (!error.failure.retryable || delayMs === undefined) {
-					throw await this.reportRunFailure(session, error, toolsRan, retries);
+					throw await this.reportRunFailure(session, error, turn.toolsRan, retries);
 				}
-				if (!(await this.waitBeforeRetry(session, error, delayMs, retries))) {
-					return { stopReason: "cancelled", rejectedToolCalls: [] };
+				if (!(await this.waitBeforeRetry(session, turn, error, delayMs, retries))) {
+					return { stopReason: "cancelled", rejectedToolCalls: [], usage };
 				}
 			}
 		}
@@ -2997,11 +3050,12 @@ export class CursorAcpAgent {
 	/** Resolves `false` when `session/cancel` interrupts the wait. */
 	private async waitBeforeRetry(
 		session: SessionState,
+		turn: PromptTurn,
 		error: CursorRunError,
 		delayMs: number,
 		retries: number,
 	): Promise<boolean> {
-		if (session.cancelled) {
+		if (turn.signal.aborted) {
 			return false;
 		}
 		const title =
@@ -3024,18 +3078,12 @@ export class CursorAcpAgent {
 			error.failure.code ?? error.failure.message,
 		);
 
-		const wait = new AbortController();
-		session.retryWait = wait;
 		try {
-			await sleep(delayMs, undefined, { signal: wait.signal });
+			await sleep(delayMs, undefined, { signal: turn.signal });
 		} catch {
 			// Aborted by session/cancel.
-		} finally {
-			if (session.retryWait === wait) {
-				session.retryWait = undefined;
-			}
 		}
-		return !session.cancelled;
+		return !turn.signal.aborted;
 	}
 
 	private async reportRunFailure(
@@ -3075,12 +3123,12 @@ export class CursorAcpAgent {
 			: RequestError.internalError(data, message);
 	}
 
-	private async stopRunningSubagents(session: SessionState): Promise<void> {
+	private async stopRunningSubagents(session: SessionState, turn: PromptTurn): Promise<void> {
 		if (!session.subagents?.hasRunningChildren) {
 			return;
 		}
 		const notifications = session.subagents.stopAll(
-			session.cancelled ? { state: "idle", stopReason: "cancelled" } : { state: "unknown" },
+			turn.signal.aborted ? { state: "idle", stopReason: "cancelled" } : { state: "unknown" },
 		);
 		for (const notification of notifications) {
 			try {
@@ -3139,12 +3187,27 @@ export class CursorAcpAgent {
 		session: SessionState,
 		notification: SessionNotification,
 	): Promise<void> {
-		if (!session.notificationsReady) {
-			session.pendingNotifications.push(notification);
-			return;
-		}
+		session.pendingNotifications.push(notification);
+		await this.flushPendingNotifications(session);
+	}
 
-		await this.client.sessionUpdate(notification);
+	private async emitConfigOptions(session: SessionState): Promise<void> {
+		await this.emitOrQueueNotification(session, {
+			sessionId: session.sessionId,
+			update: {
+				sessionUpdate: "config_option_update",
+				configOptions: this.buildConfigOptions(session),
+			},
+		});
+	}
+
+	/** Clients show the mode from the session modes or from the config options. */
+	private async emitModeUpdate(session: SessionState): Promise<void> {
+		await this.emitOrQueueNotification(session, {
+			sessionId: session.sessionId,
+			update: { sessionUpdate: "current_mode_update", currentModeId: session.modeId },
+		});
+		await this.emitConfigOptions(session);
 	}
 
 	private async emitNotice(
@@ -3172,22 +3235,16 @@ export class CursorAcpAgent {
 		}
 	}
 
+	/** Starts to send the whole queue at once, so a later update cannot overtake a part of it. */
 	private async flushPendingNotifications(session: SessionState): Promise<void> {
-		if (
-			this.sessions[session.sessionId] !== session ||
-			!session.notificationsReady ||
-			session.pendingNotifications.length === 0
-		) {
+		if (this.sessions[session.sessionId] !== session || !session.notificationsReady) {
 			return;
 		}
-
-		const notifications = session.pendingNotifications.splice(0);
-		for (const notification of notifications) {
-			if (this.sessions[session.sessionId] !== session) {
-				return;
-			}
-			await this.client.sessionUpdate(notification);
-		}
+		await Promise.all(
+			session.pendingNotifications
+				.splice(0)
+				.map(async (notification) => await this.client.sessionUpdate(notification)),
+		);
 	}
 
 	private availableCommandsForSession(session: SessionState): AvailableCommand[] {
@@ -3195,22 +3252,17 @@ export class CursorAcpAgent {
 	}
 
 	private async applySessionMode(session: SessionState, modeId: SessionModeId): Promise<void> {
-		this.setSessionModeState(session, modeId);
+		session.modeId = modeId;
 		await this.persistSessionMeta(session);
 	}
 
-	private setSessionModeState(session: SessionState, modeId: SessionModeId): void {
-		session.modeId = modeId;
-	}
-
 	private async persistSessionMeta(session: SessionState): Promise<void> {
+		if (session.deleted) {
+			return;
+		}
 		await recordSessionMeta(session.cwd, session.sessionId, {
 			backendSessionId: session.backendSessionId,
-			modeId: session.modeId,
-			modelId: session.configuredModelId ?? session.modelId,
-			thinkingLevel: session.configuredThinkingLevel ?? session.thinkingLevel,
-			fastValue: session.configuredFastValue ?? session.fastValue,
-			contextValue: session.configuredContextValue ?? session.contextValue,
+			...sessionSettings(session),
 			...(session.title !== undefined ? { title: session.title } : {}),
 		});
 	}

@@ -43,7 +43,7 @@ export function newSessionRequest(
 		Omit<ExtendedNewSessionRequest, keyof NewSessionRequest> = {},
 ): NewSessionRequest {
 	return {
-		cwd: "/tmp",
+		cwd: "/tmp/project",
 		mcpServers: [],
 		...overrides,
 	} as NewSessionRequest;
