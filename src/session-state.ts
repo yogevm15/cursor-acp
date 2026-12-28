@@ -197,16 +197,11 @@ export function runnerSessionOptions(session: SessionState) {
 
 export function modeToRunnerOptions(
 	session: SessionState,
-	forceRetry: boolean,
 	logger: Logger,
 ): {
 	modeId?: "plan" | "ask";
 	reviewPolicy: "auto-review" | "run-everything";
 } {
-	if (forceRetry) {
-		return { reviewPolicy: "run-everything" };
-	}
-
 	switch (session.modeId) {
 		case "plan":
 			return { modeId: "plan", reviewPolicy: "auto-review" };

@@ -7,7 +7,6 @@ import {
 	baseToolName,
 	extractCursorToolPayload,
 	extractToolResultOutputText,
-	isRejectedToolResult,
 	markdownEscape,
 	planEntriesFromCursorTodos,
 	provisionalDiffContentFromFileToolArgs,
@@ -23,11 +22,8 @@ export interface CachedToolUse {
 	payload: CursorToolPayload;
 }
 
-export interface RejectedToolCall {
-	toolCallId: string;
-	title: string;
-	rawInput: Record<string, unknown>;
-}
+/** The running tool calls that were reported to the client, by their ACP tool call ID. */
+export type ToolUseCache = Record<string, CachedToolUse>;
 
 /**
  * How the client shows shell output: `terminal` for clients with the `terminal_output`
@@ -48,7 +44,7 @@ export function terminalOutputMode(clientMeta: unknown): TerminalOutputMode {
 
 export interface MappingContext {
 	sessionId: string;
-	toolUseCache: Record<string, CachedToolUse>;
+	toolUseCache: ToolUseCache;
 	logger?: Logger;
 	terminalOutput?: TerminalOutputMode;
 	/** Tool call IDs that already emitted live shell output deltas. */
@@ -62,7 +58,6 @@ export interface MappingContext {
 export interface MappingResult {
 	notifications: SessionNotification[];
 	backendSessionId?: string;
-	rejectedToolCall?: RejectedToolCall;
 }
 
 function exitCodeText(result: Record<string, unknown> | undefined): string | undefined {
@@ -204,15 +199,14 @@ function withoutShellOutput(result: Record<string, unknown>): Record<string, unk
 }
 
 /** What a client shows for a tool call that still runs. */
-function runningToolInfo(
+export function runningToolInfo(
 	toolCallId: string,
 	payload: CursorToolPayload,
-	context: MappingContext,
+	terminalOutput: TerminalOutputMode,
 ): ToolInfo {
 	const info = toolInfoFromCursorToolCall(payload.toolName, payload.args);
 	if (baseToolName(payload.toolName) === "shell") {
-		const terminalId =
-			context.terminalOutput === "terminal" ? shellTerminalId(toolCallId) : undefined;
+		const terminalId = terminalOutput === "terminal" ? shellTerminalId(toolCallId) : undefined;
 		return { ...info, content: shellToolPresentation(payload.args, terminalId).content };
 	}
 	const diff = provisionalDiffContentFromFileToolArgs(payload.toolName, payload.args);
@@ -247,7 +241,7 @@ function mapToolCallStarted(
 							? { terminal_info: shellTerminalInfo(toolCallId, payload.args) }
 							: {}),
 					},
-					...runningToolInfo(toolCallId, payload, context),
+					...runningToolInfo(toolCallId, payload, context.terminalOutput),
 				},
 			},
 		],
@@ -262,7 +256,11 @@ function mapToolCallUpdated(
 ): MappingResult {
 	context.toolUseCache[toolCallId] = { toolCallId, payload };
 
-	const { title, locations, content } = runningToolInfo(toolCallId, payload, context);
+	const { title, locations, content } = runningToolInfo(
+		toolCallId,
+		payload,
+		context.terminalOutput,
+	);
 	return {
 		notifications: [
 			{
@@ -383,16 +381,7 @@ function mapToolCallCompleted(
 		});
 	}
 
-	return isRejectedToolResult(result)
-		? {
-				notifications,
-				rejectedToolCall: {
-					toolCallId,
-					title: toolInfoFromCursorToolCall(toolName, args).title,
-					rawInput: args,
-				},
-			}
-		: { notifications };
+	return { notifications };
 }
 
 export function mapCursorEventToAcp(

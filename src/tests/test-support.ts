@@ -73,7 +73,10 @@ export type TestPromptResponse = PromptResponse;
 
 export type LegacyPromptHandler = (
 	promptText: string,
-	options: Pick<RunPromptOptions, "backendSessionId" | "reviewPolicy" | "onEvent">,
+	options: Pick<
+		RunPromptOptions,
+		"backendSessionId" | "reviewPolicy" | "onEvent" | "onToolApproval"
+	>,
 ) => Promise<{
 	events: CursorStreamEvent[];
 	resultEvent?: CursorStreamEvent;

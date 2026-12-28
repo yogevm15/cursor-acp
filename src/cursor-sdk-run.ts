@@ -1,9 +1,14 @@
 import type { InteractionUpdate, SDKMessage } from "@cursor/sdk";
+import { EventEmitter, once } from "node:events";
 import { isDeepStrictEqual } from "node:util";
 import { addTokenCounts, type TokenCounts, unreportedTokenCounts } from "./context-usage.js";
 import type { CursorStreamEvent, RunPromptOptions, RunPromptResult } from "./cursor-runner.js";
 import { sdkMessageToCursorStreamEvent } from "./cursor-sdk-event-adapter.js";
 import { CursorTransportFailure } from "./cursor-transport-failure.js";
+import { waitWithin } from "./utils.js";
+
+/** The run never reports the tool calls of its subagents, so the wait for a report must end. */
+const TOOL_CALL_REPORT_TIMEOUT_MS = 1_000;
 
 type ToolCallMessage = Extract<SDKMessage, { type: "tool_call" }>;
 type AssistantMessage = Extract<SDKMessage, { type: "assistant" }>;
@@ -11,7 +16,7 @@ type AssistantMessage = Extract<SDKMessage, { type: "assistant" }>;
 /** Reports the messages and deltas of one SDK run as events, until it is closed. */
 export class SdkRunOutput {
 	private readonly events: CursorStreamEvent[] = [];
-	private isClosed = false;
+	private readonly closing = new AbortController();
 
 	/** The last reported message of each tool call that has not ended. */
 	private readonly openToolCalls = new Map<string, ToolCallMessage>();
@@ -19,6 +24,8 @@ export class SdkRunOutput {
 	private readonly fullArgs = new Map<string, unknown>();
 	/** Tool calls that the client knows, so that their deltas need no queue. */
 	private readonly announcedToolCalls = new Set<string>();
+	/** Emits the ID of a tool call when the client knows the call. */
+	private readonly announcements = new EventEmitter();
 	private readonly queuedDeltas = new Map<string, CursorStreamEvent[]>();
 
 	private readonly modelCallIds = new Set<string>();
@@ -37,7 +44,11 @@ export class SdkRunOutput {
 	) {}
 
 	get closed(): boolean {
-		return this.isClosed;
+		return this.closedSignal.aborted;
+	}
+
+	get closedSignal(): AbortSignal {
+		return this.closing.signal;
 	}
 
 	/** Set when the final assistant text is only a transport diagnostic. */
@@ -47,12 +58,12 @@ export class SdkRunOutput {
 
 	/** Drops everything that a run still reports after its prompt has ended. */
 	close(): void {
-		this.isClosed = true;
+		this.closing.abort();
 	}
 
 	/** Reports an event and keeps it for the result of the prompt. */
 	async emit(event: CursorStreamEvent): Promise<void> {
-		if (!this.isClosed) {
+		if (!this.closed) {
 			this.events.push(event);
 			await this.send(event);
 		}
@@ -60,7 +71,7 @@ export class SdkRunOutput {
 
 	/** Reports a live event that is not part of the result. */
 	async send(event: CursorStreamEvent): Promise<void> {
-		if (!this.isClosed) {
+		if (!this.closed) {
 			await this.onEvent?.(event);
 		}
 	}
@@ -156,6 +167,20 @@ export class SdkRunOutput {
 		}
 	}
 
+	/**
+	 * Resolves when the client knows the tool call, or after a short time. An approval request
+	 * does not go through the message queue, so it can arrive before its tool call.
+	 */
+	async toolCallAnnounced(callId: string, signal: AbortSignal): Promise<void> {
+		if (!this.announcedToolCalls.has(callId)) {
+			await waitWithin(
+				once(this.announcements, callId),
+				TOOL_CALL_REPORT_TIMEOUT_MS,
+				signal,
+			).catch(() => undefined);
+		}
+	}
+
 	/** Ends the tool calls that are still running, because the run gives no result for them. */
 	async closeOpenToolCalls(reason: string): Promise<void> {
 		const open = [...this.openToolCalls.values()];
@@ -226,6 +251,7 @@ export class SdkRunOutput {
 		}
 		this.queuedDeltas.delete(callId);
 		this.announcedToolCalls.add(callId);
+		this.announcements.emit(callId);
 	}
 
 	private trackReply(message: AssistantMessage): void {

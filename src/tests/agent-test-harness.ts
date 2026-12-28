@@ -68,7 +68,10 @@ export class FakeClient implements CursorAcpClient {
 		this.authStatusUpdates.push(params);
 	}
 
-	async requestPermission(params: RequestPermissionRequest): Promise<RequestPermissionResponse> {
+	async requestPermission(
+		params: RequestPermissionRequest,
+		_signal?: AbortSignal,
+	): Promise<RequestPermissionResponse> {
 		this.permissionCalls.push(params);
 		if (this.permissionOutcome) {
 			return { outcome: this.permissionOutcome };
@@ -161,6 +164,7 @@ export function createAgentTestHarness(
 						backendSessionId: options.backendSessionId,
 						reviewPolicy: options.reviewPolicy,
 						onEvent: options.onEvent,
+						onToolApproval: options.onToolApproval,
 					});
 				}
 				return {
@@ -305,7 +309,7 @@ export function isAgentText(text: string): (notification: SessionNotification) =
 		notification.update.content.text === text;
 }
 
-/** A shell call that Auto-review stopped. */
+/** A shell call that the CLI refused. */
 export function rejectedToolCall(callId: string): CursorStreamEvent {
 	return {
 		type: "tool_call",

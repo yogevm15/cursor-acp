@@ -5,7 +5,7 @@ import type { CursorAuthClient } from "../auth.js";
 import { CursorAcpAgent } from "../cursor-acp-agent.js";
 import type { CursorRunner } from "../cursor-runner.js";
 import { createCursorAcpApp, runAcp } from "../run-acp.js";
-import { rejectedToolCall, successResult, useTempConfigDir } from "./agent-test-harness.js";
+import { successResult, useTempConfigDir } from "./agent-test-harness.js";
 import { noopLogger } from "./test-support.js";
 
 useTempConfigDir();
@@ -30,9 +30,12 @@ it("ends the prompt when the session closes while a permission request is open",
 	const runner: CursorRunner = {
 		listModels: async () => [],
 		createChat: async () => "pending-1",
-		startPrompt: ({ onEvent }) => ({
+		startPrompt: ({ onToolApproval }) => ({
 			completed: (async () => {
-				await onEvent?.(rejectedToolCall("t1"));
+				await onToolApproval?.(
+					{ toolName: "shell", args: { command: "rm a.txt" } },
+					new AbortController().signal,
+				);
 				return successResult();
 			})(),
 			cancel: () => {},

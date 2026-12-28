@@ -1,11 +1,6 @@
-import type { SDKMessage } from "@cursor/sdk";
-import type { CursorStreamEvent } from "./cursor-runner.js";
+import type { SDKMessage, ToolApprovalRequest as SdkApprovalRequest } from "@cursor/sdk";
+import type { CursorStreamEvent, ToolApprovalRequest } from "./cursor-runner.js";
 import { isObject } from "./utils.js";
-
-const INTERACTIVE_APPROVAL_MARKERS = [
-	"cannot request interactive approval",
-	"auto-approval boundary",
-];
 
 /** The SDK has no result for a shell command that the permissions configuration blocked. */
 const MISSING_SHELL_RESULT =
@@ -17,21 +12,6 @@ export function sdkToolNameToStreamEventKey(name: string): string {
 		return "toolToolCall";
 	}
 	return trimmed.endsWith("ToolCall") ? trimmed : `${trimmed}ToolCall`;
-}
-
-/**
- * Reads only the reason of a failed result, because its other fields can repeat the command
- * or the output of the tool.
- */
-function isApprovalDenial(failure: unknown): boolean {
-	const reasons = isObject(failure)
-		? [failure.message, failure.reason, failure.error]
-		: [failure];
-	return reasons.some(
-		(reason) =>
-			typeof reason === "string" &&
-			INTERACTIVE_APPROVAL_MARKERS.some((marker) => reason.toLowerCase().includes(marker)),
-	);
 }
 
 /** The SDK returns the images of MCP results as bytes, which JSON cannot carry. */
@@ -84,9 +64,6 @@ function normalizeToolResult(
 	const failed = status === "error" || unwrapped?.failed === true;
 	if (value === undefined || value === null) {
 		return failed ? { error: { message: "Tool call failed" } } : undefined;
-	}
-	if (failed && isApprovalDenial(value)) {
-		return { rejected: isObject(value) ? value : { message: textOf(value) } };
 	}
 	if (!isObject(value)) {
 		return { [failed ? "error" : "success"]: { message: textOf(value) } };
@@ -189,5 +166,65 @@ export function sdkRunResultToCursorResultEvent(args: {
 		...(args.errorCode ? { error_code: args.errorCode } : {}),
 		...(args.requestId ? { request_id: args.requestId } : {}),
 		...(args.retryable !== undefined ? { retryable: args.retryable } : {}),
+	};
+}
+
+/**
+ * The file change of an approval request as a unified diff. The SDK gives the whole contents
+ * of a new file. For an edit it gives the hunks without a header, with `...` between them and
+ * a space after the marker of each line.
+ */
+function approvalDiff(isNewFile: boolean, change: string): string {
+	if (isNewFile) {
+		const lines = change.split("\n").map((line) => `+${line}`);
+		return ["--- /dev/null", "+++ new", `@@ -0,0 +1,${lines.length} @@`, ...lines].join("\n");
+	}
+	return change
+		.split("\n...\n")
+		.map((hunk) => {
+			const lines = hunk.split("\n").map((line) => line.slice(0, 1) + line.slice(2));
+			const oldCount = lines.filter((line) => !line.startsWith("+")).length;
+			const newCount = lines.filter((line) => !line.startsWith("-")).length;
+			return [`@@ -1,${oldCount} +1,${newCount} @@`, ...lines].join("\n");
+		})
+		.join("\n");
+}
+
+function approvalOperation(
+	request: SdkApprovalRequest,
+): Pick<ToolApprovalRequest, "toolName" | "args" | "edit"> {
+	switch (request.kind) {
+		case "shell": {
+			const { command, workingDirectory } = request;
+			return { toolName: "shell", args: { command, workingDirectory } };
+		}
+		case "write":
+			return {
+				toolName: request.isNewFile ? "write" : "edit",
+				args: { path: request.path },
+				edit: {
+					path: request.path,
+					diff: approvalDiff(request.isNewFile, request.diff),
+				},
+			};
+		case "delete":
+		case "read":
+			return { toolName: request.kind, args: { path: request.path } };
+		case "mcp": {
+			const { serverName, toolName, args } = request;
+			return { toolName: "mcp", args: { providerIdentifier: serverName, toolName, args } };
+		}
+		default:
+			// A newer SDK can add kinds. It refuses a call when the handler throws.
+			throw new Error("The adapter does not know this kind of tool call");
+	}
+}
+
+export function toolApprovalRequestFromSdk(request: SdkApprovalRequest): ToolApprovalRequest {
+	const reason = "reason" in request ? request.reason : undefined;
+	return {
+		...approvalOperation(request),
+		...(request.toolCallId ? { callId: request.toolCallId } : {}),
+		...(reason ? { reason } : {}),
 	};
 }

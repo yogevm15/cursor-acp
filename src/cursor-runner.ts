@@ -16,6 +16,22 @@ export interface CursorStreamEvent {
 	[key: string]: unknown;
 }
 
+/** A tool call that the backend does not run without an approval. */
+export interface ToolApprovalRequest {
+	/** The `call_id` of the call in the events. The calls of subagents have no events. */
+	callId?: string;
+	/** The name and arguments, like in the payload of a `tool_call` event. */
+	toolName: string;
+	args: Record<string, unknown>;
+	/** The change of a file, as a unified diff. */
+	edit?: { path: string; diff: string };
+	/** Why the call needs an approval. */
+	reason?: string;
+}
+
+/** The model gets the `reason` of a rejection. */
+export type ToolApprovalDecision = { approved: true } | { approved: false; reason: string };
+
 export interface RunPromptOptions {
 	workspace: string;
 	/** All workspace roots, `workspace` first. Project rules and skills load from each. */
@@ -36,6 +52,15 @@ export interface RunPromptOptions {
 	contextValue?: string;
 	mcpServers?: McpServer[];
 	onEvent?: (event: CursorStreamEvent) => Promise<void> | void;
+	/**
+	 * Decides the tool calls that Auto-review does not approve; without it they are refused.
+	 * With `run-everything`, the SDK would ask for every call. The CLI runner cannot ask.
+	 * Several calls can wait at the same time. An abort of `signal` ends the wait.
+	 */
+	onToolApproval?: (
+		request: ToolApprovalRequest,
+		signal: AbortSignal,
+	) => Promise<ToolApprovalDecision>;
 }
 
 export interface RunPromptResult {

@@ -1,7 +1,14 @@
+import type { ToolApprovalHandler } from "@cursor/sdk";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { CursorStreamEvent } from "../cursor-runner.js";
+import type {
+	CursorStreamEvent,
+	RunPromptOptions,
+	ToolApprovalDecision,
+	ToolApprovalRequest,
+} from "../cursor-runner.js";
 import type { ForkableLocalAgentStore } from "../cursor-sdk-fork.js";
 import { CursorSdkRunner } from "../cursor-sdk-runner.js";
+import { withoutLongWaits } from "./agent-test-harness.js";
 
 const sdkMocks = vi.hoisted(() => ({
 	agentCreate: vi.fn(),
@@ -158,10 +165,10 @@ describe("CursorSdkRunner", () => {
 		expect(resumed.send).toHaveBeenCalledWith("three", expect.anything());
 	});
 
-	it("resumes with Auto Review disabled for an approved retry without SDK force", async () => {
+	it("resumes with Auto Review disabled after a change to Yolo, without SDK force", async () => {
 		const reviewed = sdkAgent("agent-existing");
-		const approved = sdkAgent("agent-existing");
-		sdkMocks.agentResume.mockResolvedValueOnce(reviewed).mockResolvedValueOnce(approved);
+		const unrestricted = sdkAgent("agent-existing");
+		sdkMocks.agentResume.mockResolvedValueOnce(reviewed).mockResolvedValueOnce(unrestricted);
 		const runner = new CursorSdkRunner("test-key", logger);
 
 		await runner.startPrompt({
@@ -173,7 +180,7 @@ describe("CursorSdkRunner", () => {
 		await runner.startPrompt({
 			workspace: "/tmp/project",
 			backendSessionId: "agent-existing",
-			prompt: "retry",
+			prompt: "second",
 			reviewPolicy: "run-everything",
 		}).completed;
 
@@ -183,8 +190,8 @@ describe("CursorSdkRunner", () => {
 			"agent-existing",
 			expect.objectContaining({ local: expect.objectContaining({ autoReview: false }) }),
 		);
-		expect(approved.send).toHaveBeenCalledWith(
-			"retry",
+		expect(unrestricted.send).toHaveBeenCalledWith(
+			"second",
 			expect.not.objectContaining({ local: expect.anything() }),
 		);
 	});
@@ -322,7 +329,7 @@ describe("CursorSdkRunner", () => {
 		);
 	});
 
-	it("turns a tool left running by Auto Review into a rejected tool event", async () => {
+	it("ends a tool call that the run left without a result", async () => {
 		const agent = sdkAgent("agent-real", [
 			{
 				type: "tool_call",
@@ -1669,5 +1676,125 @@ describe("CursorSdkRunner", () => {
 			).rejects.toThrow("client gone");
 			expect(run.cancel).toHaveBeenCalledOnce();
 		});
+	});
+
+	describe("tool approval", () => {
+		const shellRequest = {
+			kind: "shell",
+			toolCallId: "call-1",
+			command: "rm x",
+			workingDirectory: "/tmp/project",
+		} as const;
+
+		/** Starts a run whose stream the test controls, and returns the handler of the SDK. */
+		async function startRun(options: Partial<RunPromptOptions>) {
+			const started = deferred<ToolApprovalHandler>();
+			const toolCallQueued = deferred();
+			const runEnds = deferred();
+			sdkMocks.agentCreate.mockResolvedValue({
+				agentId: "agent-real",
+				close: vi.fn(),
+				send: vi.fn(async (_: unknown, { local }: { local: { onToolApproval: never } }) => {
+					started.resolve(local.onToolApproval);
+					return {
+						...sdkRun(),
+						async *stream() {
+							await toolCallQueued.promise;
+							yield toolCall();
+							await runEnds.promise;
+						},
+					};
+				}),
+			});
+			const { completed } = new CursorSdkRunner("test-key", logger).startPrompt({
+				workspace: "/tmp/project",
+				prompt: "go",
+				...options,
+			});
+			return { completed, ask: await started.promise, toolCallQueued, runEnds };
+		}
+
+		it("asks after the tool call was reported and returns the decision", async () => {
+			const order: string[] = [];
+			const decisions: ToolApprovalDecision[] = [
+				{ approved: true },
+				{ approved: false, reason: "No" },
+			];
+			const run = await startRun({
+				onEvent: ({ type }) => void order.push(type),
+				onToolApproval: async ({ callId, args }) => {
+					order.push(`approval:${callId}:${String(args.command)}`);
+					return decisions.shift()!;
+				},
+			});
+			const { signal } = new AbortController();
+
+			const first = run.ask(shellRequest, { signal });
+			run.toolCallQueued.resolve();
+
+			await expect(first).resolves.toEqual({ kind: "approved" });
+			await expect(run.ask(shellRequest, { signal })).resolves.toEqual({
+				kind: "rejected",
+				reason: "No",
+			});
+			expect(order).toEqual([
+				"system",
+				"tool_call",
+				"approval:call-1:rm x",
+				"approval:call-1:rm x",
+			]);
+			run.runEnds.resolve();
+			await run.completed;
+		});
+
+		it("asks for a call that the run never reports, or that has no ID", async () => {
+			const requests: ToolApprovalRequest[] = [];
+			const run = await startRun({
+				onToolApproval: async (request) => {
+					requests.push(request);
+					return { approved: true };
+				},
+			});
+			const { signal } = new AbortController();
+			const { toolCallId: _, ...withoutId } = shellRequest;
+
+			await run.ask(withoutId, { signal });
+			await withoutLongWaits(async () => {
+				await run.ask({ ...shellRequest, toolCallId: "call-of-subagent" }, { signal });
+			});
+
+			expect(requests.map(({ callId }) => callId)).toEqual([undefined, "call-of-subagent"]);
+			run.toolCallQueued.resolve();
+			run.runEnds.resolve();
+			await run.completed;
+		});
+
+		it.each(["the SDK aborts the request", "the prompt ends"])(
+			"withdraws an open request when %s",
+			async (cause) => {
+				const asked = deferred<AbortSignal>();
+				const run = await startRun({
+					onToolApproval: async (_request, signal) => {
+						asked.resolve(signal);
+						await new Promise((resolve) => signal.addEventListener("abort", resolve));
+						return { approved: false, reason: "Withdrawn" };
+					},
+				});
+				const request = new AbortController();
+				run.toolCallQueued.resolve();
+				const answer = run.ask(shellRequest, { signal: request.signal });
+				expect((await asked.promise).aborted).toBe(false);
+
+				if (cause === "the prompt ends") {
+					run.runEnds.resolve();
+				} else {
+					request.abort();
+				}
+
+				await expect(answer).resolves.toEqual({ kind: "rejected", reason: "Withdrawn" });
+				run.runEnds.resolve();
+				await run.completed;
+			},
+		);
 	});
 });

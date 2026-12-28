@@ -5,10 +5,9 @@ import { finishUnclosedCompaction, reportCompactionEvent } from "./compaction.js
 import { estimateContextTokens, measuredUsageFromEvent } from "./context-usage.js";
 import type { CursorAcpClient } from "./cursor-acp-client.js";
 import {
-	type CachedToolUse,
 	mapCursorEventToAcp,
-	type RejectedToolCall,
 	terminalOutputMode,
+	type ToolUseCache,
 } from "./cursor-event-mapper.js";
 import {
 	continuationPrompt,
@@ -37,26 +36,25 @@ import {
 } from "./session-state.js";
 import { nestedWorkspaceSkillsPrompt } from "./skills.js";
 import { SubagentTracker } from "./subagents.js";
+import { ToolApprover } from "./tool-approval.js";
 import type { Logger } from "./utils.js";
 
 /** What the events of one Cursor run have shown so far. */
 interface RunProgress {
 	toolsRan: boolean;
-	rejectedToolCalls: RejectedToolCall[];
-	toolUseCache: Record<string, CachedToolUse>;
+	toolUseCache: ToolUseCache;
 	streamedShellOutput: Set<string>;
 }
 
-export interface MessageRunResult {
-	stopReason: PromptResponse["stopReason"];
-	rejectedToolCalls: RejectedToolCall[];
-}
+type StopReason = PromptResponse["stopReason"];
 
 /**
  * Runs one message of a turn on the Cursor backend, with retries, and reports the events of
  * the run to the client.
  */
 export class MessageRunner {
+	private readonly approver: ToolApprover;
+
 	constructor(
 		private readonly runner: CursorRunner,
 		private readonly client: CursorAcpClient,
@@ -65,23 +63,20 @@ export class MessageRunner {
 		/** Delay before each automatic retry; the length caps the retries. */
 		private readonly retryDelaysMs: readonly number[],
 		private readonly onSignInFailure: () => void,
-	) {}
+	) {
+		this.approver = new ToolApprover(client, notifier, logger);
+	}
 
 	/**
 	 * Retries a rate-limited or interrupted run with backoff. Once a failed attempt has run
 	 * tools, later attempts ask the model to continue instead of resending the prompt.
 	 */
-	async run(
-		session: SessionState,
-		turn: PromptTurn,
-		message: UserMessage,
-		forceRetry: boolean,
-	): Promise<MessageRunResult> {
+	async run(session: SessionState, turn: PromptTurn, message: UserMessage): Promise<StopReason> {
 		let toolsRan = false;
 		for (let retries = 0; ; retries++) {
 			const attemptPrompt = toolsRan ? continuationPrompt(message.text) : message.text;
 			try {
-				return await this.runOnce(session, turn, attemptPrompt, message.images, forceRetry);
+				return await this.runOnce(session, turn, attemptPrompt, message.images);
 			} catch (error) {
 				if (!(error instanceof CursorRunError)) {
 					throw error;
@@ -92,7 +87,7 @@ export class MessageRunner {
 					throw await this.reportRunFailure(session, error, turn.toolsRan, retries);
 				}
 				if (!(await this.waitBeforeRetry(session, turn, error, delayMs, retries))) {
-					return { stopReason: "cancelled", rejectedToolCalls: [] };
+					return "cancelled";
 				}
 			}
 		}
@@ -180,24 +175,18 @@ export class MessageRunner {
 		turn: PromptTurn,
 		promptText: string,
 		images: RunPromptOptions["images"],
-		forceRetry: boolean,
-	): Promise<MessageRunResult> {
+	): Promise<StopReason> {
 		const progress: RunProgress = {
 			toolsRan: false,
-			rejectedToolCalls: [],
 			toolUseCache: {},
 			streamedShellOutput: new Set(),
 		};
-		const result = (stopReason: PromptResponse["stopReason"]): MessageRunResult => ({
-			stopReason,
-			rejectedToolCalls: progress.rejectedToolCalls,
-		});
-		const modeSettings = modeToRunnerOptions(session, forceRetry, this.logger);
+		const { modeId, reviewPolicy } = modeToRunnerOptions(session, this.logger);
 
 		await this.ensureLegacyBackendSessionId(session);
 		// No wait after this check: from `activeRun` on, a cancellation stops the run itself.
 		if (turn.signal.aborted) {
-			return result("cancelled");
+			return "cancelled";
 		}
 
 		turn.reply.endStep();
@@ -207,9 +196,21 @@ export class MessageRunner {
 			prompt: (session.historyPromptPrefix ?? "") + promptText,
 			newChatPromptPrefix: nestedWorkspaceSkillsPrompt(session.customSkills, session.cwd),
 			images,
-			modeId: modeSettings.modeId,
-			reviewPolicy: modeSettings.reviewPolicy,
+			modeId,
+			reviewPolicy,
 			onEvent: async (event) => await this.handleRunEvent(session, turn, progress, event),
+			// Yolo runs every call. In Plan and Ask, a call that needs an approval is refused.
+			...(reviewPolicy === "auto-review" && !modeId
+				? {
+						onToolApproval: async (request, signal) =>
+							await this.approver.decide(
+								session,
+								progress.toolUseCache,
+								request,
+								AbortSignal.any([signal, turn.signal]),
+							),
+					}
+				: {}),
 		});
 
 		session.activeRun = run;
@@ -220,13 +221,13 @@ export class MessageRunner {
 		} catch (error) {
 			await this.endRun(session, turn);
 			if (turn.signal.aborted) {
-				return result("cancelled");
+				return "cancelled";
 			}
 			throw new CursorRunError(failureFromThrown(error), progress.toolsRan);
 		}
 		await this.endRun(session, turn);
 		if (turn.signal.aborted) {
-			return result("cancelled");
+			return "cancelled";
 		}
 
 		const resultEvent = completed.resultEvent;
@@ -238,20 +239,16 @@ export class MessageRunner {
 		const isError = resultEvent.is_error === true;
 		if (subtype === "success" && !isError) {
 			await this.markHistoryReceived(session);
-			return result("end_turn");
+			return "end_turn";
 		}
 
 		const failure = failureFromResultEvent(resultEvent);
-		// A rejected tool call can end the run with an error that says nothing more.
-		if (isError && progress.rejectedToolCalls.length > 0 && failure.kind === "unknown") {
-			return result("end_turn");
-		}
 		if (
 			subtype.includes("max_turn") ||
 			subtype.includes("max_budget") ||
 			subtype.includes("max_structured")
 		) {
-			return result("max_turn_requests");
+			return "max_turn_requests";
 		}
 
 		throw new CursorRunError(failure, progress.toolsRan);
@@ -369,10 +366,6 @@ export class MessageRunner {
 				session.backendSessionId = mapped.backendSessionId;
 				await persistSessionMeta(session);
 			}
-		}
-
-		if (mapped.rejectedToolCall) {
-			progress.rejectedToolCalls.push(mapped.rejectedToolCall);
 		}
 
 		for (const notification of mapped.notifications) {

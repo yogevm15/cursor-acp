@@ -16,9 +16,10 @@ This is an `ai-assisted` personal project aimed at bringing Cursor's agent into 
 
 ### Cursor SDK backend
 
-- **Smart Auto Review by default**: New sessions create local SDK agents with `local.autoReview: true`. Cursor's classifier runs approved calls and fails closed on the rest.
-- **ACP permission fallback**: A call stopped by Auto Review is surfaced to the client. “Allow once” retries that turn with Auto Review disabled; “Always allow” switches the session to Yolo.
-- **Correct SDK mode lifecycle**: Auto Review is an agent-level SDK option. Switching review policy closes and resumes the same SDK agent with the new policy; the SDK's unrelated crash-recovery `force` flag is never used as an approval bypass.
+- **Smart Auto Review by default**: New sessions create local SDK agents with `local.autoReview: true`. Cursor's classifier runs the calls that it approves, and the adapter asks you about the rest.
+- **Approval of single tool calls**: When Auto Review does not approve a call, the run waits and the client gets a `session/request_permission` for this call, with the command or the diff and the reason of the review. “Allow once” runs only this call. “Always allow” runs it, switches the session to Yolo, and asks no more in the same run. “Reject” refuses the call, tells the model so, and the run goes on. Calls of subagents ask in the same way. Yolo never asks. Plan and Ask refuse such a call without asking.
+- **Auto Review instructions**: The `autoRun` instructions in `.cursor/permissions.json` of the workspace and in `~/.cursor/permissions.json` tell Auto Review what to block or allow, because the adapter loads the user and project settings. Instructions of your Cursor team replace both files. The project file can loosen the review, so check it in a workspace that you do not trust.
+- **Correct SDK mode lifecycle**: Auto Review is an agent-level SDK option. Switching review policy closes and resumes the same SDK agent with the new policy; the SDK's unrelated crash-recovery `force` flag is never used to skip an approval.
 - **Stable prompt lifecycle**: Standalone Cursor transport diagnostics fail the ACP turn instead of being treated as successful replies. Cancellation drains final SDK events and retires an unresponsive agent after a bounded wait. When the client closes the connection or stops the adapter (SIGTERM or SIGINT), the adapter cancels the running turns before it exits, so the saved agents do not keep a run that never ends. If an earlier process was killed during a run, the next prompt of that session expires the old run and continues.
 - **Message order**: Each step of a reply gets its own ACP `messageId`. A step ends at a tool call, at a message sent into the running turn, and when a thought follows text. Clients that join chunks by `messageId`, such as JetBrains Air, then show the text and the tool calls in the order they happened.
 - **Automatic retry for temporary failures**: When Cursor rate-limits a run or the connection drops, the adapter retries once a second, up to 30 times, and sends a notice when it starts retrying. Cancel stops the wait. If tools already ran, the retry asks the model to check the current state and continue instead of resending the prompt. Usage-limit, sign-in, and conversation-length errors are not retried. Each of these errors says what happened and whether earlier edits were kept, and the raw SDK error (code, request id, model) is logged to stderr.
@@ -46,10 +47,12 @@ This is an `ai-assisted` personal project aimed at bringing Cursor's agent into 
 ### Known limitations
 
 - Cursor SDK authentication is separate from `cursor-agent` CLI authentication. Run `/login`, `cursor-acp login`, or set an API key in the environment.
-- The SDK exposes no interactive per-tool approval callback. ACP approval therefore retries the complete turn without Auto Review; work completed before the blocked call may be repeated.
+- The legacy CLI runner (`CursorCliRunner`) cannot ask for approval. A call that the CLI refuses is only shown as failed.
+- The SDK does not report the tool calls of subagents. A subagent call that needs your approval appears in the parent session, and it shows as completed when you allow it, not when it ends.
+- A team admin can turn Auto Review off for the team. The SDK then uses the mode that the team allows, for example an allowlist, and asks you about the calls outside of it.
 - Auto Review reduces confirmation noise but is not a security boundary. Use sandboxing and normal least-privilege practices for untrusted workspaces.
 - `debug` mode is not exposed.
-- A command that the agent starts in the background, such as a dev server, keeps running between prompts. It stops when the session closes, when you switch to or from Yolo or Ask, when a turn is retried after “Allow once”, and after a login or logout, because the adapter then closes the SDK agent.
+- A command that the agent starts in the background, such as a dev server, keeps running between prompts. It stops when the session closes, when you switch to or from Yolo or Ask, and after a login or logout, because the adapter then closes the SDK agent.
 - For models that do not advertise a `context` parameter, the SDK does not report the window size. Thus `usage_update` is sent for them only to carry the used tokens and the session cost, with `size: 0`. For non-SDK runners that do not emit per-model-call token counts, context usage falls back to a linear-growth estimate.
 
 ## Breaking changes (SDK backend and Auto Review default)
@@ -68,7 +71,7 @@ Older builds accepted `bypassPermissions` and `autoRunAllCommands` as synonyms f
 
 - **What it is**: Cursor SDK Smart Auto Review, enabled with `local.autoReview: true` on local agents.
 - **Default**: The adapter starts in `auto-review` unless the client or environment explicitly chooses another mode. Legacy `default` values normalize to `auto-review`.
-- **Remaining prompts**: Calls the classifier stops are offered to the ACP client. Choosing “Always allow” upgrades the session to Yolo.
+- **Remaining prompts**: The client asks you about each call that the classifier does not approve. Choosing “Always allow” switches the session to Yolo.
 - **What it is not**: Not Yolo, Bugbot/PR review, or a sandbox/security boundary.
 
 ### Yolo mode (`yolo`)
@@ -244,7 +247,7 @@ JetBrains Air and JetBrains AI Assistant do not send a second `session/prompt` d
 
 ### Client capabilities
 
-- **Notices** — clients that advertise `clientCapabilities.session.notices` receive `notice` updates for warnings such as a missing saved session, an Auto-review stop, a warning of the Cursor SDK, or a Cursor rate-limit retry.
+- **Notices** — clients that advertise `clientCapabilities.session.notices` receive `notice` updates for warnings such as a missing saved session, a warning of the Cursor SDK, or a Cursor rate-limit retry.
 - **Subagents** — clients that advertise `clientCapabilities.subagents` receive `subagent_update` and `session_message` updates for Cursor `task` tool calls. The tool call itself still appears in the parent session. For other clients, the tool call shows the reply of the subagent.
 
 The adapter accepts a `session/new` or `session/load` request without `mcpServers`, and it ignores malformed `mcpServers` entries. The maximum size of one incoming ACP message is 256 MiB. Set `CURSOR_ACP_MAX_MESSAGE_BYTES` to change it.
@@ -335,6 +338,7 @@ src/
 ├── cursor-sdk-event-adapter.ts # SDK messages to runner events
 ├── cursor-event-mapper.ts      # Runner events to ACP updates
 ├── cursor-run-failure.ts       # Failure kinds and their messages
+├── tool-approval.ts            # Permission requests for tool calls
 ├── tools.ts                    # Tool titles, kinds, and results
 ├── subagents.ts                # Subagent sessions
 ├── model-id.ts                 # Model ids and their parameters

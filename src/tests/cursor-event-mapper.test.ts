@@ -655,7 +655,7 @@ describe("cursor event mapper", () => {
 	});
 
 	it("reports a rejected shell command with a failed exit code", () => {
-		const { updates, rejectedToolCall } = completeTool(
+		const { updates } = completeTool(
 			"shell",
 			{ command: "rm x" },
 			{ rejected: { message: "Not allowed" } },
@@ -664,11 +664,6 @@ describe("cursor event mapper", () => {
 		expect(updates[1]).toMatchObject({
 			status: "failed",
 			_meta: { terminal_exit: { exit_code: 1 } },
-		});
-		expect(rejectedToolCall).toEqual({
-			toolCallId: "call_1",
-			title: "rm x",
-			rawInput: { command: "rm x" },
 		});
 	});
 

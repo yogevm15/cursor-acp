@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
-import type { CursorStreamEvent, SummarizeChatOptions } from "../cursor-runner.js";
+import type {
+	CursorStreamEvent,
+	SummarizeChatOptions,
+	ToolApprovalRequest,
+} from "../cursor-runner.js";
 import type { CursorModelDescriptor } from "../model-types.js";
 import { findSessionFile, readSessionMeta, sessionFilePath } from "../session-storage.js";
 import {
@@ -26,6 +30,12 @@ useTempConfigDir();
 
 type Session = Awaited<ReturnType<typeof startSession>>;
 
+const neverAborted = new AbortController().signal;
+
+function approvalRequest(fields: Partial<ToolApprovalRequest> = {}): ToolApprovalRequest {
+	return { callId: "t1", toolName: "shell", args: { command: "rm a.txt" }, ...fields };
+}
+
 /** Resolves when the signal is aborted, like an SDK call that supports cancellation. */
 async function rejectOnAbort(signal: AbortSignal | undefined): Promise<never> {
 	return await new Promise((_resolve, reject) => {
@@ -51,11 +61,12 @@ describe("cancellation before the Cursor run starts", () => {
 		expect(await historyLines("/tmp/project", session.sessionId)).toEqual(["user: first"]);
 	});
 
-	it("starts no unrestricted run after a cancellation during the change to Yolo", async () => {
+	it("approves no tool call after a cancellation during the change to Yolo", async () => {
 		const session = await startSession();
-		const { agent, client, sessionId, legacyPromptCalls } = session;
-		session.setLegacyPromptHandler(async (_prompt, { onEvent }) => {
-			await onEvent?.(rejectedToolCall("t1"));
+		const { agent, client, sessionId } = session;
+		const decisions: unknown[] = [];
+		session.setLegacyPromptHandler(async (_prompt, { onToolApproval }) => {
+			decisions.push(await onToolApproval?.(approvalRequest(), neverAborted));
 			return successResult();
 		});
 		client.permissionOutcome = { outcome: "selected", optionId: "allow_always" };
@@ -69,7 +80,24 @@ describe("cancellation before the Cursor run starts", () => {
 
 		await expect(session.prompt("clean up")).resolves.toEqual({ stopReason: "cancelled" });
 
-		expect(legacyPromptCalls).toHaveLength(1);
+		expect(decisions).toEqual([
+			{ approved: false, reason: expect.stringContaining("turn ended") },
+		]);
+	});
+
+	it("does not ask for a tool call after the cancellation", async () => {
+		const session = await startSession();
+		const { agent, client, sessionId } = session;
+		session.setLegacyPromptHandler(async (_prompt, { onToolApproval }) => {
+			await agent.cancel({ sessionId });
+			await onToolApproval?.(approvalRequest(), neverAborted);
+			return successResult();
+		});
+
+		await expect(session.prompt("clean up")).resolves.toEqual({ stopReason: "cancelled" });
+
+		expect(client.permissionCalls).toEqual([]);
+		expect(updateKinds(client.updates, sessionId)).not.toContain("tool_call_update");
 	});
 });
 
@@ -288,52 +316,130 @@ describe("/summarize", () => {
 });
 
 describe("approval of a tool call that Auto-review stopped", () => {
-	/** The first run has a rejected tool call; the later ones succeed. */
-	async function startWithRejection(
-		outcome: Session["client"]["permissionOutcome"],
-		modeId?: string,
-	) {
-		const session = await startSession({}, { modeId });
-		session.client.permissionOutcome = outcome;
-		session.setLegacyPromptHandler(async (_prompt, { onEvent }) => {
-			if (session.legacyPromptCalls.length === 1) {
-				await onEvent?.(rejectedToolCall("t1"));
+	const rejection = { approved: false, reason: "The user rejected this tool call" };
+
+	function toolCallStarted(callId: string): CursorStreamEvent {
+		return {
+			type: "tool_call",
+			subtype: "started",
+			call_id: callId,
+			tool_call: { shellToolCall: { args: { command: "rm", description: "Clean up" } } },
+		};
+	}
+
+	/** Runs a turn that reports the call `t1` and then asks for each of the requests in turn. */
+	async function askInTurn(session: Session, requests: ToolApprovalRequest[]) {
+		const decisions: unknown[] = [];
+		session.setLegacyPromptHandler(async (_prompt, { onEvent, onToolApproval }) => {
+			await onEvent?.(toolCallStarted("t1"));
+			for (const request of requests) {
+				decisions.push(await onToolApproval?.(request, neverAborted));
 			}
 			return successResult();
 		});
-		return session;
+		const result = await session.prompt("clean up");
+		return { decisions, result };
 	}
 
-	function policies({ legacyPromptCalls }: Session) {
-		return legacyPromptCalls.map(({ reviewPolicy }) => reviewPolicy);
+	/** The tool call updates that the client got, without the ones of other kinds. */
+	function toolUpdates({ client }: Session) {
+		return client.updates
+			.map(({ update }) => update)
+			.filter(
+				(update) =>
+					update.sessionUpdate === "tool_call" ||
+					update.sessionUpdate === "tool_call_update",
+			);
 	}
 
-	it("runs once without Auto-review for 'Allow once'", async () => {
-		const session = await startWithRejection({ outcome: "selected", optionId: "allow_once" });
+	it("asks for the reported tool call and approves only this one for 'Allow once'", async () => {
+		const session = await startSession();
+		session.client.permissionOutcome = { outcome: "selected", optionId: "allow_once" };
+		session.setLegacyPromptHandler(async (_prompt, { onEvent, onToolApproval }) => {
+			await onEvent?.(toolCallStarted("t 1"));
+			const request = approvalRequest({ callId: "t 1", reason: "Deletes a file" });
+			await expect(onToolApproval?.(request, neverAborted)).resolves.toEqual({
+				approved: true,
+			});
+			await onToolApproval?.(approvalRequest({ callId: "t 1" }), neverAborted);
+			return successResult();
+		});
 
 		await expect(session.prompt("clean up")).resolves.toEqual({ stopReason: "end_turn" });
-		await session.prompt("next");
 
-		expect(session.client.permissionCalls[0]?.toolCall).toMatchObject({
-			toolCallId: "t1",
-			title: "rm a.txt",
+		expect(toolUpdates(session)).toMatchObject([
+			{ sessionUpdate: "tool_call", toolCallId: "t_1" },
+		]);
+		expect(session.client.permissionCalls).toHaveLength(2);
+		expect(session.client.permissionCalls[0]).toEqual({
+			sessionId: session.sessionId,
+			options: [
+				{ kind: "allow_once", name: "Allow once", optionId: "allow_once" },
+				{ kind: "allow_always", name: "Always allow", optionId: "allow_always" },
+				{ kind: "reject_once", name: "Reject", optionId: "reject" },
+			],
+			toolCall: {
+				toolCallId: "t_1",
+				title: "rm a.txt",
+				kind: "execute",
+				rawInput: { command: "rm a.txt", description: "Clean up" },
+				content: [
+					{ type: "content", content: { type: "text", text: "Deletes a file" } },
+					{ type: "content", content: { type: "text", text: "Clean up" } },
+				],
+			},
 		});
-		expect(policies(session)).toEqual(["auto-review", "run-everything", "auto-review"]);
+		expect(session.legacyPromptCalls).toHaveLength(1);
 		expect(updateKinds(session.client.updates, session.sessionId)).not.toContain(
 			"current_mode_update",
 		);
 	});
 
-	it("changes to Yolo for 'Always allow' and reports and saves it", async () => {
-		const session = await startWithRejection({
-			outcome: "selected",
-			optionId: "allow_always",
-		});
+	it("shows the change of a file as a diff", async () => {
+		const session = await startSession();
+		const path = "/tmp/project/a.txt";
 
-		await session.prompt("clean up");
+		await askInTurn(session, [
+			approvalRequest({
+				toolName: "edit",
+				args: { path },
+				edit: { path, diff: "@@ -1,1 +1,1 @@\n-old\n+new" },
+			}),
+		]);
+
+		expect(session.client.permissionCalls[0]?.toolCall).toMatchObject({
+			title: `Edit ${path}`,
+			kind: "edit",
+			locations: [{ path }],
+			content: [{ type: "diff", path, oldText: "old", newText: "new" }],
+		});
+	});
+
+	it("keeps the terminal of a shell call that the client knows", async () => {
+		const session = await startSession({}, {}, { _meta: { terminal_output: true } });
+
+		await askInTurn(session, [approvalRequest(), approvalRequest({ callId: "sub" })]);
+
+		const [known, ofSubagent] = session.client.permissionCalls;
+		expect(known?.toolCall.content).toEqual([
+			{ type: "terminal", terminalId: "cursor-shell-t1" },
+		]);
+		expect(ofSubagent?.toolCall).not.toHaveProperty("content");
+	});
+
+	it("changes to Yolo for 'Always allow' and asks no more in the same run", async () => {
+		const session = await startSession();
+		session.client.permissionOutcome = { outcome: "selected", optionId: "allow_always" };
+
+		const { decisions } = await askInTurn(session, [approvalRequest(), approvalRequest()]);
 		await session.prompt("next");
 
-		expect(policies(session)).toEqual(["auto-review", "run-everything", "run-everything"]);
+		expect(decisions.slice(0, 2)).toEqual([{ approved: true }, { approved: true }]);
+		expect(session.client.permissionCalls).toHaveLength(1);
+		expect(session.legacyPromptCalls.map(({ reviewPolicy }) => reviewPolicy)).toEqual([
+			"auto-review",
+			"run-everything",
+		]);
 		const updates = session.client.updates.map(({ update }) => update);
 		expect(updates).toContainEqual({
 			sessionUpdate: "current_mode_update",
@@ -353,47 +459,176 @@ describe("approval of a tool call that Auto-review stopped", () => {
 	it.each([
 		["the user rejects", { outcome: "selected", optionId: "reject" }],
 		["the client cancels the request", { outcome: "cancelled" }],
-	] as const)("does not run again when %s", async (_name, outcome) => {
-		const session = await startWithRejection(outcome);
+	] as const)("rejects only this call when %s", async (_name, outcome) => {
+		const session = await startSession();
+		session.client.permissionOutcome = outcome;
 
-		await expect(session.prompt("clean up")).resolves.toEqual({ stopReason: "end_turn" });
+		await expect(askInTurn(session, [approvalRequest(), approvalRequest()])).resolves.toEqual({
+			decisions: [rejection, rejection],
+			result: { stopReason: "end_turn" },
+		});
 
-		expect(session.client.permissionCalls).toHaveLength(1);
-		expect(policies(session)).toEqual(["auto-review"]);
+		expect(session.client.permissionCalls).toHaveLength(2);
+		expect(session.legacyPromptCalls).toHaveLength(1);
 	});
 
-	it("does not ask in Yolo mode", async () => {
-		const session = await startWithRejection(undefined, "yolo");
+	it("rejects the call when the client cannot ask", async () => {
+		const session = await startSession();
+		vi.spyOn(session.client, "requestPermission").mockRejectedValue(new Error("No dialog"));
+
+		await expect(askInTurn(session, [approvalRequest()])).resolves.toEqual({
+			decisions: [{ approved: false, reason: expect.stringContaining("No dialog") }],
+			result: { stopReason: "end_turn" },
+		});
+	});
+
+	it("does not ask after the user changed to Yolo while a request was open", async () => {
+		const session = await startSession();
+		const answer = deferred();
+		const requestPermission = vi
+			.spyOn(session.client, "requestPermission")
+			.mockImplementation(async () => {
+				await session.agent.setSessionMode({
+					sessionId: session.sessionId,
+					modeId: "yolo",
+				});
+				await answer.promise;
+				return { outcome: { outcome: "selected", optionId: "reject" } };
+			});
+		const decisions: unknown[] = [];
+		session.setLegacyPromptHandler(async (_prompt, { onToolApproval }) => {
+			const open = onToolApproval?.(approvalRequest(), neverAborted);
+			await vi.waitFor(() =>
+				expect(getSessionState(session.agent, session.sessionId).modeId).toBe("yolo"),
+			);
+			decisions.push(await onToolApproval?.(approvalRequest(), neverAborted));
+			answer.resolve();
+			decisions.push(await open);
+			return successResult();
+		});
 
 		await session.prompt("clean up");
 
-		expect(session.client.permissionCalls).toHaveLength(0);
-		expect(policies(session)).toEqual(["run-everything"]);
+		expect(decisions).toEqual([{ approved: true }, rejection]);
+		expect(requestPermission).toHaveBeenCalledOnce();
 	});
 
-	it("reports a real Cursor error of the same run instead of asking", async () => {
+	it("keeps parallel requests apart", async () => {
+		const session = await startSession();
+		vi.spyOn(session.client, "requestPermission").mockImplementation(async ({ toolCall }) => ({
+			outcome: {
+				outcome: "selected",
+				optionId: toolCall.toolCallId === "t1" ? "reject" : "allow_once",
+			},
+		}));
+		let decisions: unknown;
+		session.setLegacyPromptHandler(async (_prompt, { onToolApproval }) => {
+			decisions = await Promise.all(
+				["t1", "t2"].map(
+					async (callId) =>
+						await onToolApproval?.(approvalRequest({ callId }), neverAborted),
+				),
+			);
+			return successResult();
+		});
+
+		await session.prompt("clean up");
+
+		expect(decisions).toEqual([rejection, { approved: true }]);
+	});
+
+	it("withdraws an open request when the turn is cancelled", async () => {
+		const session = await startSession();
+		let decision: unknown;
+		vi.spyOn(session.client, "requestPermission").mockImplementation(
+			async (_params, signal) => {
+				const aborted = rejectOnAbort(signal);
+				await session.agent.cancel({ sessionId: session.sessionId });
+				return await aborted;
+			},
+		);
+		session.setLegacyPromptHandler(async (_prompt, { onToolApproval }) => {
+			decision = await onToolApproval?.(approvalRequest(), neverAborted);
+			return successResult();
+		});
+
+		await expect(session.prompt("clean up")).resolves.toEqual({ stopReason: "cancelled" });
+		expect(decision).toEqual({
+			approved: false,
+			reason: expect.stringContaining("turn ended"),
+		});
+	});
+
+	it("shows the call of a subagent, which has no events, and ends it", async () => {
+		const session = await startSession();
+		vi.spyOn(session.client, "requestPermission").mockImplementation(async ({ toolCall }) => ({
+			outcome: {
+				outcome: "selected",
+				optionId: toolCall.toolCallId === "sub-1" ? "allow_once" : "reject",
+			},
+		}));
+
+		await askInTurn(session, [
+			approvalRequest({ callId: "sub-1" }),
+			approvalRequest({ callId: undefined }),
+		]);
+
+		const [, ...ofSubagents] = toolUpdates(session);
+		expect(ofSubagents).toMatchObject([
+			{
+				sessionUpdate: "tool_call",
+				toolCallId: "sub-1",
+				status: "pending",
+				title: "rm a.txt",
+			},
+			{ sessionUpdate: "tool_call_update", toolCallId: "sub-1", status: "completed" },
+			{ sessionUpdate: "tool_call", toolCallId: expect.any(String), status: "pending" },
+			{
+				sessionUpdate: "tool_call_update",
+				toolCallId: ofSubagents[2]?.toolCallId,
+				status: "failed",
+				content: [{ content: { text: rejection.reason } }],
+			},
+		]);
+	});
+
+	it.each(["yolo", "plan", "ask"])("does not ask in %s mode", async (modeId) => {
+		const session = await startSession({}, { modeId });
+
+		await expect(askInTurn(session, [approvalRequest()])).resolves.toMatchObject({
+			decisions: [undefined],
+		});
+
+		expect(session.client.permissionCalls).toHaveLength(0);
+	});
+
+	it("shows a refused call as failed and does nothing else", async () => {
 		const session = await startSession();
 		session.setLegacyPromptHandler(async (_prompt, { onEvent }) => {
 			await onEvent?.(rejectedToolCall("t1"));
-			return failedResult("pro_user_usage_limit");
+			return successResult();
 		});
 
-		await expect(session.prompt("clean up")).rejects.toMatchObject({
-			data: { kind: "usage_limit" },
-		});
+		await expect(session.prompt("clean up")).resolves.toEqual({ stopReason: "end_turn" });
+
+		expect(toolUpdates(session)).toMatchObject([
+			{ toolCallId: "t1", status: "failed", rawOutput: "blocked" },
+		]);
 		expect(session.client.permissionCalls).toHaveLength(0);
+		expect(session.legacyPromptCalls).toHaveLength(1);
+		expect(notices(session.client.updates)).toEqual([]);
 	});
 
-	it("asks when the run ended with an error without a known cause", async () => {
+	it("reports the error of a run that had a refused call", async () => {
 		const session = await startSession();
-		session.client.permissionOutcome = { outcome: "cancelled" };
 		session.setLegacyPromptHandler(async (_prompt, { onEvent }) => {
 			await onEvent?.(rejectedToolCall("t1"));
 			return failedResult("something_else");
 		});
 
-		await expect(session.prompt("clean up")).resolves.toEqual({ stopReason: "end_turn" });
-		expect(session.client.permissionCalls).toHaveLength(1);
+		await expect(session.prompt("clean up")).rejects.toMatchObject({
+			data: { kind: "unknown", code: "something_else" },
+		});
 	});
 });
 

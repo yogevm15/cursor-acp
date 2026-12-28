@@ -11,6 +11,7 @@ import {
 	type SDKMessage,
 	type SDKSummaryMessage,
 	type SendOptions,
+	type ToolApprovalHandler,
 } from "@cursor/sdk";
 import { randomUUID } from "node:crypto";
 import { failureFromResultEvent, sdkErrorDetails } from "./cursor-run-failure.js";
@@ -28,6 +29,7 @@ import type {
 import {
 	sdkMessageToCursorStreamEvent,
 	sdkRunResultToCursorResultEvent,
+	toolApprovalRequestFromSdk,
 } from "./cursor-sdk-event-adapter.js";
 import { forkLocalAgent, type OpenLocalAgentStore } from "./cursor-sdk-fork.js";
 import { buildLocalAgentOptions } from "./cursor-sdk-local-options.js";
@@ -113,6 +115,24 @@ async function withModelCatalog<T>(catalog: string, operation: () => Promise<T>)
 			delete process.env[MODEL_CATALOG_ENV];
 		}
 	}
+}
+
+/** Asks after the tool call was reported, because a client changes the call that it shows. */
+function sdkApprovalHandler(
+	onToolApproval: NonNullable<RunPromptOptions["onToolApproval"]>,
+	output: SdkRunOutput,
+): ToolApprovalHandler {
+	return async (request, context) => {
+		// A subagent in the background can ask after the prompt has ended.
+		const signal = AbortSignal.any([context.signal, output.closedSignal]);
+		if (request.toolCallId) {
+			await output.toolCallAnnounced(request.toolCallId, signal);
+		}
+		const decision = await onToolApproval(toolApprovalRequestFromSdk(request), signal);
+		return decision.approved
+			? { kind: "approved" }
+			: { kind: "rejected", reason: decision.reason };
+	};
 }
 
 /** Whether the ID stands for a chat that has no SDK agent yet. */
@@ -514,6 +534,9 @@ export class CursorSdkRunner implements CursorRunner {
 			// The conversation keeps its mode, so leaving plan mode must be explicit.
 			mode: options.modeId === "plan" ? "plan" : "agent",
 			onDelta: async ({ update }) => await output.handleDelta(update),
+			...(options.onToolApproval
+				? { local: { onToolApproval: sdkApprovalHandler(options.onToolApproval, output) } }
+				: {}),
 		});
 	}
 
@@ -541,12 +564,7 @@ export class CursorSdkRunner implements CursorRunner {
 		let transportFailure: string | undefined;
 		if (finished.status === "finished") {
 			this.agentsWithoutPrefix.delete(agentId);
-			// Auto Review leaves a tool call that it stopped without a result.
-			await output.closeOpenToolCalls(
-				this.agentConfig(options).autoReview
-					? "Cursor Auto Review stopped this tool at the auto-approval boundary"
-					: "The tool call ended without a result",
-			);
+			await output.closeOpenToolCalls("The tool call ended without a result");
 			transportFailure = output.transportFailure;
 		}
 		const resultEvent = transportFailure
@@ -803,8 +821,6 @@ export class CursorSdkRunner implements CursorRunner {
 	}
 
 	private agentConfig(options: AgentSettings) {
-		// The SDK has no approval callback. Smart Auto fails closed; an ACP-approved retry
-		// deliberately resumes with Auto-review disabled for that one whole-turn retry.
 		const autoReview = options.reviewPolicy !== "run-everything";
 		const ask = options.modeId === "ask";
 		const mcpServers = sdkMcpServers(options.mcpServers);

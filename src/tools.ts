@@ -152,6 +152,7 @@ function extractTextFromRecord(record: Record<string, unknown>): string | null {
 		"lines",
 		"fileOutput",
 		"fileOutputPath",
+		"reason",
 	];
 	for (const key of keys) {
 		const text = extractText(record[key]);

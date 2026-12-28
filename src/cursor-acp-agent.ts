@@ -22,8 +22,6 @@ import {
 	ReadTextFileRequest,
 	ReadTextFileResponse,
 	RequestError,
-	RequestPermissionRequest,
-	RequestPermissionResponse,
 	ResumeSessionRequest,
 	ResumeSessionResponse,
 	SessionOptionsRequest,
@@ -48,7 +46,6 @@ import { CursorAuth, type CursorAuthClient, type ParsedAuthStatus } from "./auth
 import { finishUnclosedCompaction, reportCompactionEvent } from "./compaction.js";
 import { measuredUsageFromEvent } from "./context-usage.js";
 import type { CursorAcpClient } from "./cursor-acp-client.js";
-import type { RejectedToolCall } from "./cursor-event-mapper.js";
 import type { CursorRunner } from "./cursor-runner.js";
 import { CursorSdkRunner, isPendingAgentId } from "./cursor-sdk-runner.js";
 import type {
@@ -965,7 +962,7 @@ export class CursorAcpAgent {
 				if (!hasListedModels(session.modelCatalog)) {
 					await this.refreshModelsInTurn(session, turn);
 				}
-				stopReason = await this.runWithApproval(session, turn, cursorMessage);
+				stopReason = await this.messages.run(session, turn, cursorMessage);
 			}
 			for (
 				let followUp = takeFollowUp(turn);
@@ -973,7 +970,7 @@ export class CursorAcpAgent {
 				followUp = takeFollowUp(turn)
 			) {
 				await this.requireLogin();
-				stopReason = await this.runWithApproval(session, turn, followUp);
+				stopReason = await this.messages.run(session, turn, followUp);
 			}
 			return { stopReason: turn.signal.aborted ? "cancelled" : stopReason };
 		} catch (error) {
@@ -1059,51 +1056,6 @@ export class CursorAcpAgent {
 			});
 		}
 		return undefined;
-	}
-
-	/**
-	 * Runs one message. When Auto-review stopped a tool call, the client is asked for
-	 * approval, and an approved message runs again without Auto-review.
-	 */
-	private async runWithApproval(
-		session: SessionState,
-		turn: PromptTurn,
-		message: UserMessage,
-	): Promise<PromptResponse["stopReason"]> {
-		const first = await this.messages.run(session, turn, message, false);
-		if (first.stopReason === "cancelled" || turn.signal.aborted) {
-			return "cancelled";
-		}
-
-		const rejected = first.rejectedToolCalls[0];
-		if (
-			first.stopReason !== "end_turn" ||
-			!rejected ||
-			(session.modeId !== "default" && session.modeId !== "auto-review")
-		) {
-			return first.stopReason;
-		}
-
-		await this.notifier.sendNotice(
-			session,
-			"warning",
-			"Auto-review stopped a tool call",
-			rejected.title,
-		);
-		const approved = await this.requestPermissionToRetry(session, turn, rejected);
-		if (turn.signal.aborted) {
-			return "cancelled";
-		}
-		if (approved === "reject") {
-			return first.stopReason;
-		}
-		if (approved === "allow_always") {
-			await applySessionMode(session, "yolo");
-			await this.notifier.sendMode(session);
-		}
-
-		const retry = await this.messages.run(session, turn, message, true);
-		return retry.stopReason;
 	}
 
 	async cancel(params: CancelNotification): Promise<void> {
@@ -1443,7 +1395,7 @@ export class CursorAcpAgent {
 			return "Nothing to summarize yet. Send a message first.";
 		}
 		await this.requireLogin();
-		const modeSettings = modeToRunnerOptions(session, false, this.logger);
+		const modeSettings = modeToRunnerOptions(session, this.logger);
 		try {
 			turn.signal.throwIfAborted();
 			const result = await this.runner.summarizeChat({
@@ -1473,60 +1425,6 @@ export class CursorAcpAgent {
 			return `Unable to summarize conversation: ${errorMessage(error)}`;
 		} finally {
 			await finishUnclosedCompaction(this.notifier, session, turn, this.logger);
-		}
-	}
-
-	private async requestPermissionToRetry(
-		{ sessionId }: SessionState,
-		{ signal }: PromptTurn,
-		rejectedToolCall: RejectedToolCall,
-	): Promise<"allow_once" | "allow_always" | "reject"> {
-		const request: RequestPermissionRequest = {
-			options: [
-				{
-					kind: "allow_once",
-					name: "Allow once",
-					optionId: "allow_once",
-				},
-				{
-					kind: "allow_always",
-					name: "Always allow",
-					optionId: "allow_always",
-				},
-				{
-					kind: "reject_once",
-					name: "Reject",
-					optionId: "reject",
-				},
-			],
-			sessionId,
-			toolCall: {
-				toolCallId: rejectedToolCall.toolCallId,
-				rawInput: rejectedToolCall.rawInput,
-				title: rejectedToolCall.title,
-			},
-		};
-		let response: RequestPermissionResponse;
-		try {
-			response = await this.client.requestPermission(request, signal);
-		} catch (error) {
-			if (signal.aborted) {
-				return "reject";
-			}
-			throw error;
-		}
-
-		if (response.outcome?.outcome !== "selected") {
-			return "reject";
-		}
-
-		switch (response.outcome.optionId) {
-			case "allow_once":
-			case "allow_always":
-				return response.outcome.optionId;
-			case "reject":
-			default:
-				return "reject";
 		}
 	}
 

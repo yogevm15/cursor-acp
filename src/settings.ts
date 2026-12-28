@@ -74,7 +74,7 @@ export function availableModes(currentModeId: SessionModeId) {
 				id: "auto-review",
 				name: "Auto-review",
 				description:
-					"Cursor Smart Auto Review runs approved tool calls and fails closed on the rest",
+					"Cursor Smart Auto Review runs the tool calls that it approves and asks you about the rest",
 			},
 			{
 				id: "yolo",
