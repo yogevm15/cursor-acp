@@ -492,7 +492,7 @@ describe("CursorAcpAgent", () => {
 		});
 		expect(session.configOptions?.find((option) => option.id === "fast")).toMatchObject({
 			currentValue: "true",
-			category: "model_config",
+			category: "speed",
 		});
 		expect(session.configOptions?.map((option) => option.id)).toEqual([
 			"mode",
@@ -594,7 +594,7 @@ describe("CursorAcpAgent", () => {
 
 		expect(fast).toMatchObject({
 			type: "boolean",
-			category: "model_config",
+			category: "speed",
 			currentValue: true,
 		});
 		expect(thinking).toMatchObject({
@@ -678,7 +678,6 @@ describe("CursorAcpAgent", () => {
 					outputTokens: 400,
 					cacheReadTokens: 15_000,
 					cacheWriteTokens: 0,
-					totalTokens: 35_400,
 				},
 				model_calls: 1,
 			});
@@ -690,22 +689,26 @@ describe("CursorAcpAgent", () => {
 			};
 		});
 		client.updates.length = 0;
-		const response = await agent.prompt({
+		await agent.prompt({
 			sessionId: session.sessionId,
 			prompt: [{ type: "text", text: "hello" }],
 		});
 
 		expect(legacyPromptCalls[0]?.contextValue).toBe("300k");
-		expect(response.usage).toEqual({
-			totalTokens: 35_400,
-			inputTokens: 20_000,
-			outputTokens: 400,
-			cachedReadTokens: 15_000,
-			cachedWriteTokens: 0,
-		});
 		expect(
 			client.updates.find((update) => update.update.sessionUpdate === "usage_update")?.update,
-		).toEqual({ sessionUpdate: "usage_update", used: 20_400, size: 300_000 });
+		).toEqual({
+			sessionUpdate: "usage_update",
+			used: 20_400,
+			size: 300_000,
+			cumulativeUsage: {
+				totalTokens: 20_400,
+				inputTokens: 20_000,
+				outputTokens: 400,
+				cachedReadTokens: 15_000,
+				cachedWriteTokens: 0,
+			},
+		});
 
 		client.updates.length = 0;
 		const contextResponse = await agent.setSessionConfigOption({

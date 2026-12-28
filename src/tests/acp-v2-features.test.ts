@@ -25,6 +25,7 @@ function createTestClient(): TestCursorAcpClient {
 		async sessionUpdate(params) {
 			this.updates.push(params);
 		},
+		async authStatusUpdate() {},
 		async requestPermission(params) {
 			this.permissionCalls.push(params);
 			return { outcome: { outcome: "cancelled" } };
@@ -65,7 +66,7 @@ function createAuth(initialLoggedIn = true) {
 	};
 }
 
-describe("ACP SDK 2.12 + Cursor SDK 1.5 features", () => {
+describe("ACP and Cursor SDK features", () => {
 	let tempDir: string;
 	let originalConfigDir: string | undefined;
 
@@ -136,12 +137,14 @@ describe("ACP SDK 2.12 + Cursor SDK 1.5 features", () => {
 
 		const updates: SessionNotification[] = [];
 		const agentApp = createCursorAcpApp({ runner, auth: createAuth(true), logger: noopLogger });
-		const clientApp = createClientApp().onNotification(
-			methods.client.session.update,
-			({ params }) => {
+		const authStates: string[] = [];
+		const clientApp = createClientApp()
+			.onNotification(methods.client.session.update, ({ params }) => {
 				updates.push(params);
-			},
-		);
+			})
+			.onNotification(methods.client.auth.statusUpdate, ({ params }) => {
+				authStates.push(params.state);
+			});
 
 		await clientApp.connectWith(agentApp, async (peer) => {
 			const init = await peer.request(methods.agent.initialize, {
@@ -225,6 +228,7 @@ describe("ACP SDK 2.12 + Cursor SDK 1.5 features", () => {
 			).rejects.toMatchObject({ code: -32002 });
 
 			await peer.request(methods.agent.logout, {});
+			await vi.waitFor(() => expect(authStates).toEqual(["unauthenticated"]));
 			expect(await peer.request(methods.agent.auth.status, {})).toEqual({
 				state: "unauthenticated",
 			});
@@ -267,20 +271,24 @@ describe("ACP SDK 2.12 + Cursor SDK 1.5 features", () => {
 						session_id: "agent-sum-1",
 					});
 					await options.onEvent?.({
-						type: "model_call_usage",
+						type: "usage",
+						usage: {
+							inputTokens: 41_000,
+							outputTokens: 1_000,
+							cacheReadTokens: 20_000,
+							cacheWriteTokens: 0,
+						},
 						context_tokens: 42_000,
 					});
 					await options.onEvent?.({
 						type: "usage",
 						usage: {
-							inputTokens: 80_000,
-							outputTokens: 1_000,
-							cacheReadTokens: 20_000,
+							inputTokens: 45_000,
+							outputTokens: 500,
+							cacheReadTokens: 41_000,
 							cacheWriteTokens: 0,
-							totalTokens: 81_000,
 						},
-						model_calls: 2,
-						exact_context_tokens: 45_500,
+						context_tokens: 45_500,
 					});
 					const resultEvent: CursorStreamEvent = {
 						type: "result",

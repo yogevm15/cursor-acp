@@ -363,26 +363,26 @@ describe("CursorSdkRunner", () => {
 		expect(events.filter((event) => event.subtype === "started")).toHaveLength(1);
 	});
 
-	it("emits turn usage with the number of model calls", async () => {
+	it("reports the turn total with the number of model calls when no call was reported", async () => {
 		const usage = {
 			inputTokens: 16_000,
 			outputTokens: 90,
 			cacheReadTokens: 11_000,
 			cacheWriteTokens: 0,
-			totalTokens: 27_090,
 		};
 		const agent = {
 			...sdkAgent("agent-real"),
 			send: vi.fn(async (_message: unknown, options: unknown) => {
 				const { onDelta } = options as {
-					onDelta: (args: { update: Record<string, unknown> }) => void;
+					onDelta: (args: { update: Record<string, unknown> }) => Promise<void>;
 				};
 				for (const modelCallId of ["call-a", "call-a", "call-b"]) {
 					const toolCall = { type: "shell", args: {} };
-					onDelta({
+					await onDelta({
 						update: { type: "tool-call-started", callId: "c", modelCallId, toolCall },
 					});
 				}
+				await onDelta({ update: { type: "turn-ended", usage } });
 				return sdkRun([{ type: "usage", agent_id: "agent-real", run_id: "r", usage }]);
 			}),
 		};
@@ -413,7 +413,9 @@ describe("CursorSdkRunner", () => {
 				model: { id: "gpt-5.6-sol", params: [{ id: "context", value: "1m" }] },
 			}),
 		);
-		expect(events).toContainEqual({ type: "usage", usage, model_calls: 3 });
+		expect(events.filter((event) => event.type === "usage")).toEqual([
+			{ type: "usage", usage, model_calls: 3 },
+		]);
 	});
 
 	it("treats a standalone Cursor transport diagnostic as a failed run", async () => {
@@ -687,14 +689,18 @@ describe("CursorSdkRunner", () => {
 		expect(run.steer).toHaveBeenCalledOnce();
 	});
 
-	it("expires a run that an earlier process left active, then sends", async () => {
+	it("expires a run that keeps the agent busy, then sends", async () => {
 		const run = sdkRun();
 		const agent = {
 			agentId: "agent-saved",
 			close: vi.fn(),
 			send: vi
 				.fn()
-				.mockRejectedValueOnce(new Error("Agent agent-saved already has active run"))
+				.mockRejectedValueOnce(
+					Object.assign(new Error("Agent agent-saved already has active run run-1."), {
+						code: "agent_busy",
+					}),
+				)
 				.mockResolvedValueOnce(run),
 		};
 		sdkMocks.agentResume.mockResolvedValue(agent);
@@ -944,14 +950,7 @@ describe("CursorSdkRunner", () => {
 		expect(result.resultEvent).toMatchObject({ subtype: "cancelled", is_error: false });
 	});
 
-	it("reports exact model-call context tokens, live shell/subagent deltas, and connection state", async () => {
-		const usage = {
-			inputTokens: 25_000,
-			outputTokens: 500,
-			cacheReadTokens: 10_000,
-			cacheWriteTokens: 1_000,
-			totalTokens: 25_500,
-		};
+	it("reports live shell and subagent deltas and the connection state", async () => {
 		let capturedOnConnectionState: ((state: unknown) => void) | undefined;
 		const agent = {
 			agentId: "agent-deltas",
@@ -979,22 +978,9 @@ describe("CursorSdkRunner", () => {
 							taskUpdate: { type: "text-delta", text: "subagent chunk" },
 						},
 					});
-					await options?.onDelta?.({
-						update: {
-							type: "model-call-completed",
-							modelCallId: "mc-2",
-							usage: {
-								inputTokens: 14_000,
-								outputTokens: 250,
-								cacheReadTokens: 10_000,
-								cacheWriteTokens: 0,
-							},
-						},
-					});
 					return sdkRun([
 						toolCall({ call_id: "sh-1", name: "shell" }),
 						toolCall({ call_id: "task-1", name: "task" }),
-						{ type: "usage", agent_id: "agent-deltas", run_id: "r1", usage },
 					]);
 				},
 			),
@@ -1032,16 +1018,113 @@ describe("CursorSdkRunner", () => {
 			call_id: "task-1",
 			task_update: { type: "text-delta", text: "subagent chunk" },
 		});
-		expect(streamed).toContainEqual({
-			type: "model_call_usage",
-			context_tokens: 14_250,
+	});
+
+	describe("token counts", () => {
+		const call = (inputTokens: number, outputTokens: number) => ({
+			inputTokens,
+			outputTokens,
+			cacheReadTokens: 0,
+			cacheWriteTokens: 0,
 		});
-		expect(streamed).toContainEqual({
-			type: "usage",
+		const completed = (usage: ReturnType<typeof call>) => ({
+			type: "model-call-completed",
+			modelCallId: "mc",
 			usage,
-			model_calls: 1,
-			exact_context_tokens: 14_250,
 		});
+
+		/** The usage events of a run with these updates. */
+		async function usageEvents(updates: Record<string, unknown>[], modelId?: string) {
+			sdkMocks.agentCreate.mockResolvedValue({
+				...sdkAgent("agent-real"),
+				send: vi.fn(async (_message: unknown, { onDelta }: SendOptions) => {
+					for (const update of updates) {
+						await onDelta({ update });
+					}
+					return sdkRun(
+						updates.flatMap(({ type, usage }) =>
+							type === "turn-ended" ? [{ type: "usage", usage }] : [],
+						),
+					);
+				}),
+			});
+			const { events } = await new CursorSdkRunner("test-key", logger).startPrompt({
+				workspace: "/tmp/project",
+				prompt: "go",
+				modelId,
+			}).completed;
+			return events.filter((event) => event.type === "usage");
+		}
+
+		it("reports each model call once, also in a run with several turns", async () => {
+			const updates = [
+				completed(call(1_000, 10)),
+				completed(call(2_000, 20)),
+				{ type: "turn-ended", usage: call(3_000, 30) },
+				completed(call(4_000, 40)),
+				{ type: "turn-ended", usage: call(4_000, 40) },
+			];
+
+			expect(await usageEvents(updates, "gpt-5.2")).toEqual([
+				{ type: "usage", usage: call(1_000, 10), context_tokens: 1_010, model: "gpt-5.2" },
+				{ type: "usage", usage: call(2_000, 20), context_tokens: 2_020, model: "gpt-5.2" },
+				{ type: "usage", usage: call(4_000, 40), context_tokens: 4_040, model: "gpt-5.2" },
+			]);
+		});
+
+		it("reports the rest of the turn total without a model", async () => {
+			const updates = [
+				completed(call(1_000, 10)),
+				{ type: "turn-ended", usage: call(1_500, 15) },
+			];
+
+			expect((await usageEvents(updates, "gpt-5.2"))[1]).toEqual({
+				type: "usage",
+				usage: call(500, 5),
+			});
+		});
+
+		it("does not name a model that Cursor selects", async () => {
+			expect(await usageEvents([completed(call(1_000, 10))])).toEqual([
+				{ type: "usage", usage: call(1_000, 10), context_tokens: 1_010 },
+			]);
+		});
+
+		it("reports the tokens of a summarization", async () => {
+			sdkMocks.agentResume.mockResolvedValue({
+				...sdkAgent("agent-real"),
+				summarize: vi.fn(async () => sdkRun([{ type: "usage", usage: call(9_000, 90) }])),
+			});
+			const events: CursorStreamEvent[] = [];
+
+			await new CursorSdkRunner("test-key", logger).summarizeChat({
+				backendSessionId: "agent-real",
+				workspace: "/tmp/project",
+				onEvent: (event) => {
+					events.push(event);
+				},
+			});
+
+			expect(events).toContainEqual({
+				type: "usage",
+				usage: call(9_000, 90),
+				model_calls: 1,
+			});
+		});
+	});
+
+	it("leaves the choice of the key to the SDK when it gets none", async () => {
+		vi.stubEnv("CURSOR_API_KEY", "env-key");
+		sdkMocks.agentCreate.mockResolvedValue(sdkAgent("agent-real"));
+		sdkMocks.modelList.mockResolvedValue([]);
+		const runner = new CursorSdkRunner(undefined, logger);
+
+		await runner.startPrompt({ workspace: "/tmp/project", prompt: "hello" }).completed;
+		await runner.listModels();
+		vi.unstubAllEnvs();
+
+		expect(sdkMocks.agentCreate.mock.lastCall?.[0]).not.toHaveProperty("apiKey");
+		expect(sdkMocks.modelList).toHaveBeenCalledWith(undefined);
 	});
 
 	it("treats SDK queued steer outcomes as delivered", async () => {

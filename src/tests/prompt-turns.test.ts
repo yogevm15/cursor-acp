@@ -20,7 +20,7 @@ import {
 	waitForScheduledUpdates,
 	withoutLongWaits,
 } from "./agent-test-harness.js";
-import { getSessionState } from "./test-support.js";
+import { getSessionState, initRequest } from "./test-support.js";
 
 useTempConfigDir();
 
@@ -255,6 +255,19 @@ describe("/summarize", () => {
 			update.sessionUpdate === "compaction_update" ? [update.status] : [],
 		);
 		expect(statuses).toEqual(["in_progress", "completed"]);
+	});
+
+	it("counts the tokens of the summarization, but not as context", async () => {
+		const { agent, client, sessionId } = await summarizeWith(async ({ onEvent }) => {
+			await onEvent?.(usage(110));
+			return {};
+		});
+
+		const { update } = client.updates.find(
+			(notification) => notification.update.sessionUpdate === "usage_update",
+		)!;
+		expect(update).toMatchObject({ used: 0, cumulativeUsage: { totalTokens: 110 } });
+		expect(getSessionState(agent, sessionId).contextTokensUsed).toBeUndefined();
 	});
 
 	it("does not show the transcript that the SDK returns as a fallback", async () => {
@@ -577,36 +590,55 @@ describe("the order of messages sent during a turn", () => {
 });
 
 describe("events of a run", () => {
-	it("adds up the token usage of failed attempts", async () => {
-		const session = await startSession({ promptRetryDelaysMs: [0] });
+	it("reports the tokens of each attempt once, before the response", async () => {
+		const session = await startSession(
+			{ promptRetryDelaysMs: [0] },
+			{},
+			{ session: { tokenUsage: {} } },
+		);
 		session.setLegacyPromptHandler(async (_prompt, { onEvent }) => {
-			await onEvent?.(usage(110));
+			await onEvent?.({ ...usage(110), context_tokens: 110, model: "gpt-5.2" });
 			return session.legacyPromptCalls.length === 1
 				? failedResult("unavailable")
 				: successResult();
 		});
 
-		await expect(session.prompt("hi")).resolves.toMatchObject({
-			stopReason: "end_turn",
-			usage: { totalTokens: 220 },
-		});
+		const response = await session.prompt("hi");
+
+		expect(response).toEqual({ stopReason: "end_turn" });
+		const updates = session.client.updates.map(({ update }) => update);
+		const attempt = { totalTokens: 110, inputTokens: 100, outputTokens: 10 };
+		expect(updates.filter((update) => update.sessionUpdate === "token_usage")).toMatchObject([
+			{ usage: attempt, model: "gpt-5.2" },
+			{ usage: attempt, model: "gpt-5.2" },
+		]);
+		expect(updates.filter((update) => update.sessionUpdate === "usage_update")).toMatchObject([
+			{ size: 0, cumulativeUsage: attempt },
+			{
+				size: 0,
+				cumulativeUsage: { totalTokens: 220, inputTokens: 200, outputTokens: 20 },
+			},
+		]);
 	});
 
-	it("reports the token usage when the wait for a retry is cancelled", async () => {
-		const session = await startSession({ promptRetryDelaysMs: [60_000] });
-		session.setLegacyPromptHandler(async (_prompt, { onEvent }) => {
+	it("sends no token_usage to a client that did not ask for it, nor on a replay", async () => {
+		const { agent, client, sessionId, prompt, setLegacyPromptHandler } = await startSession();
+		setLegacyPromptHandler(async (_prompt, { onEvent }) => {
 			await onEvent?.(usage(110));
-			return failedResult("unavailable");
+			return successResult();
 		});
+		await prompt("hi");
+		expect(updateKinds(client.updates, sessionId)).toContain("usage_update");
+		expect(updateKinds(client.updates, sessionId)).not.toContain("token_usage");
 
-		const turn = session.prompt("hi");
-		await vi.waitFor(() => expect(notices(session.client.updates)).toHaveLength(1));
-		await session.agent.cancel({ sessionId: session.sessionId });
-
-		await expect(turn).resolves.toMatchObject({
-			stopReason: "cancelled",
-			usage: { totalTokens: 110 },
-		});
+		await agent.initialize(
+			initRequest({ clientCapabilities: { session: { tokenUsage: {} } } }),
+		);
+		client.updates.length = 0;
+		await agent.loadSession({ sessionId, cwd: "/tmp/project", mcpServers: [] });
+		await waitForScheduledUpdates();
+		expect(updateKinds(client.updates, sessionId)).toContain("user_message_chunk");
+		expect(updateKinds(client.updates, sessionId)).not.toContain("token_usage");
 	});
 
 	it("sends updates from before the turn before its reply", async () => {

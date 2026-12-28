@@ -41,6 +41,8 @@ export interface SlashCommandContext {
 	signal?: AbortSignal;
 	/** Called after `/login` or `/logout`. */
 	onLoginChanged?: (change: "login" | "logout") => void | Promise<void>;
+	/** Called when `/login` finds a valid login, which can be from outside the adapter. */
+	onLoginFound?: () => void;
 	/** Called by `/summarize` (or `/compact`) to compact conversation context. */
 	onSummarize?: () => Promise<string>;
 }
@@ -268,17 +270,31 @@ export function parseModelListOutput(output: string): CursorModelDescriptor[] {
 async function loginStatusText(auth: CursorAuthClient): Promise<string> {
 	try {
 		const status = await auth.status();
-		return status.loggedIn ? `Logged in as ${status.account}` : "Not logged in";
+		if (status.loggedIn) {
+			return `Logged in as ${status.account}`;
+		}
+		return status.rejectedKey
+			? `Not logged in: Cursor rejected the key from ${status.rejectedKey}`
+			: "Not logged in";
 	} catch (error) {
 		return `Unable to check the login status: ${errorMessage(error)}`;
 	}
 }
 
-async function login({ auth, signal, onLoginChanged }: SlashCommandContext): Promise<string> {
+async function login({
+	auth,
+	signal,
+	onLoginChanged,
+	onLoginFound,
+}: SlashCommandContext): Promise<string> {
 	try {
 		const before = await auth.status({ verify: true, signal });
 		if (before.loggedIn) {
+			onLoginFound?.();
 			return `Already logged in as ${before.account}`;
+		}
+		if (before.rejectedKey) {
+			return `Cursor rejected the key from ${before.rejectedKey}. A login cannot replace this key. Replace or remove it, then restart the adapter.`;
 		}
 		await (signal ? auth.login({ signal }) : auth.login());
 		await onLoginChanged?.("login");

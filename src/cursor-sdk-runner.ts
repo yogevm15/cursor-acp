@@ -25,7 +25,6 @@ import type {
 	SummarizeChatOptions,
 	SummarizeChatResult,
 } from "./cursor-runner.js";
-import { getCursorApiKey } from "./cursor-sdk-config.js";
 import {
 	sdkMessageToCursorStreamEvent,
 	sdkRunResultToCursorResultEvent,
@@ -43,8 +42,6 @@ const MODEL_LIST_TTL_MS = 30_000;
 /** The SDK checks models against this JSON instead of the list that it keeps in memory. */
 const MODEL_CATALOG_ENV = "CURSOR_SDK_LOCAL_MODEL_CATALOG_JSON";
 const UNKNOWN_MODEL_ERROR = /Cannot use this model: (.+?)\. Available models:/;
-/** A run of an earlier process that ended without a final status, for example after a kill. */
-const STALE_ACTIVE_RUN_ERROR = /already has (?:an )?active run/i;
 
 /** Messages that show that the model has received the prompt. */
 const MODEL_OUTPUT_TYPES: ReadonlySet<SDKMessage["type"]> = new Set([
@@ -177,7 +174,8 @@ export class CursorSdkRunner implements CursorRunner {
 	private modelList?: { models: Promise<CursorModelDescriptor[]>; listedAt: number };
 
 	constructor(
-		private readonly apiKey: string | undefined = getCursorApiKey(),
+		/** Without a key, the SDK uses the environment or the stored login. */
+		private readonly apiKey?: string,
 		private readonly logger: Logger = console,
 		private readonly openStore?: OpenLocalAgentStore,
 		private readonly cancellationDrainTimeoutMs: number = CANCELLATION_DRAIN_TIMEOUT_MS,
@@ -328,6 +326,10 @@ export class CursorSdkRunner implements CursorRunner {
 	private async readSummary(run: Run, output: SdkRunOutput): Promise<SummaryProgress> {
 		const progress: SummaryProgress = { fallback: false };
 		for await (const message of run.stream()) {
+			if (message.type === "usage") {
+				await output.reportTurnTokens(message.usage);
+				continue;
+			}
 			if (message.type === "summary") {
 				progress.status = message.status;
 				progress.fallback ||= message.fallback === true;
@@ -413,7 +415,7 @@ export class CursorSdkRunner implements CursorRunner {
 		signal: AbortSignal,
 		setSteerableRun: (run: Run | undefined) => void,
 	): Promise<RunPromptResult> {
-		const output = new SdkRunOutput(options.onEvent);
+		const output = new SdkRunOutput(options.onEvent, this.modelSelection(options).id);
 		let managed: ManagedAgent | undefined;
 		let run: Run | undefined;
 		try {
@@ -679,10 +681,9 @@ export class CursorSdkRunner implements CursorRunner {
 	}
 
 	/**
-	 * Starts a run. A saved agent can still have a run that an earlier adapter process did
-	 * not end, for example because the process was killed. The SDK then refuses every new
-	 * run, so that run is expired. Prompts of one session never overlap, so the stale run
-	 * is not a run of this process.
+	 * Starts a run. The SDK closes a run whose process is gone, but it refuses a new run when
+	 * the process ended before the run had started, or when a cancelled run did not end in
+	 * time. Prompts of one session never overlap, so such a run is expired.
 	 */
 	private async send(
 		agent: SDKAgent,
@@ -693,7 +694,7 @@ export class CursorSdkRunner implements CursorRunner {
 			try {
 				return await agent.send(message, options);
 			} catch (error) {
-				if (!STALE_ACTIVE_RUN_ERROR.test(errorMessage(error))) {
+				if (sdkErrorDetails(error).code !== "agent_busy") {
 					throw error;
 				}
 				this.logger.warn?.(

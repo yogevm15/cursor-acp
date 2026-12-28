@@ -702,6 +702,79 @@ describe("login", () => {
 		expect(status).toHaveBeenCalledTimes(2);
 		await expect(agent.authStatus()).resolves.toEqual({ state: "unknown" });
 	});
+
+	describe("auth/status_update", () => {
+		const loggedOut = { state: "unauthenticated" };
+		const loggedIn = { state: "authenticated", accounts: [{ label: "u@e" }] };
+
+		it("reports each change after /login, /logout, authenticate, and logout", async () => {
+			const { agent, client, prompt } = await startSession({ auth: createAuth(true) });
+			const reported = async (count: number) => {
+				await vi.waitFor(() => expect(client.authStatusUpdates).toHaveLength(count));
+				return client.authStatusUpdates.at(-1);
+			};
+			expect(await agent.authStatus()).toMatchObject(loggedIn);
+
+			// The client knows this status from the response.
+			await prompt("/login");
+			await agent.authenticate({ methodId: "cursor_login" });
+			await waitForScheduledUpdates();
+			expect(client.authStatusUpdates).toEqual([]);
+
+			await prompt("/logout");
+			expect(await reported(1)).toEqual(loggedOut);
+			await prompt("/login");
+			expect(await reported(2)).toMatchObject(loggedIn);
+			await agent.logout();
+			expect(await reported(3)).toEqual(loggedOut);
+			await agent.authenticate({ methodId: "cursor_login" });
+			expect(await reported(4)).toMatchObject(loggedIn);
+		});
+
+		it("reports a login that Cursor no longer accepts in a run", async () => {
+			const { agent, client, prompt, setLegacyPromptHandler } = await startSession({
+				auth: {
+					status: async (options) =>
+						options?.verify
+							? { loggedIn: false, raw: "" }
+							: { loggedIn: true, account: "u@e", raw: "" },
+				},
+			});
+			setLegacyPromptHandler(async () => failedResult("unauthenticated"));
+			expect(await agent.authStatus()).toMatchObject(loggedIn);
+
+			await expect(prompt("hi")).rejects.toMatchObject({ code: -32000 });
+
+			await vi.waitFor(() => expect(client.authStatusUpdates).toEqual([loggedOut]));
+			// The stored login still looks valid, but the client must not see it as such.
+			expect(await agent.authStatus()).toEqual(loggedOut);
+		});
+
+		it("does not report an older status after a newer one", async () => {
+			const slowCheck = deferred();
+			const { client, agent, prompt, setLegacyPromptHandler } = await startSession({
+				auth: {
+					status: async (options) => {
+						if (!options?.verify) {
+							return { loggedIn: true, account: "u@e", raw: "" };
+						}
+						await slowCheck.promise;
+						return { loggedIn: false, raw: "" };
+					},
+				},
+			});
+			setLegacyPromptHandler(async () => failedResult("unauthenticated"));
+			await expect(prompt("hi")).rejects.toMatchObject({ code: -32000 });
+
+			// The key of the environment stays valid after the logout.
+			await agent.logout();
+			await vi.waitFor(() => expect(client.authStatusUpdates).toHaveLength(1));
+			slowCheck.resolve();
+			await waitForScheduledUpdates();
+
+			expect(client.authStatusUpdates).toMatchObject([loggedIn]);
+		});
+	});
 });
 
 describe("session cost", () => {

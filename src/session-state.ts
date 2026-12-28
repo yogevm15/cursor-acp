@@ -4,6 +4,7 @@ import type {
 	SessionNotification,
 } from "@agentclientprotocol/sdk/unstable";
 import type { AssistantReply } from "./assistant-reply.js";
+import type { TokenCounts } from "./context-usage.js";
 import type { ChatCost, CursorPromptRun, RunPromptOptions } from "./cursor-runner.js";
 import { PENDING_AGENT_PREFIX } from "./cursor-sdk-runner.js";
 import { withCliModelParameters } from "./model-id.js";
@@ -77,6 +78,11 @@ export interface SessionState {
 	requestedSettings?: SessionSettings;
 	/** Estimated tokens in the context window after the last completed turn. */
 	contextTokensUsed?: number;
+	/**
+	 * Tokens of every model call since the session was opened, also of failed runs. The SDK
+	 * does not report the calls of subagents, so these are not in the count.
+	 */
+	tokensUsed?: TokenCounts;
 	activeRun?: Pick<CursorPromptRun, "cancel" | "steer">;
 	/** The current `session/prompt` turn, from its first moment, including all of its runs. */
 	activeTurn?: PromptTurn;

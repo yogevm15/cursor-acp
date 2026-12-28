@@ -1,4 +1,5 @@
 import type {
+	AuthStatusUpdateNotification,
 	ReadTextFileRequest,
 	ReadTextFileResponse,
 	RequestPermissionRequest,
@@ -11,6 +12,7 @@ import type {
 /** Client surface used by {@link CursorAcpAgent}. */
 export type CursorAcpClient = {
 	sessionUpdate(params: SessionNotification): Promise<void>;
+	authStatusUpdate(params: AuthStatusUpdateNotification): Promise<void>;
 	/** An abort of `signal` withdraws the request and rejects at once. */
 	requestPermission(
 		params: RequestPermissionRequest,

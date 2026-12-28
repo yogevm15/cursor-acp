@@ -67,6 +67,19 @@ describe("describeCursorFailure", () => {
 		expect(description).toContain("resend your message");
 	});
 
+	it("names the key of the environment that Cursor did not accept", () => {
+		const failure = classifyCursorFailure({ message: "Invalid key", code: "unauthenticated" });
+		const context = { modelName: "Auto", toolsRan: false, retries: 0 };
+
+		expect(describeCursorFailure(failure, context).description).toContain("cursor-acp login");
+		const { description } = describeCursorFailure(failure, {
+			...context,
+			environmentKey: "GROK_BUILD_API_KEY",
+		});
+		expect(description).toContain("the key from GROK_BUILD_API_KEY");
+		expect(description).not.toContain("cursor-acp login");
+	});
+
 	it("reports retries and kept work", () => {
 		const { description } = describeCursorFailure(rateLimit, {
 			modelName: "Opus 5.5",

@@ -32,6 +32,7 @@ async function main(): Promise<void> {
 	if (command === "login") {
 		const result = await new CursorAuth().login();
 		if (result.stdout) process.stderr.write(`${result.stdout}\n`);
+		if (result.stderr) process.stderr.write(`${result.stderr}\n`);
 		return;
 	}
 	if (command === "logout") {

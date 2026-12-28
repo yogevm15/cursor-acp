@@ -1,4 +1,5 @@
 import type { ClientCapabilities, SessionNotification } from "@agentclientprotocol/sdk/unstable";
+import { addTokenCounts, type MeasuredUsage, toAcpUsage } from "./context-usage.js";
 import type { CursorAcpClient } from "./cursor-acp-client.js";
 import { contextWindowTokens } from "./model-id.js";
 import { buildConfigOptions } from "./session-config-options.js";
@@ -96,14 +97,31 @@ export class SessionNotifier {
 		await this.sendConfigOptions(session);
 	}
 
+	/** Counts newly measured tokens and reports them. The same tokens must not come twice. */
+	async sendMeasuredUsage(
+		session: SessionState,
+		{ counts, model }: MeasuredUsage,
+	): Promise<void> {
+		session.tokensUsed = addTokenCounts(session.tokensUsed, counts);
+		if (this.clientCapabilities?.session?.tokenUsage != null) {
+			await this.send(session, {
+				sessionUpdate: "token_usage",
+				usage: toAcpUsage(counts),
+				...(model ? { model } : {}),
+			});
+		}
+		await this.sendUsage(session);
+	}
+
 	/**
-	 * Sends `usage_update` when the context usage or the session cost is known. A `size` of 0
-	 * means that the window size is unknown; it is sent only to carry the cost.
+	 * Sends `usage_update` when the context usage, the used tokens, or the session cost is
+	 * known. A `size` of 0 means that the window size is unknown; it is sent only to carry the
+	 * other values.
 	 */
 	async sendUsage(session: SessionState): Promise<void> {
 		const windowSize = contextWindowTokens(session.contextValue);
 		const contextKnown = windowSize !== undefined && session.contextTokensUsed !== undefined;
-		if (!contextKnown && !session.cost) {
+		if (!contextKnown && !session.cost && !session.tokensUsed) {
 			return;
 		}
 		const size = contextKnown ? windowSize : 0;
@@ -112,6 +130,7 @@ export class SessionNotifier {
 			sessionUpdate: "usage_update",
 			used: contextKnown ? Math.min(used, size) : used,
 			size,
+			...(session.tokensUsed ? { cumulativeUsage: toAcpUsage(session.tokensUsed) } : {}),
 			...(session.cost
 				? {
 						cost: {

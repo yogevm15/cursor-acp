@@ -36,7 +36,7 @@ const MODEL_CONTROLS = {
 		configured: "configuredFastValue",
 		name: "Fast",
 		description: "Fast response variant for the selected model",
-		category: "model_config",
+		category: "speed",
 		label: "fast mode",
 		unsupported: "Fast mode is not supported for the current model",
 	},

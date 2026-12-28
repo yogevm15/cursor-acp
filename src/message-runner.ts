@@ -1,14 +1,8 @@
-import { type PromptResponse, RequestError, type Usage } from "@agentclientprotocol/sdk/unstable";
+import { type PromptResponse, RequestError } from "@agentclientprotocol/sdk/unstable";
 import { setTimeout as sleep } from "node:timers/promises";
 import { withReplyMessageId } from "./assistant-reply.js";
 import { finishUnclosedCompaction, reportCompactionEvent } from "./compaction.js";
-import {
-	addAcpUsage,
-	estimateContextTokens,
-	modelCallContextTokensFromEvent,
-	toAcpUsage,
-	turnUsageFromEvent,
-} from "./context-usage.js";
+import { estimateContextTokens, measuredUsageFromEvent } from "./context-usage.js";
 import type { CursorAcpClient } from "./cursor-acp-client.js";
 import {
 	type CachedToolUse,
@@ -29,6 +23,7 @@ import type {
 	RunPromptOptions,
 	RunPromptResult,
 } from "./cursor-runner.js";
+import { environmentKeyName } from "./cursor-sdk-config.js";
 import { findParameterModelInCatalog } from "./model-id.js";
 import { settlePendingSteers } from "./prompt-turn.js";
 import type { SessionNotifier } from "./session-notifier.js";
@@ -47,7 +42,6 @@ import type { Logger } from "./utils.js";
 /** What the events of one Cursor run have shown so far. */
 interface RunProgress {
 	toolsRan: boolean;
-	usage?: Usage;
 	rejectedToolCalls: RejectedToolCall[];
 	toolUseCache: Record<string, CachedToolUse>;
 	streamedShellOutput: Set<string>;
@@ -56,7 +50,6 @@ interface RunProgress {
 export interface MessageRunResult {
 	stopReason: PromptResponse["stopReason"];
 	rejectedToolCalls: RejectedToolCall[];
-	usage?: Usage;
 }
 
 /**
@@ -85,30 +78,21 @@ export class MessageRunner {
 		forceRetry: boolean,
 	): Promise<MessageRunResult> {
 		let toolsRan = false;
-		let usage: Usage | undefined;
 		for (let retries = 0; ; retries++) {
 			const attemptPrompt = toolsRan ? continuationPrompt(message.text) : message.text;
 			try {
-				const result = await this.runOnce(
-					session,
-					turn,
-					attemptPrompt,
-					message.images,
-					forceRetry,
-				);
-				return { ...result, usage: addAcpUsage(usage, result.usage) };
+				return await this.runOnce(session, turn, attemptPrompt, message.images, forceRetry);
 			} catch (error) {
 				if (!(error instanceof CursorRunError)) {
 					throw error;
 				}
 				toolsRan ||= error.toolsRan;
-				usage = addAcpUsage(usage, error.usage);
 				const delayMs = this.retryDelaysMs[retries];
 				if (!error.failure.retryable || delayMs === undefined) {
 					throw await this.reportRunFailure(session, error, turn.toolsRan, retries);
 				}
 				if (!(await this.waitBeforeRetry(session, turn, error, delayMs, retries))) {
-					return { stopReason: "cancelled", rejectedToolCalls: [], usage };
+					return { stopReason: "cancelled", rejectedToolCalls: [] };
 				}
 			}
 		}
@@ -171,6 +155,7 @@ export class MessageRunner {
 			modelName,
 			toolsRan,
 			retries,
+			environmentKey: environmentKeyName(),
 		});
 		await this.notifier.sendNotice(session, "error", title, description);
 
@@ -206,7 +191,6 @@ export class MessageRunner {
 		const result = (stopReason: PromptResponse["stopReason"]): MessageRunResult => ({
 			stopReason,
 			rejectedToolCalls: progress.rejectedToolCalls,
-			usage: progress.usage,
 		});
 		const modeSettings = modeToRunnerOptions(session, forceRetry, this.logger);
 
@@ -238,7 +222,7 @@ export class MessageRunner {
 			if (turn.signal.aborted) {
 				return result("cancelled");
 			}
-			throw new CursorRunError(failureFromThrown(error), progress.toolsRan, progress.usage);
+			throw new CursorRunError(failureFromThrown(error), progress.toolsRan);
 		}
 		await this.endRun(session, turn);
 		if (turn.signal.aborted) {
@@ -270,7 +254,7 @@ export class MessageRunner {
 			return result("max_turn_requests");
 		}
 
-		throw new CursorRunError(failure, progress.toolsRan, progress.usage);
+		throw new CursorRunError(failure, progress.toolsRan);
 	}
 
 	async ensureLegacyBackendSessionId(session: SessionState): Promise<void> {
@@ -352,17 +336,19 @@ export class MessageRunner {
 				"The saved Cursor agent was not found. The adapter started a new Cursor agent, so earlier context is missing.",
 			);
 		}
-		const modelCallContextTokens = modelCallContextTokensFromEvent(event);
-		if (modelCallContextTokens !== undefined) {
-			session.contextTokensUsed = Math.round(modelCallContextTokens);
-			await this.notifier.sendUsage(session);
-			return;
-		}
-		const turnUsage = turnUsageFromEvent(event);
-		if (turnUsage) {
-			progress.usage = addAcpUsage(progress.usage, toAcpUsage(turnUsage.usage));
-			session.contextTokensUsed = estimateContextTokens(turnUsage, session.contextTokensUsed);
-			await this.notifier.sendUsage(session);
+		const measured = measuredUsageFromEvent(event);
+		if (measured) {
+			const { contextTokens, counts, turnModelCalls } = measured;
+			if (contextTokens !== undefined) {
+				session.contextTokensUsed = contextTokens;
+			} else if (turnModelCalls !== undefined) {
+				session.contextTokensUsed = estimateContextTokens(
+					counts,
+					turnModelCalls,
+					session.contextTokensUsed,
+				);
+			}
+			await this.notifier.sendMeasuredUsage(session, measured);
 			return;
 		}
 

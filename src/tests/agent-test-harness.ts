@@ -2,6 +2,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type {
+	AuthStatusUpdateNotification,
 	ClientCapabilities,
 	RequestPermissionRequest,
 	RequestPermissionResponse,
@@ -51,6 +52,7 @@ export function useTempConfigDir(): void {
 
 export class FakeClient implements CursorAcpClient {
 	updates: SessionNotification[] = [];
+	authStatusUpdates: AuthStatusUpdateNotification[] = [];
 	permissionCalls: RequestPermissionRequest[] = [];
 	extMethodCalls: { method: string; params: Record<string, unknown> }[] = [];
 	extNotificationCalls: { method: string; params: Record<string, unknown> }[] = [];
@@ -60,6 +62,10 @@ export class FakeClient implements CursorAcpClient {
 
 	async sessionUpdate(params: SessionNotification): Promise<void> {
 		this.updates.push(params);
+	}
+
+	async authStatusUpdate(params: AuthStatusUpdateNotification): Promise<void> {
+		this.authStatusUpdates.push(params);
 	}
 
 	async requestPermission(params: RequestPermissionRequest): Promise<RequestPermissionResponse> {
@@ -322,7 +328,6 @@ export function usage(totalTokens: number): CursorStreamEvent {
 			outputTokens: 10,
 			cacheReadTokens: 0,
 			cacheWriteTokens: 0,
-			totalTokens,
 		},
 	};
 }

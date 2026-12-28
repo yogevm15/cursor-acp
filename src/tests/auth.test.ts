@@ -15,17 +15,28 @@ vi.mock("@cursor/sdk", () => ({
 	},
 }));
 
-const originalApiKey = process.env.CURSOR_API_KEY;
+const KEY_VARIABLES = [
+	"GROK_BUILD_API_KEY",
+	"CURSOR_API_KEY",
+	"CURSOR_API_KEY_FILE",
+	"CURSOR_SERVICE_ACCOUNT_KEY",
+];
+
+function sdkError(message: string, fields: { status?: number; code?: string }) {
+	return Object.assign(new Error(message), fields);
+}
 
 beforeEach(() => {
 	vi.clearAllMocks();
-	delete process.env.CURSOR_API_KEY;
+	for (const name of KEY_VARIABLES) {
+		vi.stubEnv(name, "");
+	}
 	sdkMocks.status.mockResolvedValue({ status: "logged-out" });
+	sdkMocks.me.mockRejectedValue(sdkError("No API key", { code: "unauthenticated" }));
 });
 
 afterEach(() => {
-	if (originalApiKey === undefined) delete process.env.CURSOR_API_KEY;
-	else process.env.CURSOR_API_KEY = originalApiKey;
+	vi.unstubAllEnvs();
 });
 
 describe("parseAuthStatus", () => {
@@ -82,19 +93,76 @@ describe("CursorAuth", () => {
 		expect(sdkMocks.login).toHaveBeenCalledWith({ apiKeyName: "cursor-acp", signal });
 	});
 
-	it.each([401, 403])("does not start a login when CURSOR_API_KEY gets a %i", async (status) => {
-		process.env.CURSOR_API_KEY = "bad-key";
-		sdkMocks.me.mockRejectedValue(Object.assign(new Error("Invalid key"), { status }));
-
-		await expect(new CursorAuth().ensureLoggedIn()).resolves.toEqual({
+	it("is not logged in without a stored login and without a key", async () => {
+		await expect(new CursorAuth().status()).resolves.toEqual({
 			loggedIn: false,
-			raw: "Invalid key",
+			raw: "Not logged in",
+		});
+	});
+
+	it("uses the identity of the machine when the SDK has one", async () => {
+		sdkMocks.me.mockResolvedValue({ apiKeyName: "build-pod" });
+
+		await expect(new CursorAuth().ensureLoggedIn()).resolves.toMatchObject({
+			loggedIn: true,
+			account: "build-pod",
 		});
 		expect(sdkMocks.login).not.toHaveBeenCalled();
 	});
 
+	it.each(["GROK_BUILD_API_KEY", "CURSOR_API_KEY", "CURSOR_SERVICE_ACCOUNT_KEY"])(
+		"uses the key from %s instead of the stored login",
+		async (name) => {
+			vi.stubEnv(name, "secret-key");
+			sdkMocks.status.mockResolvedValue({ status: "logged-in", email: "stored@example.com" });
+			sdkMocks.me.mockResolvedValue({ apiKeyName: "ci", userEmail: "key@example.com" });
+			const auth = new CursorAuth();
+
+			await expect(auth.status()).resolves.toEqual({
+				loggedIn: true,
+				account: "key@example.com",
+				raw: `Authenticated with ${name}`,
+			});
+			const { stderr } = await auth.logout();
+			expect(stderr).toContain(`${name} has priority`);
+			expect(stderr).not.toContain("secret-key");
+		},
+	);
+
+	it("does not start a login when Cursor rejects the key of the environment", async () => {
+		vi.stubEnv("GROK_BUILD_API_KEY", "bad-key");
+		sdkMocks.me.mockRejectedValue(sdkError("Invalid key", { status: 401 }));
+
+		await expect(new CursorAuth().ensureLoggedIn()).resolves.toEqual({
+			loggedIn: false,
+			raw: "Invalid key",
+			rejectedKey: "GROK_BUILD_API_KEY",
+		});
+		expect(sdkMocks.login).not.toHaveBeenCalled();
+	});
+
+	it("accepts a key that has no access to the account data", async () => {
+		vi.stubEnv("CURSOR_API_KEY", "local-only-key");
+		sdkMocks.me.mockRejectedValue(sdkError("Missing scope", { status: 403 }));
+
+		await expect(new CursorAuth().status()).resolves.toEqual({
+			loggedIn: true,
+			account: "CURSOR_API_KEY",
+			raw: "Authenticated with CURSOR_API_KEY",
+		});
+	});
+
+	it("warns that a login does not replace the key of the environment", async () => {
+		vi.stubEnv("CURSOR_API_KEY", "key");
+		sdkMocks.login.mockResolvedValue({ email: "user@example.com" });
+
+		const { stderr } = await new CursorAuth().login();
+
+		expect(stderr).toContain("CURSOR_API_KEY has priority");
+	});
+
 	it("does not take an outage for a rejected CURSOR_API_KEY", async () => {
-		process.env.CURSOR_API_KEY = "good-key";
+		vi.stubEnv("CURSOR_API_KEY", "good-key");
 		sdkMocks.me.mockRejectedValue(
 			Object.assign(new Error("Network request failed"), { status: 503 }),
 		);
@@ -117,6 +185,13 @@ describe("CursorAuth", () => {
 			await expect(new CursorAuth().ensureLoggedIn()).resolves.toMatchObject({
 				loggedIn: true,
 			});
+			expect(sdkMocks.login).toHaveBeenCalledOnce();
+		});
+
+		it("starts a login when the SDK cannot use the stored key", async () => {
+			sdkMocks.me.mockRejectedValue(sdkError("No API key", { code: "unauthenticated" }));
+
+			await new CursorAuth().ensureLoggedIn();
 			expect(sdkMocks.login).toHaveBeenCalledOnce();
 		});
 

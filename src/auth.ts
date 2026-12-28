@@ -1,5 +1,5 @@
 import { Cursor } from "@cursor/sdk";
-import { getCursorApiKey } from "./cursor-sdk-config.js";
+import { environmentKeyName } from "./cursor-sdk-config.js";
 import { errorMessage, isObject, stripAnsi, waitWithin } from "./utils.js";
 
 /** After this time without an answer, the stored login counts as valid. */
@@ -13,7 +13,12 @@ export interface CommandResult {
 
 export type ParsedAuthStatus =
 	| { loggedIn: true; account: string; raw: string }
-	| { loggedIn: false; raw: string };
+	| {
+			loggedIn: false;
+			raw: string;
+			/** Names the environment key that Cursor rejected; a login cannot replace it. */
+			rejectedKey?: string;
+	  };
 
 export function parseAuthStatus(output: string): ParsedAuthStatus {
 	const clean = stripAnsi(output);
@@ -42,9 +47,12 @@ export interface CursorAuthClient {
 	ensureLoggedIn(): Promise<ParsedAuthStatus>;
 }
 
-/** An outage or a rate limit says nothing about the key. */
+/**
+ * An outage or a rate limit says nothing about the key. Neither does a 403: a key that may
+ * only run local agents has no access to the account data.
+ */
 function isRejectedKey(error: unknown): boolean {
-	return isObject(error) && (error.status === 401 || error.status === 403);
+	return isObject(error) && (error.status === 401 || error.code === "unauthenticated");
 }
 
 async function isStoredLoginRejected(signal: AbortSignal | undefined): Promise<boolean> {
@@ -56,33 +64,46 @@ async function isStoredLoginRejected(signal: AbortSignal | undefined): Promise<b
 	}
 }
 
+/** The status of the key that the SDK uses when it does not use the stored login. */
+async function keyStatus(keyName: string | undefined): Promise<ParsedAuthStatus> {
+	const name = keyName ?? "the identity of this machine";
+	const raw = `Authenticated with ${name}`;
+	try {
+		const user = await Cursor.me();
+		return { loggedIn: true, account: user.userEmail ?? user.apiKeyName, raw };
+	} catch (error) {
+		if (isRejectedKey(error)) {
+			return keyName
+				? { loggedIn: false, raw: errorMessage(error), rejectedKey: keyName }
+				: { loggedIn: false, raw: "Not logged in" };
+		}
+		if (isObject(error) && error.status === 403) {
+			return { loggedIn: true, account: name, raw };
+		}
+		throw error;
+	}
+}
+
+/** A warning when the stored login is not what the SDK uses. */
+function activeKeyWarning(): string {
+	const keyName = environmentKeyName();
+	return keyName
+		? `${keyName} has priority over the stored login and remains active until it is removed`
+		: "";
+}
+
 export class CursorAuth implements CursorAuthClient {
 	async status(options?: AuthStatusOptions): Promise<ParsedAuthStatus> {
-		const apiKey = getCursorApiKey();
-		if (apiKey) {
-			try {
-				const user = await Cursor.me({ apiKey });
-				return {
-					loggedIn: true,
-					account: user.userEmail ?? user.apiKeyName,
-					raw: "Authenticated with CURSOR_API_KEY",
-				};
-			} catch (error) {
-				if (!isRejectedKey(error)) {
-					throw error;
-				}
-				return { loggedIn: false, raw: errorMessage(error) };
-			}
-		}
-
-		const status = await Cursor.auth.status();
-		if (status.status !== "logged-in") {
-			return { loggedIn: false, raw: "Not logged in" };
+		const keyName = environmentKeyName();
+		const stored = keyName ? undefined : await Cursor.auth.status();
+		if (stored?.status !== "logged-in") {
+			// Without any key, the SDK rejects this without a request.
+			return await keyStatus(keyName);
 		}
 		if (options?.verify && (await isStoredLoginRejected(options.signal))) {
 			return { loggedIn: false, raw: "Cursor rejected the stored login" };
 		}
-		return { loggedIn: true, account: status.email ?? "Cursor SDK", raw: "SDK login active" };
+		return { loggedIn: true, account: stored.email ?? "Cursor SDK", raw: "SDK login active" };
 	}
 
 	async login(options?: { signal?: AbortSignal }): Promise<CommandResult> {
@@ -93,7 +114,7 @@ export class CursorAuth implements CursorAuthClient {
 		return {
 			code: 0,
 			stdout: result.email ? `Logged in as ${result.email}` : "Cursor SDK login completed",
-			stderr: "",
+			stderr: activeKeyWarning(),
 		};
 	}
 
@@ -102,16 +123,13 @@ export class CursorAuth implements CursorAuthClient {
 		return {
 			code: 0,
 			stdout: "Logged out of stored Cursor SDK credentials",
-			stderr: getCursorApiKey()
-				? "CURSOR_API_KEY remains active until it is removed from the environment"
-				: "",
+			stderr: activeKeyWarning(),
 		};
 	}
 
 	async ensureLoggedIn(): Promise<ParsedAuthStatus> {
 		const current = await this.status({ verify: true });
-		// A login cannot replace CURSOR_API_KEY, which has priority.
-		if (current.loggedIn || getCursorApiKey()) {
+		if (current.loggedIn || current.rejectedKey) {
 			return current;
 		}
 

@@ -1,4 +1,3 @@
-import type { Usage } from "@agentclientprotocol/sdk/unstable";
 import type { CursorStreamEvent } from "./cursor-runner.js";
 import { errorMessage, isObject } from "./utils.js";
 
@@ -137,12 +136,11 @@ export function failureFromThrown(error: unknown): CursorRunFailure {
 	return classifyCursorFailure({ message: errorMessage(error), ...sdkErrorDetails(error) });
 }
 
-/** A failed Cursor run, with whether any tool call ran before it failed and what it used. */
+/** A failed Cursor run, with whether any tool call ran before it failed. */
 export class CursorRunError extends Error {
 	constructor(
 		readonly failure: CursorRunFailure,
 		readonly toolsRan: boolean,
-		readonly usage?: Usage,
 	) {
 		super(failure.message);
 		this.name = "CursorRunError";
@@ -151,7 +149,13 @@ export class CursorRunError extends Error {
 
 export function describeCursorFailure(
 	failure: CursorRunFailure,
-	context: { modelName: string; toolsRan: boolean; retries: number },
+	context: {
+		modelName: string;
+		toolsRan: boolean;
+		retries: number;
+		/** Names the environment key that the SDK uses, if any. */
+		environmentKey?: string;
+	},
 ): { title: string; description: string } {
 	const { modelName } = context;
 	let title: string;
@@ -167,7 +171,9 @@ export function describeCursorFailure(
 			break;
 		case "auth":
 			title = "Cursor sign-in required";
-			advice = "Run `cursor-acp login` or set CURSOR_API_KEY, then try again.";
+			advice = context.environmentKey
+				? `Cursor did not accept the key from ${context.environmentKey}. Replace or remove it, then restart the adapter.`
+				: "Run `cursor-acp login` or set CURSOR_API_KEY, then try again.";
 			break;
 		case "conversation_too_long":
 			title = "Conversation too long for Cursor";

@@ -51,8 +51,8 @@
     "node": ">=22.13"
   },
   "dependencies": {
-    "@agentclientprotocol/sdk": "2.12.0",
-    "@cursor/sdk": "1.5.2"
+    "@agentclientprotocol/sdk": "2.16.1",
+    "@cursor/sdk": "1.7.0"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",

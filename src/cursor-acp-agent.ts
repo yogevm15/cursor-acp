@@ -36,17 +36,17 @@ import {
 	SetSessionModeResponse,
 	SetSessionTitleRequest,
 	SetSessionTitleResponse,
-	Usage,
 	WriteTextFileRequest,
 	WriteTextFileResponse,
 } from "@agentclientprotocol/sdk/unstable";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import packageJson from "../package.json" with { type: "json" };
 import { CursorAuth, type CursorAuthClient, type ParsedAuthStatus } from "./auth.js";
 import { finishUnclosedCompaction, reportCompactionEvent } from "./compaction.js";
-import { addAcpUsage } from "./context-usage.js";
+import { measuredUsageFromEvent } from "./context-usage.js";
 import type { CursorAcpClient } from "./cursor-acp-client.js";
 import type { RejectedToolCall } from "./cursor-event-mapper.js";
 import type { CursorRunner } from "./cursor-runner.js";
@@ -181,13 +181,6 @@ function steeringIdleBehavior(meta: unknown): string | undefined {
 	return typeof steering?.idleBehavior === "string" ? steering.idleBehavior : undefined;
 }
 
-function promptResponse(
-	stopReason: PromptResponse["stopReason"],
-	usage: Usage | undefined,
-): PromptResponse {
-	return usage ? { stopReason, usage } : { stopReason };
-}
-
 /** The part that the requests to create, load, resume, and fork a session share. */
 type SessionRequest = Pick<
 	ResumeSessionRequest,
@@ -247,6 +240,12 @@ export class CursorAcpAgent {
 	private readonly costRefreshDelaysMs: readonly number[];
 	/** Time until which the last successful login check is valid. */
 	private loggedInUntil = 0;
+	/** Set when a run could not sign in: the login that is stored here is not proof then. */
+	private signInFailed = false;
+	/** The status that the client got last. */
+	private sentAuthStatus?: AuthStatusResponse;
+	/** Incremented by each report of the status, so that an older one does not go out late. */
+	private authStatusReports = 0;
 
 	constructor(
 		private readonly client: CursorAcpClient,
@@ -266,6 +265,8 @@ export class CursorAcpAgent {
 			options.promptRetryDelaysMs ?? DEFAULT_PROMPT_RETRY_DELAYS_MS,
 			() => {
 				this.loggedInUntil = 0;
+				this.signInFailed = true;
+				void this.reportAuthStatus();
 			},
 		);
 		this.costRefreshDelaysMs = options.costRefreshDelaysMs ?? DEFAULT_COST_REFRESH_DELAYS_MS;
@@ -650,6 +651,8 @@ export class CursorAcpAgent {
 				throw RequestError.authRequired();
 			}
 			this.credentialsChanged();
+		} else {
+			void this.reportAuthStatus();
 		}
 		void this.refreshModels();
 	}
@@ -657,12 +660,39 @@ export class CursorAcpAgent {
 	/** Clears what still depends on the earlier login. */
 	private credentialsChanged(): void {
 		this.loggedInUntil = 0;
+		this.signInFailed = false;
 		this.runner.credentialsChanged?.();
+		void this.reportAuthStatus();
 	}
 
 	async authStatus(_params?: AuthStatusRequest): Promise<AuthStatusResponse> {
+		this.sentAuthStatus = await this.readAuthStatus();
+		return this.sentAuthStatus;
+	}
+
+	/** Tells the client about a status that differs from the last one it got. */
+	private async reportAuthStatus(): Promise<void> {
+		const report = ++this.authStatusReports;
+		const status = await this.readAuthStatus();
+		if (
+			report !== this.authStatusReports ||
+			status.state === "unknown" ||
+			isDeepStrictEqual(status, this.sentAuthStatus)
+		) {
+			return;
+		}
+		this.sentAuthStatus = status;
 		try {
-			const status = await this.auth.status();
+			await this.client.authStatusUpdate(status);
+		} catch (error) {
+			this.logger.warn?.("[cursor-acp] Unable to report the auth status", error);
+		}
+	}
+
+	/** The status for `auth/status` and `auth/status_update`. */
+	private async readAuthStatus(): Promise<AuthStatusResponse> {
+		try {
+			const status = await this.auth.status({ verify: this.signInFailed });
 			if (!status.loggedIn) {
 				return { state: "unauthenticated" };
 			}
@@ -928,7 +958,6 @@ export class CursorAcpAgent {
 			await this.notifier.flush(session);
 			const cursorMessage = await this.runSlashCommand(session, turn, message);
 			let stopReason: PromptResponse["stopReason"] = "end_turn";
-			let usage: Usage | undefined;
 			if (cursorMessage) {
 				await this.requireLogin();
 				await recordUserText(session, message);
@@ -936,7 +965,7 @@ export class CursorAcpAgent {
 				if (!hasListedModels(session.modelCatalog)) {
 					await this.refreshModelsInTurn(session, turn);
 				}
-				({ stopReason, usage } = await this.runWithApproval(session, turn, cursorMessage));
+				stopReason = await this.runWithApproval(session, turn, cursorMessage);
 			}
 			for (
 				let followUp = takeFollowUp(turn);
@@ -944,16 +973,14 @@ export class CursorAcpAgent {
 				followUp = takeFollowUp(turn)
 			) {
 				await this.requireLogin();
-				const result = await this.runWithApproval(session, turn, followUp);
-				stopReason = result.stopReason;
-				usage = addAcpUsage(usage, result.usage);
+				stopReason = await this.runWithApproval(session, turn, followUp);
 			}
-			return promptResponse(turn.signal.aborted ? "cancelled" : stopReason, usage);
+			return { stopReason: turn.signal.aborted ? "cancelled" : stopReason };
 		} catch (error) {
 			turn.closed = true;
 			if (turn.signal.aborted) {
 				this.logger.warn?.("[cursor-acp] A cancelled turn failed", error);
-				return promptResponse("cancelled", undefined);
+				return { stopReason: "cancelled" };
 			}
 			if (turn.steered.some((entry) => entry.state === "run")) {
 				await this.notifier.sendNotice(
@@ -1013,6 +1040,7 @@ export class CursorAcpAgent {
 					await this.refreshModelsInTurn(session, turn);
 				}
 			},
+			onLoginFound: () => void this.reportAuthStatus(),
 			onSummarize: this.runner.summarizeChat
 				? async () => await this.summarizeSession(session, turn)
 				: undefined,
@@ -1041,10 +1069,10 @@ export class CursorAcpAgent {
 		session: SessionState,
 		turn: PromptTurn,
 		message: UserMessage,
-	): Promise<{ stopReason: PromptResponse["stopReason"]; usage?: Usage }> {
+	): Promise<PromptResponse["stopReason"]> {
 		const first = await this.messages.run(session, turn, message, false);
 		if (first.stopReason === "cancelled" || turn.signal.aborted) {
-			return { stopReason: "cancelled", usage: first.usage };
+			return "cancelled";
 		}
 
 		const rejected = first.rejectedToolCalls[0];
@@ -1053,7 +1081,7 @@ export class CursorAcpAgent {
 			!rejected ||
 			(session.modeId !== "default" && session.modeId !== "auto-review")
 		) {
-			return first;
+			return first.stopReason;
 		}
 
 		await this.notifier.sendNotice(
@@ -1064,10 +1092,10 @@ export class CursorAcpAgent {
 		);
 		const approved = await this.requestPermissionToRetry(session, turn, rejected);
 		if (turn.signal.aborted) {
-			return { stopReason: "cancelled", usage: first.usage };
+			return "cancelled";
 		}
 		if (approved === "reject") {
-			return first;
+			return first.stopReason;
 		}
 		if (approved === "allow_always") {
 			await applySessionMode(session, "yolo");
@@ -1075,7 +1103,7 @@ export class CursorAcpAgent {
 		}
 
 		const retry = await this.messages.run(session, turn, message, true);
-		return { stopReason: retry.stopReason, usage: addAcpUsage(first.usage, retry.usage) };
+		return retry.stopReason;
 	}
 
 	async cancel(params: CancelNotification): Promise<void> {
@@ -1424,6 +1452,11 @@ export class CursorAcpAgent {
 				reviewPolicy: modeSettings.reviewPolicy,
 				signal: turn.signal,
 				onEvent: async (event) => {
+					const measured = measuredUsageFromEvent(event);
+					if (measured) {
+						await this.notifier.sendMeasuredUsage(session, measured);
+						return;
+					}
 					await reportCompactionEvent(this.notifier, session, event);
 				},
 			});

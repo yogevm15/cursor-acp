@@ -419,6 +419,23 @@ describe("slash commands", () => {
 			expect(onLoginChanged).not.toHaveBeenCalled();
 		});
 
+		it("starts no login when Cursor rejects the key of the environment", async () => {
+			const status = async () => ({
+				loggedIn: false as const,
+				raw: "Invalid key",
+				rejectedKey: "GROK_BUILD_API_KEY",
+			});
+			const login = vi.fn(mockAuth.login);
+
+			const { responseText } = await run("login", { status, login });
+
+			expect(responseText).toContain("Cursor rejected the key from GROK_BUILD_API_KEY");
+			expect(login).not.toHaveBeenCalled();
+			expect((await run("status", { status })).responseText).toBe(
+				"Not logged in: Cursor rejected the key from GROK_BUILD_API_KEY",
+			);
+		});
+
 		it("passes the signal to the login and reports a cancel", async () => {
 			const controller = new AbortController();
 			const login = vi.fn(async ({ signal }: { signal: AbortSignal }) => {

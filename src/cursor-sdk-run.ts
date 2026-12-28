@@ -1,10 +1,8 @@
 import type { InteractionUpdate, SDKMessage } from "@cursor/sdk";
 import { isDeepStrictEqual } from "node:util";
+import { addTokenCounts, type TokenCounts, unreportedTokenCounts } from "./context-usage.js";
 import type { CursorStreamEvent, RunPromptOptions, RunPromptResult } from "./cursor-runner.js";
-import {
-	sdkMessageToCursorStreamEvent,
-	sdkUsageToCursorUsageEvent,
-} from "./cursor-sdk-event-adapter.js";
+import { sdkMessageToCursorStreamEvent } from "./cursor-sdk-event-adapter.js";
 import { CursorTransportFailure } from "./cursor-transport-failure.js";
 
 type ToolCallMessage = Extract<SDKMessage, { type: "tool_call" }>;
@@ -24,14 +22,19 @@ export class SdkRunOutput {
 	private readonly queuedDeltas = new Map<string, CursorStreamEvent[]>();
 
 	private readonly modelCallIds = new Set<string>();
-	private lastModelCallContextTokens: number | undefined;
+	/** Tokens of the current turn that were reported with its model calls. */
+	private reportedTokens: TokenCounts | undefined;
 	private readonly reportedWarnings = new Set<string>();
 
 	/** Checks the assistant text after the last tool call for a transport diagnostic. */
 	private replySegment = new CursorTransportFailure();
 	private replySegmentEnded = false;
 
-	constructor(private readonly onEvent: RunPromptOptions["onEvent"]) {}
+	/** `modelId` is the model of the run; the SDK does not say which one Auto selects. */
+	constructor(
+		private readonly onEvent: RunPromptOptions["onEvent"],
+		private readonly modelId?: string,
+	) {}
 
 	get closed(): boolean {
 		return this.isClosed;
@@ -83,12 +86,16 @@ export class SdkRunOutput {
 				this.fullArgs.set(update.callId, update.toolCall.args);
 				break;
 			case "model-call-completed":
-				this.lastModelCallContextTokens =
-					update.usage.inputTokens + update.usage.outputTokens;
-				await this.send({
-					type: "model_call_usage",
-					context_tokens: this.lastModelCallContextTokens,
+				this.reportedTokens = addTokenCounts(this.reportedTokens, update.usage);
+				await this.emit({
+					type: "usage",
+					usage: update.usage,
+					context_tokens: update.usage.inputTokens + update.usage.outputTokens,
+					...(this.modelId && this.modelId !== "auto" ? { model: this.modelId } : {}),
 				});
+				break;
+			case "turn-ended":
+				await this.reportTurnTokens(update.usage);
 				break;
 			case "shell-tool-call-delta":
 				await this.sendToolDelta(update.callId, {
@@ -114,17 +121,6 @@ export class SdkRunOutput {
 				this.replySegmentEnded = true;
 				await this.handleToolCall(message);
 				return;
-			case "usage":
-				await this.emit(
-					sdkUsageToCursorUsageEvent(
-						message.usage,
-						this.modelCallIds.size + 1,
-						this.lastModelCallContextTokens,
-					),
-				);
-				this.modelCallIds.clear();
-				this.lastModelCallContextTokens = undefined;
-				return;
 			case "status":
 				// The final status repeats a warning that the run already gave.
 				if (message.message) {
@@ -139,6 +135,25 @@ export class SdkRunOutput {
 				break;
 		}
 		await this.emitMessage(message);
+	}
+
+	/** Reports the tokens of an ended turn that its model calls have not reported. */
+	async reportTurnTokens(turn: TokenCounts | undefined): Promise<void> {
+		const reported = this.reportedTokens;
+		const modelCalls = this.modelCallIds.size + 1;
+		this.reportedTokens = undefined;
+		this.modelCallIds.clear();
+		if (!turn) {
+			return;
+		}
+		if (!reported) {
+			await this.emit({ type: "usage", usage: turn, model_calls: modelCalls });
+			return;
+		}
+		const rest = unreportedTokenCounts(turn, reported);
+		if (rest) {
+			await this.emit({ type: "usage", usage: rest });
+		}
 	}
 
 	/** Ends the tool calls that are still running, because the run gives no result for them. */

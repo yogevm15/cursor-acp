@@ -16,6 +16,7 @@ const SHUTDOWN_DEADLINE_MS = 5_000;
 function createCursorAcpClient(client: AgentContext): CursorAcpClient {
 	return {
 		sessionUpdate: (params) => client.notify(methods.client.session.update, params),
+		authStatusUpdate: (params) => client.notify(methods.client.auth.statusUpdate, params),
 		requestPermission: (params, signal) =>
 			client.request(methods.client.session.requestPermission, params, {
 				cancellationSignal: signal,
