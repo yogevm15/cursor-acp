@@ -119,7 +119,6 @@ import {
 } from "./prompt-conversion.js";
 import {
 	CustomSlashCommand,
-	CursorModelDescriptor,
 	handleSlashCommand,
 	isBuiltInSlashCommand,
 	loadCustomSlashCommands,
@@ -127,6 +126,7 @@ import {
 	resolveCustomSlashCommandPrompt,
 	resolveSkillSlashCommandPrompt,
 } from "./slash-commands.js";
+import type { CursorModelDescriptor } from "./model-types.js";
 import { CustomSkill, loadCustomSkills, nestedWorkspaceSkillsPrompt } from "./skills.js";
 import { adapterVersion } from "./version.js";
 import { resolveWorkspaceRoots } from "./workspace-roots.js";

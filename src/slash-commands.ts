@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { CursorAuthClient } from "./auth.js";
 import { resolveModelId } from "./model-id.js";
+import type { CursorModelDescriptor } from "./model-types.js";
 import {
 	ADVERTISED_MODE_IDS,
 	modeDisplayName,
@@ -12,32 +13,6 @@ import {
 } from "./settings.js";
 import { CustomSkill, parseFrontmatter, resolveSkillPrompt } from "./skills.js";
 import { adapterVersion, adapterVersionDetails } from "./version.js";
-
-export interface ModelParameterOption {
-	value: string;
-	displayName?: string;
-}
-
-export interface ModelParameterDescriptor {
-	id: string;
-	displayName?: string;
-	values: ModelParameterOption[];
-}
-
-export interface ModelVariantDescriptor {
-	modelId?: string;
-	params: Array<{ id: string; value: string }>;
-	isDefault?: boolean;
-	isMaxMode?: boolean;
-}
-
-export interface CursorModelDescriptor {
-	modelId: string;
-	name: string;
-	current?: boolean;
-	parameters?: ModelParameterDescriptor[];
-	variants?: ModelVariantDescriptor[];
-}
 
 export interface SlashSessionState {
 	modelId?: string;

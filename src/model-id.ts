@@ -3,7 +3,7 @@ import type {
 	CursorModelDescriptor,
 	ModelParameterDescriptor,
 	ModelVariantDescriptor,
-} from "./slash-commands.js";
+} from "./model-types.js";
 
 export const THINKING_PARAM_ID = "thinking";
 export const FAST_PARAM_ID = "fast";

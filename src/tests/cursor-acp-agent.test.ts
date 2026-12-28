@@ -20,7 +20,7 @@ import {
 	recordUserMessage,
 	sessionFilePath,
 } from "../session-storage.js";
-import type { CursorModelDescriptor } from "../slash-commands.js";
+import type { CursorModelDescriptor } from "../model-types.js";
 import {
 	agentTestAccess,
 	getSessionState,

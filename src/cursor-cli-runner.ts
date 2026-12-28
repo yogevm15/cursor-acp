@@ -9,7 +9,8 @@ import type {
 	RunPromptResult,
 } from "./cursor-runner.js";
 import { normalizeModelId } from "./model-id.js";
-import { CursorModelDescriptor, parseModelListOutput } from "./slash-commands.js";
+import { parseModelListOutput } from "./slash-commands.js";
+import type { CursorModelDescriptor } from "./model-types.js";
 import { Logger, stripAnsi } from "./utils.js";
 
 type Environment = Record<string, string | undefined>;

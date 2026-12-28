@@ -33,7 +33,7 @@ import type {
 import { forkLocalAgent, type OpenLocalAgentStore } from "./cursor-sdk-fork.js";
 import { CursorTransportFailure } from "./cursor-transport-failure.js";
 import { buildSdkModelSelection, ensureAutoModel } from "./model-id.js";
-import type { CursorModelDescriptor } from "./slash-commands.js";
+import type { CursorModelDescriptor } from "./model-types.js";
 import { errorMessage, type Logger } from "./utils.js";
 
 const PENDING_AGENT_PREFIX = "pending-";

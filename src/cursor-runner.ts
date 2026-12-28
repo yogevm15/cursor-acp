@@ -1,6 +1,6 @@
 import type { McpServer } from "@agentclientprotocol/sdk/unstable";
 import type { SDKImage } from "@cursor/sdk";
-import type { CursorModelDescriptor } from "./slash-commands.js";
+import type { CursorModelDescriptor } from "./model-types.js";
 
 type Environment = Record<string, string | undefined>;
 
@@ -81,6 +81,8 @@ export interface SummarizeChatOptions {
 	contextValue?: string;
 	mcpServers?: McpServer[];
 	reviewPolicy?: "auto-review" | "run-everything";
+	/** Cancels the summarization; the conversation then stays unchanged. */
+	signal?: AbortSignal;
 	onEvent?: (event: CursorStreamEvent) => Promise<void> | void;
 }
 
@@ -109,6 +111,11 @@ export interface CursorRunner {
 	deleteChat?(backendSessionId: string, workspace: string): Promise<void>;
 	/** Frees what the runner keeps open for a backend chat. The chat stays resumable. */
 	closeChat?(backendSessionId: string): Promise<void>;
+	/**
+	 * Called after a login or logout. Backend chats that the runner keeps open must not go
+	 * on with the earlier credentials.
+	 */
+	credentialsChanged?(): void;
 	/** Frees everything that the runner keeps open, before the process exits. */
 	dispose?(): Promise<void>;
 }

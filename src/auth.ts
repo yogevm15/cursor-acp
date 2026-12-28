@@ -83,7 +83,8 @@ export function parseAuthStatus(output: string): ParsedAuthStatus {
 
 export interface CursorAuthClient {
 	status(): Promise<ParsedAuthStatus>;
-	login(): Promise<CommandResult>;
+	/** `signal` stops the wait for the browser login. */
+	login(options?: { signal?: AbortSignal }): Promise<CommandResult>;
 	logout(): Promise<CommandResult>;
 	ensureLoggedIn(): Promise<ParsedAuthStatus>;
 }
