@@ -6,6 +6,10 @@ type Environment = Record<string, string | undefined>;
 
 export type CursorPromptImage = SDKImage;
 
+/**
+ * A running `tool_call` has the subtype `started`, then `updated` when its arguments have
+ * changed, and at the end `completed`.
+ */
 export interface CursorStreamEvent {
 	type: string;
 	subtype?: string;
@@ -17,7 +21,7 @@ export interface RunPromptOptions {
 	/** All workspace roots, `workspace` first. Project rules and skills load from each. */
 	workspaceRoots?: string[];
 	prompt: string;
-	/** Added before `prompt` only when the runner starts a new backend chat. */
+	/** Added before `prompt` until a new backend chat has answered for the first time. */
 	newChatPromptPrefix?: string;
 	images?: CursorPromptImage[];
 	backendSessionId?: string;

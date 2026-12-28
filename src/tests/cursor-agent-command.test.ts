@@ -35,4 +35,11 @@ describe("getDefaultCursorAgentCommand", () => {
 
 		expect(getDefaultCursorAgentCommand()).toBe("agent");
 	});
+
+	it("ignores an empty override", () => {
+		process.env.CURSOR_ACP_AGENT_COMMAND = " ";
+		process.env.CURSOR_AGENT_COMMAND = "agent";
+
+		expect(getDefaultCursorAgentCommand()).toBe("agent");
+	});
 });

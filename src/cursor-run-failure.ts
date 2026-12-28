@@ -1,5 +1,5 @@
 import type { CursorStreamEvent } from "./cursor-runner.js";
-import { isObject } from "./utils.js";
+import { errorMessage, isObject } from "./utils.js";
 
 export type CursorFailureKind =
 	| "rate_limit"
@@ -58,6 +58,8 @@ const TRANSIENT_CODES = new Set([
 	"deadline_exceeded",
 	"timeout",
 	"network_error",
+	"connection_stalled",
+	"abort_err",
 ]);
 
 const CONVERSATION_TOO_LONG_CODES = new Set(["conversation_too_long"]);
@@ -113,18 +115,25 @@ export function failureFromResultEvent(event: CursorStreamEvent): CursorRunFailu
 	});
 }
 
-/** Reads `code`, `isRetryable`, and `requestId` from a thrown `CursorSdkError` or `ConnectError`. */
-export function failureFromThrown(error: unknown): CursorRunFailure {
-	const message = error instanceof Error ? error.message : String(error);
+/** Reads the structured fields of a thrown `CursorSdkError` or `ConnectError`. */
+export function sdkErrorDetails(error: unknown): {
+	code?: string;
+	requestId?: string;
+	retryable?: boolean;
+} {
 	if (!isObject(error)) {
-		return classifyCursorFailure({ message });
+		return {};
 	}
-	return classifyCursorFailure({
-		message,
-		code: typeof error.code === "string" ? error.code : undefined,
-		requestId: typeof error.requestId === "string" ? error.requestId : undefined,
-		retryable: typeof error.isRetryable === "boolean" ? error.isRetryable : undefined,
-	});
+	const { code, requestId, isRetryable } = error;
+	return {
+		...(typeof code === "string" ? { code } : {}),
+		...(typeof requestId === "string" ? { requestId } : {}),
+		...(typeof isRetryable === "boolean" ? { retryable: isRetryable } : {}),
+	};
+}
+
+export function failureFromThrown(error: unknown): CursorRunFailure {
+	return classifyCursorFailure({ message: errorMessage(error), ...sdkErrorDetails(error) });
 }
 
 /** A failed Cursor run, with whether any tool call ran before it failed. */

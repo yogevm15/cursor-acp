@@ -1,54 +1,11 @@
-import { spawn } from "node:child_process";
 import { Cursor } from "@cursor/sdk";
-import { getDefaultCursorAgentCommand } from "./cursor-agent-command.js";
 import { getCursorApiKey } from "./cursor-sdk-config.js";
-import { stripAnsi } from "./utils.js";
-
-type Environment = Record<string, string | undefined>;
+import { errorMessage, isObject, stripAnsi } from "./utils.js";
 
 export interface CommandResult {
 	code: number;
 	stdout: string;
 	stderr: string;
-}
-
-export interface CommandRunner {
-	run(args: string[], options?: { cwd?: string; env?: Environment }): Promise<CommandResult>;
-}
-
-export class AgentCommandRunner implements CommandRunner {
-	constructor(private readonly command: string = getDefaultCursorAgentCommand()) {}
-
-	async run(
-		args: string[],
-		options?: { cwd?: string; env?: Environment },
-	): Promise<CommandResult> {
-		return await new Promise<CommandResult>((resolve, reject) => {
-			const child = spawn(this.command, args, {
-				cwd: options?.cwd,
-				env: options?.env ?? process.env,
-				stdio: ["ignore", "pipe", "pipe"],
-			});
-
-			let stdout = "";
-			let stderr = "";
-
-			child.stdout.on("data", (chunk: Buffer) => {
-				stdout += chunk.toString("utf8");
-			});
-			child.stderr.on("data", (chunk: Buffer) => {
-				stderr += chunk.toString("utf8");
-			});
-			child.on("error", reject);
-			child.on("close", (code) => {
-				resolve({
-					code: code ?? 1,
-					stdout,
-					stderr,
-				});
-			});
-		});
-	}
 }
 
 export type ParsedAuthStatus =
@@ -57,36 +14,24 @@ export type ParsedAuthStatus =
 
 export function parseAuthStatus(output: string): ParsedAuthStatus {
 	const clean = stripAnsi(output);
-	const normalized = clean.replace(/\r/g, "\n");
-	const loggedInMatch = normalized.match(/Logged in as\s+([^\n]+)/i);
-	if (loggedInMatch) {
-		return {
-			loggedIn: true,
-			account: loggedInMatch[1].trim(),
-			raw: clean,
-		};
-	}
-
-	if (/Not logged in/i.test(normalized)) {
-		return {
-			loggedIn: false,
-			raw: clean,
-		};
-	}
-
-	// Conservative fallback: treat unknown status as not logged in.
-	return {
-		loggedIn: false,
-		raw: clean,
-	};
+	const account = /Logged in as\s+([^\r\n]+)/i.exec(clean)?.[1];
+	return account
+		? { loggedIn: true, account: account.trim(), raw: clean }
+		: { loggedIn: false, raw: clean };
 }
 
 export interface CursorAuthClient {
+	/** Rejects when the status cannot be read, for example without a network. */
 	status(): Promise<ParsedAuthStatus>;
 	/** `signal` stops the wait for the browser login. */
 	login(options?: { signal?: AbortSignal }): Promise<CommandResult>;
 	logout(): Promise<CommandResult>;
 	ensureLoggedIn(): Promise<ParsedAuthStatus>;
+}
+
+/** An outage or a rate limit says nothing about the key. */
+function isRejectedKey(error: unknown): boolean {
+	return isObject(error) && (error.status === 401 || error.status === 403);
 }
 
 export class CursorAuth implements CursorAuthClient {
@@ -101,10 +46,10 @@ export class CursorAuth implements CursorAuthClient {
 					raw: "Authenticated with CURSOR_API_KEY",
 				};
 			} catch (error) {
-				return {
-					loggedIn: false,
-					raw: error instanceof Error ? error.message : String(error),
-				};
+				if (!isRejectedKey(error)) {
+					throw error;
+				}
+				return { loggedIn: false, raw: errorMessage(error) };
 			}
 		}
 
@@ -114,8 +59,11 @@ export class CursorAuth implements CursorAuthClient {
 			: { loggedIn: false, raw: "Not logged in" };
 	}
 
-	async login(): Promise<CommandResult> {
-		const result = await Cursor.auth.login({ apiKeyName: "cursor-acp" });
+	async login(options?: { signal?: AbortSignal }): Promise<CommandResult> {
+		const result = await Cursor.auth.login({
+			apiKeyName: "cursor-acp",
+			signal: options?.signal,
+		});
 		return {
 			code: 0,
 			stdout: result.email ? `Logged in as ${result.email}` : "Cursor SDK login completed",
@@ -136,7 +84,8 @@ export class CursorAuth implements CursorAuthClient {
 
 	async ensureLoggedIn(): Promise<ParsedAuthStatus> {
 		const current = await this.status();
-		if (current.loggedIn) {
+		// A login cannot replace CURSOR_API_KEY, which has priority.
+		if (current.loggedIn || getCursorApiKey()) {
 			return current;
 		}
 

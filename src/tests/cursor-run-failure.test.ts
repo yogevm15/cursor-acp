@@ -19,6 +19,8 @@ describe("classifyCursorFailure", () => {
 			false,
 		],
 		[{ message: "[unavailable] transport closed" }, "transient", true],
+		[{ message: "Connection stalled", code: "connection_stalled" }, "transient", true],
+		[{ message: "Request aborted", code: "ABORT_ERR" }, "transient", true],
 		[{ message: "Something odd", retryable: true }, "transient", true],
 		[{ message: "Something odd" }, "unknown", false],
 	])("classifies %o as %s", (input, kind, retryable) => {

@@ -1,4 +1,4 @@
-import { describe, expect, it, beforeEach, afterEach } from "vitest";
+import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
 import { mkdtemp, rm, writeFile, chmod } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -33,7 +33,7 @@ afterEach(async () => {
 
 async function writeFakeAgentScript(name: string, scriptBody: string): Promise<string> {
 	const scriptPath = path.join(tempScriptDir!, name);
-	const script = `#!/usr/bin/env node\n${scriptBody}`;
+	const script = `#!${process.execPath}\n${scriptBody}`;
 	await writeFile(scriptPath, script, "utf8");
 	await chmod(scriptPath, 0o755);
 	return scriptPath;
@@ -225,9 +225,8 @@ setTimeout(() => {}, 10000);
 		const run = runner.startPrompt({
 			workspace: tempScriptDir!,
 			prompt: "hello",
+			onEvent: () => run.cancel(),
 		});
-
-		setTimeout(() => run.cancel(), 300);
 
 		await expect(run.completed).rejects.toThrow(/exited without result event/);
 	});
@@ -276,5 +275,89 @@ console.log("chat-abc-123");
 
 		const id = await runner.createChat();
 		expect(id).toBe("chat-abc-123");
+	});
+
+	it("kills a cancelled process that ignores SIGTERM", async () => {
+		const scriptPath = await writeFakeAgentScript(
+			"runner-stubborn.js",
+			`
+process.on("SIGTERM", () => {});
+process.stdout.write(JSON.stringify({ type: "agent_message", text: "start" }) + "\\n");
+setInterval(() => {}, 1000);
+`,
+		);
+		const runner = new CursorCliRunner(scriptPath, noopLogger);
+
+		const run = runner.startPrompt({
+			workspace: tempScriptDir!,
+			prompt: "hello",
+			onEvent: () => run.cancel(),
+		});
+
+		await expect(run.completed).rejects.toThrow(/exited without result event/);
+	});
+
+	it("keeps characters that are split between output chunks", async () => {
+		const scriptPath = await writeFakeAgentScript(
+			"runner-split.js",
+			`
+const line = Buffer.from(JSON.stringify({ type: "result", is_error: false, result: "日本" }) + "\\n");
+const split = line.indexOf(Buffer.from("日")) + 1;
+process.stdout.write(line.subarray(0, split));
+setTimeout(() => process.stdout.write(line.subarray(split)), 50);
+`,
+		);
+		const runner = new CursorCliRunner(scriptPath, noopLogger);
+
+		const result = await runner.startPrompt({ workspace: tempScriptDir!, prompt: "hello" })
+			.completed;
+
+		expect(result.resultEvent?.result).toBe("日本");
+	});
+
+	it("sends a prompt that starts with a dash as text and keeps it out of the log", async () => {
+		const scriptPath = await writeFakeAgentScript(
+			"runner-dash.js",
+			`
+const event = { type: "result", is_error: false, promptArgs: process.argv.slice(-2) };
+process.stdout.write(JSON.stringify(event) + "\\n");
+`,
+		);
+		const log = vi.fn();
+		const runner = new CursorCliRunner(scriptPath, { log, error() {} });
+
+		const result = await runner.startPrompt({
+			workspace: tempScriptDir!,
+			prompt: "--force secret",
+		}).completed;
+
+		expect(result.events).toMatchObject([{ promptArgs: ["--", "--force secret"] }]);
+		expect(JSON.stringify(log.mock.calls)).toContain("<prompt: 14 chars>");
+		expect(JSON.stringify(log.mock.calls)).not.toContain("secret");
+	});
+
+	it("does not take a warning on stderr for the session id", async () => {
+		const scriptPath = await writeFakeAgentScript(
+			"runner-create-chat-warning.js",
+			`
+console.log("chat-123");
+console.error("(node) DeprecationWarning: x");
+`,
+		);
+
+		await expect(new CursorCliRunner(scriptPath, noopLogger).createChat()).resolves.toBe(
+			"chat-123",
+		);
+	});
+
+	it("reports stderr when create-chat prints no session id", async () => {
+		const scriptPath = await writeFakeAgentScript(
+			"runner-create-chat-empty.js",
+			`console.error("no workspace");`,
+		);
+
+		await expect(new CursorCliRunner(scriptPath, noopLogger).createChat()).rejects.toThrow(
+			"Cursor create-chat returned empty session id. no workspace",
+		);
 	});
 });

@@ -72,4 +72,34 @@ describe("CursorAuth", () => {
 		expect(result.stdout).toContain("user@example.com");
 		expect(result.stdout).not.toContain("secret-key");
 	});
+
+	it("passes the abort signal to the browser login", async () => {
+		sdkMocks.login.mockResolvedValue({});
+		const { signal } = new AbortController();
+
+		await new CursorAuth().login({ signal });
+
+		expect(sdkMocks.login).toHaveBeenCalledWith({ apiKeyName: "cursor-acp", signal });
+	});
+
+	it.each([401, 403])("does not start a login when CURSOR_API_KEY gets a %i", async (status) => {
+		process.env.CURSOR_API_KEY = "bad-key";
+		sdkMocks.me.mockRejectedValue(Object.assign(new Error("Invalid key"), { status }));
+
+		await expect(new CursorAuth().ensureLoggedIn()).resolves.toEqual({
+			loggedIn: false,
+			raw: "Invalid key",
+		});
+		expect(sdkMocks.login).not.toHaveBeenCalled();
+	});
+
+	it("does not take an outage for a rejected CURSOR_API_KEY", async () => {
+		process.env.CURSOR_API_KEY = "good-key";
+		sdkMocks.me.mockRejectedValue(
+			Object.assign(new Error("Network request failed"), { status: 503 }),
+		);
+
+		await expect(new CursorAuth().ensureLoggedIn()).rejects.toThrow("Network request failed");
+		expect(sdkMocks.login).not.toHaveBeenCalled();
+	});
 });

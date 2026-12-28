@@ -5,20 +5,15 @@ import {
 	type AgentOptions,
 	type McpServerConfig,
 	type Run,
+	type RunResult,
 	type SDKAgent,
 	type SDKConnectionState,
 	type SDKMessage,
+	type SDKSummaryMessage,
 	type SendOptions,
 } from "@cursor/sdk";
 import { randomUUID } from "node:crypto";
-import { applyCursorCliAttributionEnvironment } from "./cursor-cli-config.js";
-import {
-	sdkMessageToCursorStreamEvent,
-	sdkRunResultToCursorResultEvent,
-	sdkUsageToCursorUsageEvent,
-} from "./cursor-sdk-event-adapter.js";
-import { getCursorApiKey } from "./cursor-sdk-config.js";
-import { buildLocalAgentOptions } from "./cursor-sdk-local-options.js";
+import { failureFromResultEvent, sdkErrorDetails } from "./cursor-run-failure.js";
 import type {
 	ChatCost,
 	CursorPromptRun,
@@ -30,8 +25,14 @@ import type {
 	SummarizeChatOptions,
 	SummarizeChatResult,
 } from "./cursor-runner.js";
+import { getCursorApiKey } from "./cursor-sdk-config.js";
+import {
+	sdkMessageToCursorStreamEvent,
+	sdkRunResultToCursorResultEvent,
+} from "./cursor-sdk-event-adapter.js";
 import { forkLocalAgent, type OpenLocalAgentStore } from "./cursor-sdk-fork.js";
-import { CursorTransportFailure } from "./cursor-transport-failure.js";
+import { buildLocalAgentOptions } from "./cursor-sdk-local-options.js";
+import { SdkRunOutput } from "./cursor-sdk-run.js";
 import { buildSdkModelSelection, ensureAutoModel } from "./model-id.js";
 import type { CursorModelDescriptor } from "./model-types.js";
 import { errorMessage, type Logger } from "./utils.js";
@@ -39,25 +40,43 @@ import { errorMessage, type Logger } from "./utils.js";
 const PENDING_AGENT_PREFIX = "pending-";
 const CANCELLATION_DRAIN_TIMEOUT_MS = 15_000;
 const MODEL_LIST_TTL_MS = 30_000;
-/** The SDK checks models against this JSON instead of the list it read when it started. */
+/** The SDK checks models against this JSON instead of the list that it keeps in memory. */
 const MODEL_CATALOG_ENV = "CURSOR_SDK_LOCAL_MODEL_CATALOG_JSON";
 const UNKNOWN_MODEL_ERROR = /Cannot use this model: (.+?)\. Available models:/;
 /** A run of an earlier process that ended without a final status, for example after a kill. */
 const STALE_ACTIVE_RUN_ERROR = /already has (?:an )?active run/i;
 
+/** Messages that show that the model has received the prompt. */
+const MODEL_OUTPUT_TYPES: ReadonlySet<SDKMessage["type"]> = new Set([
+	"assistant",
+	"thinking",
+	"tool_call",
+	"usage",
+]);
+
+const SUMMARIZE_CANCELLED = "Summarization was cancelled";
+
+interface SummaryProgress {
+	/** The last status that the stream gave. */
+	status?: SDKSummaryMessage["status"];
+	fallback: boolean;
+	/** Held back, because the text comes with the result and must be reported before it. */
+	completedEvent?: CursorStreamEvent;
+}
+
+/** What the runner needs to open the agent of a chat. */
+type AgentSettings = Omit<RunPromptOptions, "prompt">;
+
+/** An open SDK agent, stored under its `agentId`. */
 interface ManagedAgent {
 	agent: SDKAgent;
 	configKey: string;
 	cwd: string;
+	/** The `credentialsVersion` of the runner when the agent was opened. */
+	credentialsVersion: number;
+	/** Whether a prompt or a summarization uses the agent now. */
+	busy: boolean;
 	onConnectionStateChange?: (state: SDKConnectionState) => void;
-}
-
-interface PromptHooks {
-	isCancelled: () => boolean;
-	waitUntilCancelled: () => Promise<void>;
-	setCancelRun: (cancel: () => Promise<void>) => void;
-	/** Called with the run when it starts and with `undefined` when its stream has ended. */
-	setSteerableRun: (run: Run | undefined) => void;
 }
 
 type ModelCatalogItem = Awaited<ReturnType<typeof Cursor.models.list>>[number];
@@ -73,6 +92,8 @@ function modelCatalogForValidation(models: ModelCatalogItem[]): string {
 				? {
 						variants: model.variants.map((variant) => ({
 							params: variant.params,
+							// The SDK skips variants without a name.
+							displayName: variant.displayName,
 							...(variant.isMaxMode ? { isMaxMode: true } : {}),
 						})),
 					}
@@ -97,35 +118,22 @@ async function withModelCatalog<T>(catalog: string, operation: () => Promise<T>)
 	}
 }
 
-type OperationOutcome<T> =
-	| { cancelled: false; value: T }
-	| { cancelled: true; settled: false }
-	| { cancelled: true; settled: true; succeeded: false }
-	| { cancelled: true; settled: true; succeeded: true; value: T };
-
-function isPendingAgentId(agentId: string | undefined): agentId is string {
-	return typeof agentId === "string" && agentId.startsWith(PENDING_AGENT_PREFIX);
+/** Whether the ID stands for a chat that has no SDK agent yet. */
+export function isPendingAgentId(agentId: string | undefined): boolean {
+	return agentId?.startsWith(PENDING_AGENT_PREFIX) ?? false;
 }
 
 function isResumableAgentId(agentId: string | undefined): agentId is string {
-	return typeof agentId === "string" && agentId.length > 0 && !isPendingAgentId(agentId);
+	return Boolean(agentId) && !isPendingAgentId(agentId);
 }
 
-/** Reads the structured fields a thrown `CursorSdkError` carries. */
-function sdkErrorDetails(error: unknown): {
-	errorCode?: string;
-	requestId?: string;
-	retryable?: boolean;
-} {
-	if (typeof error !== "object" || error === null) {
-		return {};
+async function whenAborted(signal: AbortSignal): Promise<undefined> {
+	if (!signal.aborted) {
+		await new Promise((resolve) => {
+			signal.addEventListener("abort", resolve, { once: true });
+		});
 	}
-	const { code, requestId, isRetryable } = error as Record<string, unknown>;
-	return {
-		...(typeof code === "string" ? { errorCode: code } : {}),
-		...(typeof requestId === "string" ? { requestId } : {}),
-		...(typeof isRetryable === "boolean" ? { retryable: isRetryable } : {}),
-	};
+	return undefined;
 }
 
 function sdkMcpServers(
@@ -160,6 +168,10 @@ function sdkMcpServers(
 
 export class CursorSdkRunner implements CursorRunner {
 	private readonly agents = new Map<string, ManagedAgent>();
+	/** New agents whose model may not have received `newChatPromptPrefix` yet. */
+	private readonly agentsWithoutPrefix = new Set<string>();
+	/** Changes with a login or logout, because an SDK agent keeps the key it was opened with. */
+	private credentialsVersion = 0;
 	/** Set when the account cannot read usage cost, so later calls skip the request. */
 	private costUnavailable = false;
 	private modelList?: { models: Promise<CursorModelDescriptor[]>; listedAt: number };
@@ -193,6 +205,7 @@ export class CursorSdkRunner implements CursorRunner {
 			models.map((model) => ({
 				modelId: model.id,
 				name: model.displayName?.trim() || model.id,
+				...(model.aliases?.length ? { aliases: model.aliases } : {}),
 				...(model.parameters?.length
 					? {
 							parameters: model.parameters.map((parameter) => ({
@@ -224,6 +237,7 @@ export class CursorSdkRunner implements CursorRunner {
 
 	async deleteChat(backendSessionId: string, workspace: string): Promise<void> {
 		await this.closeChat(backendSessionId);
+		this.agentsWithoutPrefix.delete(backendSessionId);
 		if (!isResumableAgentId(backendSessionId)) {
 			return;
 		}
@@ -233,7 +247,7 @@ export class CursorSdkRunner implements CursorRunner {
 				...(this.apiKey ? { apiKey: this.apiKey } : {}),
 			});
 		} catch (error) {
-			if (sdkErrorDetails(error).errorCode === "agent_not_found") {
+			if (sdkErrorDetails(error).code === "agent_not_found") {
 				return;
 			}
 			throw error;
@@ -244,62 +258,87 @@ export class CursorSdkRunner implements CursorRunner {
 		if (!isResumableAgentId(options.backendSessionId)) {
 			throw new Error("No saved conversation to summarize yet.");
 		}
-		const runOptions: RunPromptOptions = {
-			workspace: options.workspace,
-			workspaceRoots: options.workspaceRoots,
-			backendSessionId: options.backendSessionId,
-			prompt: "",
-			modelId: options.modelId,
-			modelCatalog: options.modelCatalog,
-			thinkingLevel: options.thinkingLevel,
-			fastValue: options.fastValue,
-			contextValue: options.contextValue,
-			mcpServers: options.mcpServers,
-			reviewPolicy: options.reviewPolicy,
-		};
-		const cached = this.agents.get(options.backendSessionId);
-		const configKey = this.agentConfig(runOptions).key;
-		let agent: SDKAgent;
-		if (cached && cached.cwd === options.workspace && cached.configKey === configKey) {
-			agent = cached.agent;
-		} else {
-			if (cached) {
-				this.retireAgent(cached.agent);
-			}
-			const listenerRef: { current?: (state: SDKConnectionState) => void } = {};
-			agent = await this.withCurrentModelCatalog(
-				async () =>
-					await Agent.resume(
-						options.backendSessionId,
-						this.agentOptions(runOptions, listenerRef),
-					),
-			);
-			const managed: ManagedAgent = { agent, cwd: options.workspace, configKey };
-			listenerRef.current = (state) => managed.onConnectionStateChange?.(state);
-			this.agents.set(options.backendSessionId, managed);
+		const signal = options.signal ?? new AbortController().signal;
+		const managed = await Promise.race([
+			this.resumeAgent(options.backendSessionId, options, signal),
+			whenAborted(signal),
+		]);
+		if (!managed) {
+			throw new Error(SUMMARIZE_CANCELLED);
 		}
-		if (typeof agent.summarize !== "function") {
-			throw new Error("Conversation summarization is not supported by this SDK agent.");
+		const output = new SdkRunOutput(options.onEvent);
+		managed.busy = true;
+		try {
+			return await this.summarize(managed, output, signal);
+		} finally {
+			output.close();
+			this.releaseAgent(managed);
+		}
+	}
+
+	private async summarize(
+		managed: ManagedAgent,
+		output: SdkRunOutput,
+		signal: AbortSignal,
+	): Promise<SummarizeChatResult> {
+		const run = signal.aborted
+			? undefined
+			: await this.startedRun(managed.agent.summarize(), managed, signal);
+		if (!run) {
+			throw new Error(SUMMARIZE_CANCELLED);
 		}
 
-		const run = await agent.summarize();
-		let fallback = false;
-		for await (const message of run.stream()) {
-			if (message.type === "summary" && message.fallback) {
-				fallback = true;
-			}
-			for (const adapted of sdkMessageToCursorStreamEvent(message)) {
-				await options.onEvent?.(adapted);
-			}
+		let summary: SummaryProgress | undefined;
+		let finished: RunResult | undefined;
+		const stopListening = this.cancelOnAbort(run, signal);
+		try {
+			summary = (await this.settle(this.readSummary(run, output), managed, signal))?.value;
+			finished = summary && (await this.settle(run.wait(), managed, signal))?.value;
+		} catch (error) {
+			this.cancelRun(run);
+			throw error;
+		} finally {
+			stopListening();
 		}
-		const finished = await run.wait();
+
+		if (!summary || !finished || finished.status === "cancelled") {
+			throw new Error(SUMMARIZE_CANCELLED);
+		}
 		if (finished.status === "error") {
+			if (summary.completedEvent) {
+				await output.emit({ type: "summary", status: "error" });
+			}
 			throw new Error(finished.error?.message ?? finished.result ?? "Summarization failed");
+		}
+		if (summary.status === "error") {
+			throw new Error("Summarization failed; the conversation is unchanged");
+		}
+		if (finished.result && !summary.fallback) {
+			await output.emit({ type: "summary_text", text: finished.result });
+		}
+		if (summary.completedEvent) {
+			await output.emit(summary.completedEvent);
 		}
 		return {
 			...(finished.result ? { summary: finished.result } : {}),
-			...(fallback ? { fallback: true } : {}),
+			...(summary.fallback ? { fallback: true } : {}),
 		};
+	}
+
+	private async readSummary(run: Run, output: SdkRunOutput): Promise<SummaryProgress> {
+		const progress: SummaryProgress = { fallback: false };
+		for await (const message of run.stream()) {
+			if (message.type === "summary") {
+				progress.status = message.status;
+				progress.fallback ||= message.fallback === true;
+				if (message.status === "completed") {
+					[progress.completedEvent] = sdkMessageToCursorStreamEvent(message);
+					continue;
+				}
+			}
+			await output.handleMessage(message);
+		}
+		return progress;
 	}
 
 	async forkChat(options: ForkChatOptions): Promise<string | undefined> {
@@ -325,13 +364,13 @@ export class CursorSdkRunner implements CursorRunner {
 			);
 			return cost && { chargedCents: cost.chargedCents, rawCostCents: cost.rawCostCents };
 		} catch (error) {
-			const { errorCode } = sdkErrorDetails(error);
-			if (errorCode === "feature_unavailable") {
+			const { code } = sdkErrorDetails(error);
+			if (code === "feature_unavailable") {
 				this.costUnavailable = true;
 				this.logger.warn?.("[cursor-acp] Usage cost is not available for this account");
 				return undefined;
 			}
-			if (errorCode === "agent_not_found") {
+			if (code === "agent_not_found") {
 				return undefined;
 			}
 			throw error;
@@ -339,389 +378,280 @@ export class CursorSdkRunner implements CursorRunner {
 	}
 
 	startPrompt(options: RunPromptOptions): CursorPromptRun {
-		let cancelled = false;
-		let cancelRun: (() => Promise<void>) | undefined;
+		const cancellation = new AbortController();
+		const { signal } = cancellation;
 		let steerableRun: Run | undefined;
-		let runEnded = false;
-		let resolveRunReady!: () => void;
-		const runReady = new Promise<void>((resolve) => {
-			resolveRunReady = resolve;
+		let resolveSteeringKnown!: () => void;
+		/** Resolves when the run starts, or when the prompt ends or is cancelled before that. */
+		const steeringKnown = new Promise<void>((resolve) => {
+			resolveSteeringKnown = resolve;
 		});
-		let resolveCancelled: (() => void) | undefined;
-		const cancelledPromise = new Promise<void>((resolve) => {
-			resolveCancelled = resolve;
+		signal.addEventListener("abort", resolveSteeringKnown, { once: true });
+		const completed = this.executePrompt(options, signal, (run) => {
+			steerableRun = run;
+			resolveSteeringKnown();
 		});
-		const cancelActiveRun = () => {
-			const cancel = cancelRun;
-			cancelRun = undefined;
-			if (cancel) {
-				void cancel().catch((error: unknown) => {
-					this.logger.error?.("[cursor-acp] SDK cancellation failed", error);
-				});
-			}
-		};
-		const endRun = () => {
-			cancelRun = undefined;
-			steerableRun = undefined;
-			runEnded = true;
-			resolveRunReady();
-		};
-		const completed = this.executePrompt(options, {
-			isCancelled: () => cancelled,
-			waitUntilCancelled: () => cancelledPromise,
-			setCancelRun: (cancel) => {
-				cancelRun = cancel;
-				if (cancelled) {
-					cancelActiveRun();
-				}
-			},
-			setSteerableRun: (run) => {
-				if (!run) {
-					endRun();
-					return;
-				}
-				steerableRun = run;
-				resolveRunReady();
-			},
-		});
-		void completed.then(endRun, endRun);
 
 		return {
 			completed,
-			cancel: () => {
-				if (cancelled) {
-					return;
-				}
-				cancelled = true;
-				resolveCancelled?.();
-				cancelActiveRun();
-			},
+			cancel: () => cancellation.abort(),
 			steer: async (text) => {
-				if (!steerableRun && !runEnded) {
-					// Creating or resuming the SDK agent can take some seconds.
-					await Promise.race([runReady, cancelledPromise]);
-				}
-				const run = steerableRun;
-				if (cancelled || runEnded || !run?.steer) {
+				// Creating or resuming the SDK agent can take some seconds.
+				await steeringKnown;
+				if (signal.aborted || !steerableRun?.steer) {
 					return "revert_to_followup";
 				}
-				const outcome = await run.steer(text);
-				if (
-					outcome === "complete_delivered" ||
-					(typeof outcome === "object" && outcome.outcome === "queued")
-				) {
-					return "complete_delivered";
-				}
-				return "revert_to_followup";
+				const outcome = await steerableRun.steer(text);
+				return outcome === "revert_to_followup" ? outcome : "complete_delivered";
 			},
 		};
 	}
 
+	/** `setSteerableRun` gets the run when it starts, and `undefined` when its stream has ended. */
 	private async executePrompt(
 		options: RunPromptOptions,
-		hooks: PromptHooks,
+		signal: AbortSignal,
+		setSteerableRun: (run: Run | undefined) => void,
 	): Promise<RunPromptResult> {
-		const events: CursorStreamEvent[] = [];
-		let resultEvent: CursorStreamEvent | undefined;
-		let stderr = "";
-		let agent: SDKAgent | undefined;
-		let startedRun: Run | undefined;
-		const unfinishedToolCalls = new Map<string, Extract<SDKMessage, { type: "tool_call" }>>();
-		let assistantReply = new CursorTransportFailure();
-		let nextAssistantStartsSegment = true;
-		const emit = async (event: CursorStreamEvent) => {
-			events.push(event);
-			if (event.type === "result") {
-				resultEvent = event;
-			}
-			await options.onEvent?.(event);
-		};
-
+		const output = new SdkRunOutput(options.onEvent);
+		let managed: ManagedAgent | undefined;
+		let run: Run | undefined;
 		try {
-			const agentCompleted = this.resolveAgent(options);
-			const agentOutcome = await Promise.race([
-				agentCompleted.then((value) => ({ cancelled: false as const, value })),
-				hooks.waitUntilCancelled().then(() => ({ cancelled: true as const })),
+			const resolved = await Promise.race([
+				this.resolveAgent(options, signal),
+				whenAborted(signal),
 			]);
-			if (agentOutcome.cancelled) {
-				void agentCompleted
-					.then((late) => this.retireAgent(late.agent))
-					.catch(() => undefined);
-				resultEvent = sdkRunResultToCursorResultEvent({ status: "cancelled" });
-				await emit(resultEvent);
-				return { events, resultEvent, stderr, exitCode: 0 };
+			if (!resolved) {
+				return await this.finishCancelled(output);
 			}
-			agent = agentOutcome.value.agent;
-			const { missingAgentId, created } = agentOutcome.value;
-			await emit({
+			managed = resolved.managed;
+			this.useAgent(managed, output);
+			await output.emit({
 				type: "system",
 				subtype: "init",
-				session_id: agent.agentId,
-				...(missingAgentId ? { missing_session_id: missingAgentId } : {}),
+				session_id: managed.agent.agentId,
+				...(resolved.missingAgentId ? { missing_session_id: resolved.missingAgentId } : {}),
 			});
-			if (hooks.isCancelled()) {
-				resultEvent = sdkRunResultToCursorResultEvent({ status: "cancelled" });
-				await emit(resultEvent);
-				return { events, resultEvent, stderr, exitCode: 0 };
+			if (signal.aborted) {
+				return await this.finishCancelled(output);
 			}
 
-			const modelCallIds = new Set<string>();
-			let lastModelCallContextTokens: number | undefined;
-			const managedAgent = this.agents.get(agent.agentId);
-			if (managedAgent) {
-				managedAgent.onConnectionStateChange = (state) => {
-					void options.onEvent?.({ type: "connection_state", ...state });
-				};
+			run = await this.startedRun(this.sendPrompt(options, managed, output), managed, signal);
+			if (!run) {
+				return await this.finishCancelled(output);
 			}
-			const sendOptions: SendOptions = {
-				model: buildSdkModelSelection(
-					options.modelId ?? "auto",
-					options.modelCatalog,
-					options.thinkingLevel,
-					options.fastValue,
-					options.contextValue,
-				),
-				onDelta: async ({ update }) => {
-					if (update.type === "tool-call-started") {
-						modelCallIds.add(update.modelCallId);
-					} else if (update.type === "model-call-completed") {
-						const exactTokens = update.usage.inputTokens + update.usage.outputTokens;
-						lastModelCallContextTokens = exactTokens;
-						await options.onEvent?.({
-							type: "model_call_usage",
-							context_tokens: exactTokens,
-						});
-					} else if (update.type === "shell-tool-call-delta") {
-						await options.onEvent?.({
-							type: "shell_output_delta",
-							call_id: update.callId,
-							stream: update.stream,
-							content: update.content,
-						});
-					} else if (update.type === "tool-call-delta") {
-						await options.onEvent?.({
-							type: "subagent_delta",
-							call_id: update.callId,
-							task_update: update.taskUpdate,
-						});
-					} else if (update.type === "summary" && update.summary) {
-						await options.onEvent?.({
-							type: "summary_text",
-							text: update.summary,
-						});
-					}
-				},
-				...(options.modeId === "plan" ? { mode: "plan" as const } : {}),
-			};
-
-			this.logger.log?.(
-				"[cursor-acp] SDK prompt:",
-				agent.agentId,
-				options.workspace,
-				options.modelId ?? "auto",
-				options.modeId ?? "agent",
-				this.agentConfig(options).autoReview ? "auto-review" : "run-everything",
-			);
-
-			const prompt =
-				created && options.newChatPromptPrefix
-					? `${options.newChatPromptPrefix}\n\n${options.prompt}`
-					: options.prompt;
-			const message = options.images?.length
-				? { text: prompt, images: options.images }
-				: prompt;
-			const sendCompleted = this.send(agent, message, sendOptions);
-			const sendOutcome = await this.completeOperation(sendCompleted, hooks, agent);
-			if (sendOutcome.cancelled && (!sendOutcome.settled || !sendOutcome.succeeded)) {
-				void sendCompleted.then((run) => run.cancel()).catch(() => undefined);
-				resultEvent = sdkRunResultToCursorResultEvent({ status: "cancelled" });
-				await emit(resultEvent);
-				return { events, resultEvent, stderr, exitCode: 0 };
+			setSteerableRun(run);
+			const stopListening = this.cancelOnAbort(run, signal);
+			try {
+				await this.settle(this.readRun(run, managed, output), managed, signal);
+			} finally {
+				stopListening();
+				setSteerableRun(undefined);
 			}
-			const run = sendOutcome.value;
-			startedRun = run;
-			hooks.setCancelRun(() => run.cancel());
-			hooks.setSteerableRun(run);
-			const streamCompleted = (async () => {
-				for await (const message of run.stream()) {
-					let duplicateRunningToolCall = false;
-					if (message.type === "tool_call") {
-						nextAssistantStartsSegment = true;
-						if (message.status === "running") {
-							duplicateRunningToolCall = unfinishedToolCalls.has(message.call_id);
-							unfinishedToolCalls.set(message.call_id, message);
-						} else {
-							unfinishedToolCalls.delete(message.call_id);
-						}
-					} else if (message.type === "assistant") {
-						if (nextAssistantStartsSegment) {
-							assistantReply = new CursorTransportFailure();
-							nextAssistantStartsSegment = false;
-						}
-						for (const content of message.message.content) {
-							if (content.type === "text") {
-								assistantReply.push(content.text);
-							}
-						}
-					}
-					if (duplicateRunningToolCall) {
-						continue;
-					}
-					if (message.type === "usage") {
-						// Use exact final model-call context tokens when available, else estimate.
-						await emit(
-							sdkUsageToCursorUsageEvent(
-								message.usage,
-								modelCallIds.size + 1,
-								lastModelCallContextTokens,
-							),
-						);
-						modelCallIds.clear();
-						lastModelCallContextTokens = undefined;
-						continue;
-					}
-					for (const adapted of sdkMessageToCursorStreamEvent(message)) {
-						await emit(adapted);
-					}
-				}
-			})();
-
-			const streamOutcome = await this.completeOperation(streamCompleted, hooks, agent);
-			hooks.setSteerableRun(undefined);
-			if (streamOutcome.cancelled) {
-				resultEvent = sdkRunResultToCursorResultEvent({ status: "cancelled" });
-				await emit(resultEvent);
-				return { events, resultEvent, stderr, exitCode: 0 };
+			if (signal.aborted) {
+				return await this.finishCancelled(output);
 			}
 
-			if (hooks.isCancelled()) {
-				resultEvent = sdkRunResultToCursorResultEvent({ status: "cancelled" });
-			} else {
-				const waitCompleted = run.wait();
-				const waitOutcome = await this.completeOperation(waitCompleted, hooks, agent);
-				if (waitOutcome.cancelled) {
-					resultEvent = sdkRunResultToCursorResultEvent({ status: "cancelled" });
-					await emit(resultEvent);
-					return { events, resultEvent, stderr, exitCode: 0 };
-				}
-				const finished = waitOutcome.value;
-				if (finished.status === "finished") {
-					// Auto Review leaves a tool call that it stopped without a result.
-					const message = this.agentConfig(options).autoReview
-						? "Cursor Auto Review stopped this tool at the auto-approval boundary"
-						: "The tool call ended without a result";
-					for (const toolCall of unfinishedToolCalls.values()) {
-						for (const adapted of sdkMessageToCursorStreamEvent({
-							...toolCall,
-							status: "error",
-							result: { message },
-						})) {
-							await emit(adapted);
-						}
-					}
-				}
-				const transportFailure =
-					finished.status === "finished" ? assistantReply.failure : undefined;
-				if (transportFailure) {
-					stderr = transportFailure;
-					this.retireAgent(agent);
-					resultEvent = {
-						...sdkRunResultToCursorResultEvent({
-							status: "error",
-							errorText: transportFailure,
-							requestId: finished.requestId ?? run.requestId,
-						}),
-						subtype: "transport_error",
-					};
-				} else {
-					resultEvent = sdkRunResultToCursorResultEvent({
-						status: finished.status,
-						resultText: finished.result,
-						errorText: finished.error?.message ?? finished.result,
-						errorCode: finished.error?.code,
-						requestId: finished.requestId ?? run.requestId,
-					});
-					stderr =
-						finished.status === "error"
-							? (finished.error?.message ?? finished.result ?? "")
-							: "";
-				}
+			const finished = await this.settle(run.wait(), managed, signal);
+			if (!finished || signal.aborted) {
+				return await this.finishCancelled(output);
 			}
-			if (resultEvent.is_error === true) {
-				this.logRunFailure(options, agent.agentId, run.id, resultEvent);
-			}
-			await emit(resultEvent);
-			return {
-				events,
-				resultEvent,
-				stderr,
-				exitCode: resultEvent.is_error === true ? 1 : 0,
-			};
+			return await this.finishRun(options, managed, run, finished.value, output);
 		} catch (error) {
 			// The run goes on without a reader otherwise, for example when the client is gone.
-			void startedRun?.cancel().catch(() => undefined);
-			if (agent) {
-				this.retireAgent(agent);
+			if (run) {
+				this.cancelRun(run);
 			}
-			stderr = error instanceof Error ? error.message : String(error);
-			resultEvent = sdkRunResultToCursorResultEvent(
-				hooks.isCancelled()
-					? { status: "cancelled" }
-					: { status: "error", errorText: stderr, ...sdkErrorDetails(error) },
-			);
-			if (resultEvent.is_error === true) {
-				this.logRunFailure(options, agent?.agentId, startedRun?.id, resultEvent, error);
+			if (managed) {
+				this.retireAgent(managed);
 			}
-			try {
-				await emit(resultEvent);
-			} catch (emitError) {
-				this.logger.error("[cursor-acp] Unable to report the failed run", emitError);
+			if (signal.aborted) {
+				return await this.finishCancelled(output);
 			}
-			return { events, resultEvent, stderr, exitCode: hooks.isCancelled() ? 0 : 1 };
+			const { code, ...details } = sdkErrorDetails(error);
+			const resultEvent = sdkRunResultToCursorResultEvent({
+				status: "error",
+				errorText: errorMessage(error),
+				errorCode: code,
+				...details,
+			});
+			this.logRunFailure(options, managed?.agent.agentId, run?.id, resultEvent, error);
+			return await this.finish(output, resultEvent);
 		} finally {
-			if (agent) {
-				const managed = this.agents.get(agent.agentId);
-				if (managed) {
-					managed.onConnectionStateChange = undefined;
-				}
+			output.close();
+			setSteerableRun(undefined);
+			if (managed) {
+				this.releaseAgent(managed);
 			}
 		}
 	}
 
-	private async completeOperation<T>(
-		operation: Promise<T>,
-		hooks: PromptHooks,
-		agent: SDKAgent,
-	): Promise<OperationOutcome<T>> {
-		const first = await Promise.race([
-			operation.then((value) => ({ completed: true as const, value })),
-			hooks.waitUntilCancelled().then(() => ({ completed: false as const })),
-		]);
-		if (first.completed) {
-			return { cancelled: false, value: first.value };
+	private async sendPrompt(
+		options: RunPromptOptions,
+		{ agent }: ManagedAgent,
+		output: SdkRunOutput,
+	): Promise<Run> {
+		this.logger.log?.(
+			"[cursor-acp] SDK prompt:",
+			agent.agentId,
+			options.workspace,
+			options.modelId ?? "auto",
+			options.modeId ?? "agent",
+			this.agentConfig(options).autoReview ? "auto-review" : "run-everything",
+		);
+
+		const text =
+			options.newChatPromptPrefix && this.agentsWithoutPrefix.has(agent.agentId)
+				? `${options.newChatPromptPrefix}\n\n${options.prompt}`
+				: options.prompt;
+		// The SDK rejects the whole prompt when a local agent gets an image URL. The prompt
+		// text already has the link.
+		const images = options.images?.filter((image) => "data" in image);
+		return await this.send(agent, images?.length ? { text, images } : text, {
+			model: this.modelSelection(options),
+			// The conversation keeps its mode, so leaving plan mode must be explicit.
+			mode: options.modeId === "plan" ? "plan" : "agent",
+			onDelta: async ({ update }) => await output.handleDelta(update),
+		});
+	}
+
+	private async readRun(run: Run, managed: ManagedAgent, output: SdkRunOutput): Promise<void> {
+		for await (const message of run.stream()) {
+			if (output.closed) {
+				return;
+			}
+			if (MODEL_OUTPUT_TYPES.has(message.type)) {
+				this.agentsWithoutPrefix.delete(managed.agent.agentId);
+			}
+			await output.handleMessage(message);
+		}
+	}
+
+	private async finishRun(
+		options: RunPromptOptions,
+		managed: ManagedAgent,
+		run: Run,
+		finished: RunResult,
+		output: SdkRunOutput,
+	): Promise<RunPromptResult> {
+		const { agentId } = managed.agent;
+		const requestId = finished.requestId ?? run.requestId;
+		let transportFailure: string | undefined;
+		if (finished.status === "finished") {
+			this.agentsWithoutPrefix.delete(agentId);
+			// Auto Review leaves a tool call that it stopped without a result.
+			await output.closeOpenToolCalls(
+				this.agentConfig(options).autoReview
+					? "Cursor Auto Review stopped this tool at the auto-approval boundary"
+					: "The tool call ended without a result",
+			);
+			transportFailure = output.transportFailure;
+		}
+		const resultEvent = transportFailure
+			? {
+					...sdkRunResultToCursorResultEvent({
+						status: "error",
+						errorText: transportFailure,
+						requestId,
+					}),
+					subtype: "transport_error",
+				}
+			: sdkRunResultToCursorResultEvent({
+					status: finished.status,
+					resultText: finished.result,
+					errorText: finished.error?.message ?? finished.result,
+					errorCode: finished.error?.code,
+					requestId,
+				});
+		if (resultEvent.is_error === true) {
+			this.logRunFailure(options, agentId, run.id, resultEvent);
+			// An agent keeps the key it was opened with, so a later login does not reach it.
+			if (transportFailure || failureFromResultEvent(resultEvent).kind === "auth") {
+				this.retireAgent(managed);
+			}
+		}
+		return await this.finish(output, resultEvent);
+	}
+
+	private async finishCancelled(output: SdkRunOutput): Promise<RunPromptResult> {
+		return await this.finish(output, sdkRunResultToCursorResultEvent({ status: "cancelled" }));
+	}
+
+	/** Reports the result. The client may be gone, so a report that fails is only logged. */
+	private async finish(
+		output: SdkRunOutput,
+		resultEvent: CursorStreamEvent,
+	): Promise<RunPromptResult> {
+		try {
+			if (resultEvent.is_error === true) {
+				await output.closeOpenToolCalls("The run ended before this tool call finished");
+			}
+			await output.emit(resultEvent);
+		} catch (error) {
+			this.logger.error("[cursor-acp] Unable to report the result of the run", error);
+		}
+		return output.result(resultEvent);
+	}
+
+	/** Waits for a run to start. A run that starts after the cancellation timeout is cancelled. */
+	private async startedRun(
+		starting: Promise<Run>,
+		managed: ManagedAgent,
+		signal: AbortSignal,
+	): Promise<Run | undefined> {
+		const started = await this.settle(starting, managed, signal);
+		if (!started) {
+			void starting.then(
+				(run) => this.cancelRun(run),
+				() => undefined,
+			);
+		}
+		return started?.value;
+	}
+
+	/**
+	 * Waits for a step of a run. After a cancellation, the step has a limited time to end;
+	 * then the agent is unusable. Returns `undefined` when a cancelled step has no value.
+	 */
+	private async settle<T>(
+		step: Promise<T>,
+		managed: ManagedAgent,
+		signal: AbortSignal,
+	): Promise<{ value: T } | undefined> {
+		const outcome = step.then((value) => ({ value }));
+		const first = await Promise.race([outcome, whenAborted(signal)]);
+		if (first) {
+			return first;
 		}
 
-		let timeout: ReturnType<typeof setTimeout> | undefined;
-		const settled = await Promise.race([
-			operation.then(
-				(value) => ({ settled: true as const, succeeded: true as const, value }),
-				() => ({ settled: true as const, succeeded: false as const }),
-			),
-			new Promise<{ settled: false }>((resolve) => {
-				timeout = setTimeout(
-					() => resolve({ settled: false }),
-					this.cancellationDrainTimeoutMs,
-				);
-			}),
-		]);
-		if (timeout) {
-			clearTimeout(timeout);
+		let timer: NodeJS.Timeout | undefined;
+		const timeout = new Promise<"timeout">((resolve) => {
+			timer = setTimeout(resolve, this.cancellationDrainTimeoutMs, "timeout");
+		});
+		const drained = await Promise.race([outcome.catch(() => undefined), timeout]);
+		clearTimeout(timer);
+		if (drained === "timeout") {
+			this.retireAgent(managed);
+			return undefined;
 		}
-		if (!settled.settled) {
-			this.retireAgent(agent);
-			void operation.catch(() => undefined);
+		return drained;
+	}
+
+	/** Returns a function that ends the link between the signal and the run. */
+	private cancelOnAbort(run: Run, signal: AbortSignal): () => void {
+		const cancel = () => this.cancelRun(run);
+		if (signal.aborted) {
+			cancel();
+		} else {
+			signal.addEventListener("abort", cancel, { once: true });
 		}
-		return { cancelled: true, ...settled };
+		return () => signal.removeEventListener("abort", cancel);
+	}
+
+	private cancelRun(run: Run): void {
+		void run.cancel().catch((error: unknown) => {
+			this.logger.error("[cursor-acp] SDK cancellation failed", error);
+		});
 	}
 
 	/** Leaves the raw failure on stderr; the ACP client usually shows only a summary. */
@@ -779,9 +709,9 @@ export class CursorSdkRunner implements CursorRunner {
 	}
 
 	/**
-	 * The SDK checks the model against a model list that it gets once per process, so a
-	 * model that Cursor adds later fails until the adapter restarts. When the current list
-	 * has the model, the operation runs again with that list.
+	 * The SDK checks the model against a list that it keeps for about five minutes, so a
+	 * model that Cursor has just added fails at first. When the current list has the model,
+	 * the operation runs again with that list.
 	 */
 	private async withCurrentModelCatalog<T>(operation: () => Promise<T>): Promise<T> {
 		try {
@@ -812,39 +742,66 @@ export class CursorSdkRunner implements CursorRunner {
 	async closeChat(backendSessionId: string): Promise<void> {
 		const managed = this.agents.get(backendSessionId);
 		if (managed) {
-			this.retireAgent(managed.agent);
+			this.retireAgent(managed);
+		}
+	}
+
+	/** An agent that is in use now ends with its prompt; see `releaseAgent`. */
+	credentialsChanged(): void {
+		this.credentialsVersion += 1;
+		this.costUnavailable = false;
+		this.modelList = undefined;
+		for (const managed of this.agents.values()) {
+			if (!managed.busy) {
+				this.retireAgent(managed);
+			}
 		}
 	}
 
 	async dispose(): Promise<void> {
-		for (const agent of Array.from(this.agents.values(), (managed) => managed.agent)) {
-			this.retireAgent(agent);
+		for (const managed of this.agents.values()) {
+			this.retireAgent(managed);
 		}
-		if (typeof Agent.disposeLocalStores === "function") {
-			try {
-				await Agent.disposeLocalStores();
-			} catch (error) {
-				this.logger.warn?.("[cursor-acp] Failed to dispose SDK local stores", error);
-			}
+		try {
+			await Agent.disposeLocalStores();
+		} catch (error) {
+			this.logger.warn?.("[cursor-acp] Failed to dispose SDK local stores", error);
 		}
 	}
 
-	private retireAgent(agent: SDKAgent): void {
-		for (const [agentId, managed] of this.agents) {
-			if (managed.agent !== agent) {
-				continue;
-			}
-			this.agents.delete(agentId);
-			try {
-				agent.close();
-			} catch (error) {
-				this.logger.error?.("[cursor-acp] Failed to close unusable SDK agent", error);
-			}
-			return;
+	private useAgent(managed: ManagedAgent, output: SdkRunOutput): void {
+		managed.busy = true;
+		managed.onConnectionStateChange = (state) => {
+			output.send({ type: "connection_state", ...state }).catch((error: unknown) => {
+				this.logger.error("[cursor-acp] Unable to report the connection state", error);
+			});
+		};
+	}
+
+	private releaseAgent(managed: ManagedAgent): void {
+		managed.busy = false;
+		managed.onConnectionStateChange = undefined;
+		if (managed.credentialsVersion !== this.credentialsVersion) {
+			this.retireAgent(managed);
 		}
 	}
 
-	private agentConfig(options: RunPromptOptions) {
+	private retireAgent(managed: ManagedAgent): void {
+		if (this.agents.get(managed.agent.agentId) === managed) {
+			this.agents.delete(managed.agent.agentId);
+			this.closeAgent(managed.agent);
+		}
+	}
+
+	private closeAgent(agent: SDKAgent): void {
+		try {
+			agent.close();
+		} catch (error) {
+			this.logger.error("[cursor-acp] Failed to close the SDK agent", error);
+		}
+	}
+
+	private agentConfig(options: AgentSettings) {
 		// The SDK has no approval callback. Smart Auto fails closed; an ACP-approved retry
 		// deliberately resumes with Auto-review disabled for that one whole-turn retry.
 		const autoReview = options.reviewPolicy !== "run-everything";
@@ -863,34 +820,31 @@ export class CursorSdkRunner implements CursorRunner {
 		};
 	}
 
+	private modelSelection(options: AgentSettings) {
+		return buildSdkModelSelection(
+			options.modelId ?? "auto",
+			options.modelCatalog,
+			options.thinkingLevel,
+			options.fastValue,
+			options.contextValue,
+		);
+	}
+
 	private agentOptions(
-		options: RunPromptOptions,
-		connectionStateRef?: { current?: (state: SDKConnectionState) => void },
+		options: AgentSettings,
+		onConnectionStateChange: (state: SDKConnectionState) => void,
 	): AgentOptions {
-		applyCursorCliAttributionEnvironment(options.workspace);
 		const config = this.agentConfig(options);
 		return {
 			...(this.apiKey ? { apiKey: this.apiKey } : {}),
-			model: buildSdkModelSelection(
-				options.modelId ?? "auto",
-				options.modelCatalog,
-				options.thinkingLevel,
-				options.fastValue,
-				options.contextValue,
-			),
+			model: this.modelSelection(options),
 			local: {
 				...buildLocalAgentOptions(
 					options.workspace,
 					config.autoReview,
 					options.workspaceRoots,
 				),
-				...(connectionStateRef
-					? {
-							onConnectionStateChange: (state: SDKConnectionState) => {
-								connectionStateRef.current?.(state);
-							},
-						}
-					: {}),
+				onConnectionStateChange,
 			},
 			...(config.ask ? { tools: [] } : {}),
 			...(config.mcpServers ? { mcpServers: config.mcpServers } : {}),
@@ -898,65 +852,86 @@ export class CursorSdkRunner implements CursorRunner {
 	}
 
 	/**
-	 * `created` is true when a new SDK agent was made. `missingAgentId` is set when the
-	 * requested agent was not found and a new one was made.
+	 * Resumes the agent of the chat, or creates one. `missingAgentId` is set when the chat
+	 * had an agent that was not found.
 	 */
 	private async resolveAgent(
 		options: RunPromptOptions,
-	): Promise<{ agent: SDKAgent; created: boolean; missingAgentId?: string }> {
-		const backendSessionId = options.backendSessionId;
-		const configKey = this.agentConfig(options).key;
+		signal: AbortSignal,
+	): Promise<{ managed: ManagedAgent; missingAgentId?: string }> {
+		const { backendSessionId } = options;
 		let missingAgentId: string | undefined;
-		if (backendSessionId) {
-			const cached = this.agents.get(backendSessionId);
-			if (cached && cached.cwd === options.workspace && cached.configKey === configKey) {
-				return { agent: cached.agent, created: false };
-			}
-			if (cached) {
-				this.retireAgent(cached.agent);
-			}
-
-			if (isResumableAgentId(backendSessionId)) {
-				try {
-					const listenerRef: { current?: (state: SDKConnectionState) => void } = {};
-					const agent = await this.withCurrentModelCatalog(
-						async () =>
-							await Agent.resume(
-								backendSessionId,
-								this.agentOptions(options, listenerRef),
-							),
-					);
-					const managed: ManagedAgent = {
-						agent,
-						cwd: options.workspace,
-						configKey,
-					};
-					listenerRef.current = (state) => managed.onConnectionStateChange?.(state);
-					this.agents.set(backendSessionId, managed);
-					return { agent, created: false };
-				} catch (error) {
-					if (sdkErrorDetails(error).errorCode !== "agent_not_found") {
-						throw error;
-					}
-					this.logger.warn?.(
-						"[cursor-acp] Saved SDK agent not found; creating a new agent",
-						backendSessionId,
-					);
-					missingAgentId = backendSessionId;
+		if (isResumableAgentId(backendSessionId)) {
+			try {
+				return { managed: await this.resumeAgent(backendSessionId, options, signal) };
+			} catch (error) {
+				if (signal.aborted || sdkErrorDetails(error).code !== "agent_not_found") {
+					throw error;
 				}
+				this.logger.warn?.(
+					"[cursor-acp] Saved SDK agent not found; creating a new agent",
+					backendSessionId,
+				);
+				missingAgentId = backendSessionId;
 			}
 		}
 
-		const listenerRef: { current?: (state: SDKConnectionState) => void } = {};
-		const agent = await this.withCurrentModelCatalog(
-			async () => await Agent.create(this.agentOptions(options, listenerRef)),
+		const managed = await this.openAgent(options, signal, (agentOptions) =>
+			Agent.create(agentOptions),
 		);
-		if (backendSessionId) {
-			this.agents.delete(backendSessionId);
+		this.agentsWithoutPrefix.add(managed.agent.agentId);
+		return { managed, missingAgentId };
+	}
+
+	/** Returns the open agent of the chat, unless its options or credentials have changed. */
+	private async resumeAgent(
+		agentId: string,
+		options: AgentSettings,
+		signal: AbortSignal,
+	): Promise<ManagedAgent> {
+		const cached = this.agents.get(agentId);
+		if (cached) {
+			if (
+				cached.cwd === options.workspace &&
+				cached.configKey === this.agentConfig(options).key &&
+				cached.credentialsVersion === this.credentialsVersion
+			) {
+				return cached;
+			}
+			this.retireAgent(cached);
 		}
-		const managed: ManagedAgent = { agent, cwd: options.workspace, configKey };
-		listenerRef.current = (state) => managed.onConnectionStateChange?.(state);
+		return await this.openAgent(options, signal, (agentOptions) =>
+			Agent.resume(agentId, agentOptions),
+		);
+	}
+
+	/**
+	 * Opens an agent and keeps it for later prompts. After a cancellation, a newer prompt can
+	 * already have its own agent for the same chat, so a late agent is only closed.
+	 */
+	private async openAgent(
+		options: AgentSettings,
+		signal: AbortSignal,
+		open: (agentOptions: AgentOptions) => Promise<SDKAgent>,
+	): Promise<ManagedAgent> {
+		const { credentialsVersion } = this;
+		let managed: ManagedAgent | undefined;
+		const agentOptions = this.agentOptions(options, (state) =>
+			managed?.onConnectionStateChange?.(state),
+		);
+		const agent = await this.withCurrentModelCatalog(async () => await open(agentOptions));
+		if (signal.aborted) {
+			this.closeAgent(agent);
+			throw new Error("Cancelled while the Cursor agent was opened");
+		}
+		managed = {
+			agent,
+			cwd: options.workspace,
+			configKey: this.agentConfig(options).key,
+			credentialsVersion,
+			busy: false,
+		};
 		this.agents.set(agent.agentId, managed);
-		return { agent, created: true, ...(missingAgentId ? { missingAgentId } : {}) };
+		return managed;
 	}
 }

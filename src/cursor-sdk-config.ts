@@ -1,4 +1,5 @@
+import { readTrimmedEnv } from "./utils.js";
+
 export function getCursorApiKey(): string | undefined {
-	const apiKey = process.env.CURSOR_API_KEY?.trim();
-	return apiKey || undefined;
+	return readTrimmedEnv("CURSOR_API_KEY");
 }
