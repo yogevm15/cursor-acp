@@ -6,9 +6,9 @@ import type {
 	ModelVariantDescriptor,
 } from "./model-types.js";
 
-export const THINKING_PARAM_ID = "thinking";
-export const FAST_PARAM_ID = "fast";
-export const CONTEXT_PARAM_ID = "context";
+const THINKING_PARAM_ID = "thinking";
+const FAST_PARAM_ID = "fast";
+const CONTEXT_PARAM_ID = "context";
 
 /** The ACP controls for model parameters. The ids are also the ACP config option ids. */
 export const MODEL_PARAMETER_IDS = [FAST_PARAM_ID, THINKING_PARAM_ID, CONTEXT_PARAM_ID] as const;
@@ -228,9 +228,14 @@ export function resolveModelId(
 	return resolved;
 }
 
+/** False when the catalog has only Auto, because then the model listing failed. */
+export function hasListedModels(models: CursorModelDescriptor[]): boolean {
+	return models.some((model) => model.modelId !== AUTO_MODEL.modelId);
+}
+
 /**
  * True when the id selects a listed model, directly, by alias, or as a parameter or fast variant.
- * Every id passes when the catalog has only Auto, because then the model listing failed.
+ * Every id passes without listed models.
  */
 export function isKnownModelId(modelId: string, models: CursorModelDescriptor[]): boolean {
 	const resolved = resolveModelId(modelId, models);
@@ -238,7 +243,7 @@ export function isKnownModelId(modelId: string, models: CursorModelDescriptor[])
 		return false;
 	}
 	return (
-		models.every((model) => model.modelId === AUTO_MODEL.modelId) ||
+		!hasListedModels(models) ||
 		findParameterModelInCatalog(models, resolved) !== undefined ||
 		getModelParameter(FAST_PARAM_ID, models, resolved) !== undefined
 	);
@@ -302,7 +307,7 @@ export function withCliModelParameters(models: CursorModelDescriptor[]): CursorM
 	const infos = allVariantInfo(normalized);
 	return normalized.map((model, index) => {
 		const info = infos[index];
-		if (!info || model.modelId === "auto" || model.variants?.length) {
+		if (!info || model.modelId === "auto") {
 			return model;
 		}
 
@@ -382,27 +387,21 @@ export function mergeModelCatalogs(
 		return primary;
 	}
 
-	const byId = new Map<string, CursorModelDescriptor>();
-	for (const model of fallback) {
-		byId.set(normalizeModelId(model.modelId), model);
-	}
-	for (const model of primary) {
+	const missing = new Map(fallback.map((model) => [normalizeModelId(model.modelId), model]));
+	const merged = primary.map((model) => {
 		const modelId = normalizeModelId(model.modelId);
-		const previous = byId.get(modelId);
-		if (!previous) {
-			byId.set(modelId, model);
-			continue;
-		}
-
-		byId.set(modelId, {
-			...previous,
-			...model,
-			parameters: model.parameters?.length ? model.parameters : previous.parameters,
-			variants: model.variants?.length ? model.variants : previous.variants,
-		});
-	}
-
-	return [...byId.values()];
+		const previous = missing.get(modelId);
+		missing.delete(modelId);
+		return previous
+			? {
+					...previous,
+					...model,
+					parameters: model.parameters?.length ? model.parameters : previous.parameters,
+					variants: model.variants?.length ? model.variants : previous.variants,
+				}
+			: model;
+	});
+	return [...merged, ...missing.values()];
 }
 
 function modelGroupId(modelId: string): string {
@@ -576,7 +575,7 @@ export function getModelParameter(
 }
 
 /** The parameter value that the model id itself stands for. */
-function inferModelParameterValue(
+export function inferModelParameterValue(
 	id: ModelParameterId,
 	modelCatalog: CursorModelDescriptor[] | undefined,
 	modelId: string | undefined,
@@ -738,38 +737,3 @@ export function contextWindowTokens(contextValue: string | undefined): number | 
 		match[2]?.toLowerCase() === "m" ? 1_000_000 : match[2]?.toLowerCase() === "k" ? 1_000 : 1;
 	return Math.round(Number(match[1]) * multiplier);
 }
-
-// The functions below serve cursor-acp-agent.ts until it uses the MODEL_PARAMETER_IDS functions.
-
-type Catalog = CursorModelDescriptor[] | undefined;
-type Model = CursorModelDescriptor | undefined;
-
-const isValidValue = (id: ModelParameterId) => (model: Model, value: string | undefined) =>
-	hasParameterValue(getOwnParameter(id, model), value);
-const resolveDefault = (id: ModelParameterId) => (model: Model) =>
-	model && resolveModelParameterValue(id, [model], model.modelId);
-const getForModel = (id: ModelParameterId) => (catalog: Catalog, modelId: string | undefined) =>
-	getModelParameter(id, catalog, modelId);
-const inferValue = (id: ModelParameterId) => (catalog: Catalog, modelId: string | undefined) =>
-	inferModelParameterValue(id, catalog, modelId);
-const applyValue =
-	(id: ModelParameterId) => (catalog: Catalog, modelId: string | undefined, value: string) =>
-		applyModelParameter(id, catalog, modelId, value);
-
-export const isValidFastValue = isValidValue(FAST_PARAM_ID);
-export const isValidThinkingLevel = isValidValue(THINKING_PARAM_ID);
-export const isValidContextValue = isValidValue(CONTEXT_PARAM_ID);
-export const resolveDefaultFastValue = resolveDefault(FAST_PARAM_ID);
-export const resolveDefaultThinkingLevel = resolveDefault(THINKING_PARAM_ID);
-export const resolveDefaultContextValue = resolveDefault(CONTEXT_PARAM_ID);
-export const getFastParameterForModel = getForModel(FAST_PARAM_ID);
-export const getThinkingParameterForModel = getForModel(THINKING_PARAM_ID);
-export const getContextParameterForModel = getForModel(CONTEXT_PARAM_ID);
-export const inferFastValueFromModelId = inferValue(FAST_PARAM_ID);
-export const inferThinkingValueFromModelId = inferValue(THINKING_PARAM_ID);
-export const inferContextValueFromModelId = inferValue(CONTEXT_PARAM_ID);
-export const applyFastValue = applyValue(FAST_PARAM_ID);
-export const applyThinkingValue = applyValue(THINKING_PARAM_ID);
-export const applyContextValue = applyValue(CONTEXT_PARAM_ID);
-export const formatFastParameterOptionName = (value: string, displayName?: string) =>
-	modelParameterOptionName(FAST_PARAM_ID, { value, displayName });

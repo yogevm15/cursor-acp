@@ -44,11 +44,6 @@ import {
 } from "@agentclientprotocol/sdk/unstable";
 import { randomUUID } from "node:crypto";
 import packageJson from "../package.json" with { type: "json" };
-import {
-	ExtendedInitializeRequest,
-	looseSessionDefaults,
-	type LooseSessionDefaults,
-} from "./acp-request-extensions.js";
 import { AssistantReply, type ReplyText } from "./assistant-reply.js";
 import { CursorAuth, type CursorAuthClient, type ParsedAuthStatus } from "./auth.js";
 import type { CursorAcpClient } from "./cursor-acp-client.js";
@@ -83,32 +78,24 @@ import type {
 	LegacySetSessionModelResponse,
 } from "./legacy-session-models.js";
 import {
-	applyContextValue,
-	applyFastValue,
-	applyThinkingValue,
-	CONTEXT_PARAM_ID,
+	applyModelParameter,
 	contextWindowTokens,
-	FAST_PARAM_ID,
 	findParameterModelInCatalog,
-	formatFastParameterOptionName,
-	getContextParameterForModel,
-	getFastParameterForModel,
-	getThinkingParameterForModel,
-	inferContextValueFromModelId,
-	inferFastValueFromModelId,
-	inferThinkingValueFromModelId,
-	isValidContextValue,
-	isValidFastValue,
-	isValidThinkingLevel,
+	getModelParameter,
+	hasListedModels,
+	hasParameterValue,
+	inferModelParameterValue,
+	isBooleanParameter,
+	isKnownModelId,
 	mergeModelCatalogs,
+	MODEL_PARAMETER_IDS,
+	type ModelParameterId,
+	modelParameterOptionName,
+	modelParametersFromId,
 	modelRequiresMaxMode,
-	normalizeModelId,
 	parameterValueRequiresMaxMode,
-	resolveDefaultContextValue,
-	resolveDefaultFastValue,
-	resolveDefaultThinkingLevel,
 	resolveModelId,
-	THINKING_PARAM_ID,
+	resolveModelParameterValue,
 	withCliModelParameters,
 	withMaxModeLabel,
 } from "./model-id.js";
@@ -131,6 +118,7 @@ import { CustomSkill, loadCustomSkills, nestedWorkspaceSkillsPrompt } from "./sk
 import { adapterVersion } from "./version.js";
 import { resolveWorkspaceRoots } from "./workspace-roots.js";
 import { SubagentTracker } from "./subagents.js";
+import { extractSessionDefaults, type SessionSettings } from "./session-defaults.js";
 import {
 	availableModes,
 	DEFAULT_MODE_ID,
@@ -160,7 +148,6 @@ import {
 	replaySessionHistory,
 	sanitizeSessionTitle,
 	sessionFilePath,
-	type SessionMeta,
 } from "./session-storage.js";
 import { errorMessage, isObject, Logger, unreachable } from "./utils.js";
 import {
@@ -198,204 +185,36 @@ function appendDebugLog(label: string, value: unknown): void {
 	} catch {}
 }
 
-function pickNormalizedModeId(...candidates: unknown[]): SessionModeId | undefined {
-	for (const candidate of candidates) {
-		if (typeof candidate !== "string") {
-			continue;
-		}
-		const normalized = normalizeModeId(candidate.trim());
-		if (normalized) {
-			return normalized;
-		}
-	}
-	return undefined;
-}
-
-function pickNormalizedModelId(...candidates: unknown[]): string | undefined {
-	for (const candidate of candidates) {
-		if (typeof candidate !== "string") {
-			continue;
-		}
-		const trimmed = normalizeModelId(candidate);
-		if (trimmed.length > 0) {
-			return trimmed;
-		}
-	}
-	return undefined;
-}
-
-function modeCandidatesFrom(raw: LooseSessionDefaults): unknown[] {
-	return [
-		raw.modeId,
-		raw.mode_id,
-		raw.mode,
-		raw.defaultModeId,
-		raw.default_mode,
-		raw.defaultConfigOptions?.mode,
-		raw.default_config_options?.mode,
-		raw._meta?.modeId,
-		raw._meta?.mode_id,
-		raw._meta?.mode,
-		raw._meta?.defaultModeId,
-		raw._meta?.default_mode,
-		raw._meta?.defaultConfigOptions?.mode,
-		raw._meta?.default_config_options?.mode,
-		raw.cursor?.modeId,
-		raw.cursor?.mode_id,
-		raw.cursor?.mode,
-		raw.cursor?.defaultModeId,
-		raw.cursor?.default_mode,
-		raw.cursor?.defaultConfigOptions?.mode,
-		raw.cursor?.default_config_options?.mode,
-		raw._meta?.cursor?.modeId,
-		raw._meta?.cursor?.mode_id,
-		raw._meta?.cursor?.mode,
-		raw._meta?.cursor?.defaultModeId,
-		raw._meta?.cursor?.default_mode,
-		raw._meta?.cursor?.defaultConfigOptions?.mode,
-		raw._meta?.cursor?.default_config_options?.mode,
-	];
-}
-
-function modelCandidatesFrom(raw: LooseSessionDefaults): unknown[] {
-	return [
-		raw.modelId,
-		raw.model_id,
-		raw.model,
-		raw.defaultModelId,
-		raw.default_model,
-		raw.defaultConfigOptions?.model,
-		raw.default_config_options?.model,
-		raw._meta?.modelId,
-		raw._meta?.model_id,
-		raw._meta?.model,
-		raw._meta?.defaultModelId,
-		raw._meta?.default_model,
-		raw._meta?.defaultConfigOptions?.model,
-		raw._meta?.default_config_options?.model,
-		raw.cursor?.modelId,
-		raw.cursor?.model_id,
-		raw.cursor?.model,
-		raw.cursor?.defaultModelId,
-		raw.cursor?.default_model,
-		raw.cursor?.defaultConfigOptions?.model,
-		raw.cursor?.default_config_options?.model,
-		raw._meta?.cursor?.modelId,
-		raw._meta?.cursor?.model_id,
-		raw._meta?.cursor?.model,
-		raw._meta?.cursor?.defaultModelId,
-		raw._meta?.cursor?.default_model,
-		raw._meta?.cursor?.defaultConfigOptions?.model,
-		raw._meta?.cursor?.default_config_options?.model,
-	];
-}
-
-function pickParameterValue(...candidates: unknown[]): string | undefined {
-	for (const candidate of candidates) {
-		if (typeof candidate === "boolean") {
-			return String(candidate);
-		}
-		if (typeof candidate !== "string") {
-			continue;
-		}
-		const trimmed = candidate.trim();
-		if (trimmed.length > 0) {
-			return trimmed;
-		}
-	}
-	return undefined;
-}
-
-function thinkingCandidatesFrom(raw: LooseSessionDefaults): unknown[] {
-	return [
-		raw.thinkingLevel,
-		raw.thinking_level,
-		raw.thinking,
-		raw.defaultThinkingLevel,
-		raw.default_thinking_level,
-		raw.defaultThinking,
-		raw.default_thinking,
-		raw.defaultConfigOptions?.thinking,
-		raw.default_config_options?.thinking,
-		raw._meta?.thinkingLevel,
-		raw._meta?.thinking_level,
-		raw._meta?.thinking,
-		raw._meta?.defaultThinkingLevel,
-		raw._meta?.default_thinking_level,
-		raw._meta?.defaultThinking,
-		raw._meta?.default_thinking,
-		raw._meta?.defaultConfigOptions?.thinking,
-		raw._meta?.default_config_options?.thinking,
-		raw.cursor?.thinkingLevel,
-		raw.cursor?.thinking_level,
-		raw.cursor?.thinking,
-		raw.cursor?.defaultThinkingLevel,
-		raw.cursor?.default_thinking_level,
-		raw.cursor?.defaultThinking,
-		raw.cursor?.default_thinking,
-		raw.cursor?.defaultConfigOptions?.thinking,
-		raw.cursor?.default_config_options?.thinking,
-		raw._meta?.cursor?.thinkingLevel,
-		raw._meta?.cursor?.thinking_level,
-		raw._meta?.cursor?.thinking,
-		raw._meta?.cursor?.defaultThinkingLevel,
-		raw._meta?.cursor?.default_thinking_level,
-		raw._meta?.cursor?.defaultThinking,
-		raw._meta?.cursor?.default_thinking,
-		raw._meta?.cursor?.defaultConfigOptions?.thinking,
-		raw._meta?.cursor?.default_config_options?.thinking,
-	];
-}
-
-function fastCandidatesFrom(raw: LooseSessionDefaults): unknown[] {
-	return [
-		raw.fast,
-		raw.defaultFast,
-		raw.default_fast,
-		raw.defaultConfigOptions?.fast,
-		raw.default_config_options?.fast,
-		raw._meta?.fast,
-		raw._meta?.defaultFast,
-		raw._meta?.default_fast,
-		raw._meta?.defaultConfigOptions?.fast,
-		raw._meta?.default_config_options?.fast,
-		raw.cursor?.fast,
-		raw.cursor?.defaultFast,
-		raw.cursor?.default_fast,
-		raw.cursor?.defaultConfigOptions?.fast,
-		raw.cursor?.default_config_options?.fast,
-		raw._meta?.cursor?.fast,
-		raw._meta?.cursor?.defaultFast,
-		raw._meta?.cursor?.default_fast,
-		raw._meta?.cursor?.defaultConfigOptions?.fast,
-		raw._meta?.cursor?.default_config_options?.fast,
-	];
-}
-
-function contextCandidatesFrom(raw: LooseSessionDefaults): unknown[] {
-	return [
-		raw.context,
-		raw.defaultContext,
-		raw.default_context,
-		raw.defaultConfigOptions?.context,
-		raw.default_config_options?.context,
-		raw._meta?.context,
-		raw._meta?.defaultContext,
-		raw._meta?.default_context,
-		raw._meta?.defaultConfigOptions?.context,
-		raw._meta?.default_config_options?.context,
-		raw.cursor?.context,
-		raw.cursor?.defaultContext,
-		raw.cursor?.default_context,
-		raw.cursor?.defaultConfigOptions?.context,
-		raw.cursor?.default_config_options?.context,
-		raw._meta?.cursor?.context,
-		raw._meta?.cursor?.defaultContext,
-		raw._meta?.cursor?.default_context,
-		raw._meta?.cursor?.defaultConfigOptions?.context,
-		raw._meta?.cursor?.default_config_options?.context,
-	];
-}
+/** The config option of each model parameter, and the session fields with its values. */
+const MODEL_CONTROLS = {
+	fast: {
+		value: "fastValue",
+		configured: "configuredFastValue",
+		name: "Fast",
+		description: "Fast response variant for the selected model",
+		category: "model_config",
+		label: "fast mode",
+		unsupported: "Fast mode is not supported for the current model",
+	},
+	thinking: {
+		value: "thinkingLevel",
+		configured: "configuredThinkingLevel",
+		name: "Thinking",
+		description: "Thinking or reasoning level for the selected model",
+		category: "thought_level",
+		label: "thinking level",
+		unsupported: "Thinking level is not supported for the current model",
+	},
+	context: {
+		value: "contextValue",
+		configured: "configuredContextValue",
+		name: "Context",
+		description: "Maximum context window for the selected model",
+		category: "model_config",
+		label: "context window",
+		unsupported: "Context window selection is not supported for the current model",
+	},
+} as const satisfies Record<ModelParameterId, Record<string, string>>;
 
 /**
  * The ID of the assistant message after which JetBrains Air forks a session, from
@@ -524,12 +343,6 @@ interface PromptAttemptResult {
 	usage?: Usage;
 }
 
-/** The settings that a session keeps when it is saved, resumed, or forked. */
-type SessionSettings = Pick<
-	SessionMeta,
-	"modeId" | "modelId" | "thinkingLevel" | "fastValue" | "contextValue"
->;
-
 /** The settings to save or copy: what the user chose, or else what the model uses. */
 function sessionSettings(session: SessionState): SessionSettings {
 	return {
@@ -606,14 +419,52 @@ export interface SessionState {
 	activeCompactionId?: string;
 	/** Explicit title set via `session/set_title`. */
 	title?: string;
-	/** The model picker built from the runner's catalog, for older ACP clients. */
-	models?: LegacySessionModels;
 	customSlashCommands: CustomSlashCommand[];
 	customSkills: CustomSkill[];
 	configMutationPromise?: Promise<void>;
 	notificationsReady: boolean;
 	pendingNotifications: SessionNotification[];
-	modelCatalog?: CursorModelDescriptor[];
+	/** Holds only Auto until the models could be listed. */
+	modelCatalog: CursorModelDescriptor[];
+}
+
+function createSessionState(
+	base: Pick<SessionState, "sessionId" | "cwd" | "workspaceRoots">,
+	settings: SessionSettings,
+): SessionState {
+	return {
+		...base,
+		modeId: settings.modeId ?? DEFAULT_MODE_ID,
+		modelId: settings.modelId,
+		configuredModelId: settings.modelId,
+		configuredThinkingLevel: settings.thinkingLevel,
+		configuredFastValue: settings.fastValue,
+		configuredContextValue: settings.contextValue,
+		cancelGeneration: 0,
+		customSlashCommands: [],
+		customSkills: [],
+		notificationsReady: false,
+		pendingNotifications: [],
+		costChatIds: new Set(),
+		chatCosts: new Map(),
+		modelCatalog: withCliModelParameters([]),
+	};
+}
+
+/** The model picker for older ACP clients. */
+function legacySessionModels(session: SessionState): LegacySessionModels {
+	return {
+		availableModels: session.modelCatalog.map((model) => ({
+			modelId: model.modelId,
+			name: model.name,
+			description: modelHoverDescription(model),
+		})),
+		currentModelId: session.modelId ?? "auto",
+	};
+}
+
+function modelHoverDescription(model: CursorModelDescriptor): string {
+	return `${model.name} (id: ${model.modelId})`;
 }
 
 export interface CursorAcpAgentOptions {
@@ -630,11 +481,8 @@ export class CursorAcpAgent {
 	/** Without a prototype, because clients choose the keys. */
 	private readonly sessions = Object.create(null) as Record<string, SessionState>;
 	private clientCapabilities?: ClientCapabilities;
-	private defaultModeId?: SessionModeId;
-	private defaultModelId?: string;
-	private defaultThinkingLevel?: string;
-	private defaultFastValue?: string;
-	private defaultContextValue?: string;
+	/** From `initialize`, or else from the environment. */
+	private defaults: SessionSettings = {};
 
 	private readonly runner: CursorRunner;
 	private readonly auth: CursorAuthClient;
@@ -659,12 +507,14 @@ export class CursorAcpAgent {
 		this.clientCapabilities = request.clientCapabilities;
 		appendDebugLog("initialize.clientCapabilities", request.clientCapabilities ?? null);
 
-		const initDefaults = this.extractInitializeDefaults(request);
-		this.defaultModeId = initDefaults.modeId ?? getEnvDefaultMode();
-		this.defaultModelId = initDefaults.modelId ?? getEnvDefaultModel();
-		this.defaultThinkingLevel = initDefaults.thinkingLevel ?? getEnvDefaultThinking();
-		this.defaultFastValue = initDefaults.fastValue;
-		this.defaultContextValue = initDefaults.contextValue ?? getEnvDefaultContext();
+		const requested = extractSessionDefaults(request, request.clientCapabilities?._meta);
+		this.defaults = {
+			modeId: requested.modeId ?? getEnvDefaultMode(),
+			modelId: requested.modelId ?? getEnvDefaultModel(),
+			thinkingLevel: requested.thinkingLevel ?? getEnvDefaultThinking(),
+			fastValue: requested.fastValue,
+			contextValue: requested.contextValue ?? getEnvDefaultContext(),
+		};
 
 		const authMethod: NonNullable<InitializeResponse["authMethods"]>[number] = {
 			id: "cursor_login",
@@ -732,15 +582,7 @@ export class CursorAcpAgent {
 		const { session, response } = await this.createSession(
 			sessionId,
 			{ ...params, cwd: path.resolve(params.cwd) },
-			{
-				settings: {
-					modeId: this.extractRequestedInitialMode(params),
-					modelId: this.extractRequestedInitialModel(params),
-					thinkingLevel: this.extractRequestedInitialThinking(params),
-					fastValue: this.extractRequestedInitialFast(params),
-					contextValue: this.extractRequestedInitialContext(params),
-				},
-			},
+			{ settings: extractSessionDefaults(params) },
 		);
 		return await this.withDeferredSessionNotifications(session, async () => ({
 			sessionId,
@@ -1020,14 +862,14 @@ export class CursorAcpAgent {
 
 		this.loggedInUntil = 0;
 		const current = await this.auth.status();
-		if (current.loggedIn) {
-			return;
+		if (!current.loggedIn) {
+			const status = await this.auth.ensureLoggedIn();
+			if (!status.loggedIn) {
+				throw RequestError.authRequired();
+			}
+			this.credentialsChanged();
 		}
-		const status = await this.auth.ensureLoggedIn();
-		if (!status.loggedIn) {
-			throw RequestError.authRequired();
-		}
-		this.credentialsChanged();
+		void this.refreshModels();
 	}
 
 	/** Clears what still depends on the earlier login. */
@@ -1134,84 +976,56 @@ export class CursorAcpAgent {
 	}
 
 	async sessionOptions(params: SessionOptionsRequest): Promise<SessionOptionsResponse> {
-		let modeId: SessionModeId = this.defaultModeId ?? DEFAULT_MODE_ID;
-		let configuredModelId = this.defaultModelId;
-		let configuredThinkingLevel = this.defaultThinkingLevel;
-		let configuredFastValue = this.defaultFastValue;
-		let configuredContextValue = this.defaultContextValue;
-		let existingCatalog: CursorModelDescriptor[] | undefined;
-
-		if (params.sessionId) {
-			const active = this.sessions[params.sessionId];
-			if (active) {
-				modeId = active.modeId;
-				configuredModelId = active.configuredModelId ?? active.modelId;
-				configuredThinkingLevel = active.configuredThinkingLevel ?? active.thinkingLevel;
-				configuredFastValue = active.configuredFastValue ?? active.fastValue;
-				configuredContextValue = active.configuredContextValue ?? active.contextValue;
-				existingCatalog = active.modelCatalog;
-			} else {
-				const filePath = await findSessionFile(params.sessionId, params.cwd);
-				if (!filePath) {
-					throw RequestError.sessionNotFound(params.sessionId);
-				}
-				const meta = await readSessionMeta(filePath);
-				modeId = meta.modeId ?? modeId;
-				configuredModelId = meta.modelId ?? configuredModelId;
-				configuredThinkingLevel = meta.thinkingLevel ?? configuredThinkingLevel;
-				configuredFastValue = meta.fastValue ?? configuredFastValue;
-				configuredContextValue = meta.contextValue ?? configuredContextValue;
+		const active = params.sessionId ? this.sessions[params.sessionId] : undefined;
+		let settings: SessionSettings;
+		if (active) {
+			settings = sessionSettings(active);
+		} else if (params.sessionId) {
+			const filePath = await findSessionFile(params.sessionId, params.cwd);
+			if (!filePath) {
+				throw RequestError.sessionNotFound(params.sessionId);
 			}
+			settings = this.withDefaults(await readSessionMeta(filePath));
+		} else {
+			settings = this.withDefaults({});
 		}
 
+		const snapshot = createSessionState(
+			{
+				sessionId: params.sessionId ?? "options-snapshot",
+				cwd: params.cwd,
+				workspaceRoots: [params.cwd, ...(params.additionalDirectories ?? [])],
+			},
+			settings,
+		);
+		if (active) {
+			snapshot.modelCatalog = active.modelCatalog;
+		}
 		let listed: CursorModelDescriptor[] = [];
 		try {
 			listed = await this.runner.listModels();
 		} catch (error) {
 			this.logger.warn?.("[cursor-acp] Unable to list models for session/options", error);
 		}
+		this.updateSessionModels(snapshot, listed);
 
-		const modelCatalog = withCliModelParameters(mergeModelCatalogs(listed, existingCatalog));
-		const snapshot: SessionState = {
-			sessionId: params.sessionId ?? "options-snapshot",
-			cwd: params.cwd,
-			workspaceRoots: [params.cwd, ...(params.additionalDirectories ?? [])],
-			modeId,
-			modelId: resolveModelId(configuredModelId, modelCatalog) ?? configuredModelId,
-			configuredModelId: resolveModelId(configuredModelId, modelCatalog) ?? configuredModelId,
-			configuredThinkingLevel,
-			configuredFastValue,
-			configuredContextValue,
-			cancelGeneration: 0,
-			customSlashCommands: [],
-			customSkills: [],
-			notificationsReady: false,
-			pendingNotifications: [],
-			costChatIds: new Set(),
-			chatCosts: new Map(),
-			modelCatalog,
-		};
-
-		const hasSelectedModel =
-			typeof snapshot.modelId === "string" &&
-			modelCatalog.some((model) => model.modelId === snapshot.modelId);
-		if (!hasSelectedModel && !snapshot.configuredModelId) {
-			snapshot.modelId =
-				modelCatalog.find((model) => model.current)?.modelId ?? modelCatalog[0]?.modelId;
-		}
-		this.syncModelParameters(snapshot);
-
-		const models: LegacySessionModels = {
-			availableModels: modelCatalog.map((model) => ({
-				modelId: model.modelId,
-				name: model.name,
-				description: this.modelHoverDescription(model.modelId, model.name),
-			})),
-			currentModelId: snapshot.modelId ?? "auto",
-		};
 		return {
 			modes: availableModes(snapshot.modeId),
-			configOptions: this.buildConfigOptions(snapshot, models),
+			configOptions: this.buildConfigOptions(snapshot),
+		};
+	}
+
+	/** Values that the model ID names, as in `gpt-5.6[reasoning=high]`, win over the defaults. */
+	private withDefaults(settings: SessionSettings): SessionSettings {
+		const modelId = settings.modelId ?? this.defaults.modelId;
+		const named = modelParametersFromId(modelId ?? "");
+		return {
+			modeId: settings.modeId ?? this.defaults.modeId,
+			modelId,
+			thinkingLevel:
+				settings.thinkingLevel ?? named.thinkingLevel ?? this.defaults.thinkingLevel,
+			fastValue: settings.fastValue ?? named.fastValue ?? this.defaults.fastValue,
+			contextValue: settings.contextValue ?? this.defaults.contextValue,
 		};
 	}
 
@@ -1488,6 +1302,9 @@ export class CursorAcpAgent {
 				await this.requireLogin();
 				await this.recordUserText(session, message);
 				turn.startHistory();
+				if (!hasListedModels(session.modelCatalog)) {
+					await this.refreshModels(session);
+				}
 				({ stopReason, usage } = await this.runWithApproval(session, turn, cursorMessage));
 			}
 			for (
@@ -1573,21 +1390,23 @@ export class CursorAcpAgent {
 			session,
 			auth: this.auth,
 			signal: turn.signal,
-			listModels: async () => await this.runner.listModels(),
+			listModels: async () => await this.listModelsForCommand(session),
 			availableCommands: this.availableCommandsForSession(session),
 			onModeChanged: async (modeId) => {
 				await this.applySessionMode(session, modeId);
 				await this.emitModeUpdate(session);
 			},
 			onModelChanged: async (modelId) => {
-				session.modelId = modelId;
-				session.configuredModelId = modelId;
-				this.syncModelParameters(session);
-				await this.persistSessionMeta(session);
+				await this.selectModel(session, modelId);
 				await this.emitConfigOptions(session);
 				await this.emitUsageUpdate(session);
 			},
-			onLoginChanged: () => this.credentialsChanged(),
+			onLoginChanged: async (change) => {
+				this.credentialsChanged();
+				if (change === "login") {
+					await this.refreshModels(session);
+				}
+			},
 			onSummarize: this.runner.summarizeChat
 				? async () => await this.summarizeSession(session, turn)
 				: undefined,
@@ -1715,17 +1534,8 @@ export class CursorAcpAgent {
 	): Promise<LegacySetSessionModelResponse | void> {
 		const session = this.requireSession(params.sessionId);
 		return await this.withSessionConfigMutation(session, async () => {
-			if (isBusy(session)) {
-				throw RequestError.invalidParams(
-					undefined,
-					"Cannot change model during an active prompt",
-				);
-			}
-
-			session.modelId = normalizeModelId(params.modelId);
-			session.configuredModelId = session.modelId;
-			this.syncModelParameters(session);
-			await this.persistSessionMeta(session);
+			this.requireIdle(session, "model");
+			await this.selectModel(session, params.modelId);
 			return {};
 		});
 	}
@@ -1735,7 +1545,7 @@ export class CursorAcpAgent {
 	): Promise<SetSessionConfigOptionResponse> {
 		const session = this.requireSession(params.sessionId);
 		const value =
-			(params.configId === FAST_PARAM_ID || params.configId === THINKING_PARAM_ID) &&
+			(params.configId === "fast" || params.configId === "thinking") &&
 			typeof params.value === "boolean"
 				? String(params.value)
 				: params.value;
@@ -1867,129 +1677,76 @@ export class CursorAcpAgent {
 				throw RequestError.invalidParams(undefined, `Invalid mode: ${value}`);
 			}
 			await this.applySessionMode(session, modeId);
-			return { configOptions: this.buildConfigOptions(session) };
+		} else if (configId === "model") {
+			this.requireIdle(session, "model");
+			await this.selectModel(session, value);
+		} else {
+			const parameterId = MODEL_PARAMETER_IDS.find((id) => id === configId);
+			if (!parameterId) {
+				throw RequestError.invalidParams(undefined, `Unknown config option: ${configId}`);
+			}
+			await this.setModelParameter(session, parameterId, value);
 		}
+		return { configOptions: this.buildConfigOptions(session) };
+	}
 
-		if (configId === "model") {
-			if (isBusy(session)) {
-				throw RequestError.invalidParams(
-					undefined,
-					"Cannot change model during an active prompt",
-				);
-			}
-			session.modelId = normalizeModelId(value);
-			session.configuredModelId = session.modelId;
-			this.syncModelParameters(session);
-			await this.persistSessionMeta(session);
-			return { configOptions: this.buildConfigOptions(session) };
-		}
-
-		if (configId === FAST_PARAM_ID) {
-			if (isBusy(session)) {
-				throw RequestError.invalidParams(
-					undefined,
-					"Cannot change fast mode during an active prompt",
-				);
-			}
-			const fastParameter = getFastParameterForModel(session.modelCatalog, session.modelId);
-			if (!fastParameter) {
-				throw RequestError.invalidParams(
-					undefined,
-					"Fast mode is not supported for the current model",
-				);
-			}
-			if (!fastParameter.values.some((option) => option.value === value)) {
-				throw RequestError.invalidParams(undefined, `Invalid fast mode: ${value}`);
-			}
-			const nextModelId = applyFastValue(session.modelCatalog, session.modelId, value);
-			if (!nextModelId) {
-				throw RequestError.invalidParams(
-					undefined,
-					`No model variant for fast mode: ${value}`,
-				);
-			}
-			session.modelId = nextModelId;
-			session.configuredModelId = nextModelId;
-			session.fastValue = value;
-			session.configuredFastValue = value;
-			this.syncModelParameters(session);
-			await this.persistSessionMeta(session);
-			return { configOptions: this.buildConfigOptions(session) };
-		}
-
-		if (configId === THINKING_PARAM_ID) {
-			if (isBusy(session)) {
-				throw RequestError.invalidParams(
-					undefined,
-					"Cannot change thinking level during an active prompt",
-				);
-			}
-			const parameterModel = findParameterModelInCatalog(
-				session.modelCatalog,
-				session.modelId,
+	private requireIdle(session: SessionState, setting: string): void {
+		if (isBusy(session)) {
+			throw RequestError.invalidParams(
+				undefined,
+				`Cannot change ${setting} during an active prompt`,
 			);
-			if (!getThinkingParameterForModel(session.modelCatalog, session.modelId)) {
-				throw RequestError.invalidParams(
-					undefined,
-					"Thinking level is not supported for the current model",
-				);
-			}
-			if (!isValidThinkingLevel(parameterModel, value)) {
-				throw RequestError.invalidParams(undefined, `Invalid thinking level: ${value}`);
-			}
-			const nextModelId = applyThinkingValue(session.modelCatalog, session.modelId, value);
-			if (!nextModelId) {
-				throw RequestError.invalidParams(
-					undefined,
-					`No model variant for thinking level: ${value}`,
-				);
-			}
-			session.modelId = nextModelId;
-			session.configuredModelId = nextModelId;
-			session.thinkingLevel = value;
-			session.configuredThinkingLevel = value;
-			this.syncModelParameters(session);
-			await this.persistSessionMeta(session);
-			return { configOptions: this.buildConfigOptions(session) };
+		}
+	}
+
+	/**
+	 * Selects the model that the user picked. Parameter values that its ID stands for replace
+	 * earlier choices, because these would change the model again.
+	 */
+	private async selectModel(session: SessionState, requestedId: unknown): Promise<void> {
+		const { modelCatalog } = session;
+		if (typeof requestedId !== "string" || !isKnownModelId(requestedId, modelCatalog)) {
+			throw RequestError.invalidParams(undefined, `Invalid model: ${String(requestedId)}`);
 		}
 
-		if (configId === CONTEXT_PARAM_ID) {
-			if (isBusy(session)) {
-				throw RequestError.invalidParams(
-					undefined,
-					"Cannot change context window during an active prompt",
-				);
-			}
-			const parameterModel = findParameterModelInCatalog(
-				session.modelCatalog,
-				session.modelId,
-			);
-			if (!getContextParameterForModel(session.modelCatalog, session.modelId)) {
-				throw RequestError.invalidParams(
-					undefined,
-					"Context window selection is not supported for the current model",
-				);
-			}
-			if (!isValidContextValue(parameterModel, value)) {
-				throw RequestError.invalidParams(undefined, `Invalid context window: ${value}`);
-			}
-			const nextModelId = applyContextValue(session.modelCatalog, session.modelId, value);
-			if (!nextModelId) {
-				throw RequestError.invalidParams(
-					undefined,
-					`No model variant for context window: ${value}`,
-				);
-			}
-			session.modelId = nextModelId;
-			session.configuredModelId = nextModelId;
-			session.contextValue = value;
-			session.configuredContextValue = value;
-			this.syncModelParameters(session);
-			await this.persistSessionMeta(session);
-			return { configOptions: this.buildConfigOptions(session) };
+		const modelId = resolveModelId(requestedId, modelCatalog);
+		session.modelId = modelId;
+		session.configuredModelId = modelId;
+		const named: SessionSettings = modelParametersFromId(requestedId);
+		for (const id of MODEL_PARAMETER_IDS) {
+			const { value, configured } = MODEL_CONTROLS[id];
+			session[configured] =
+				named[value] ??
+				inferModelParameterValue(id, modelCatalog, modelId) ??
+				session[configured];
 		}
+		this.syncModelParameters(session);
+		await this.persistSessionMeta(session);
+	}
 
-		throw RequestError.invalidParams(undefined, `Unknown config option: ${configId}`);
+	private async setModelParameter(
+		session: SessionState,
+		id: ModelParameterId,
+		value: string,
+	): Promise<void> {
+		const { configured, label, unsupported } = MODEL_CONTROLS[id];
+		this.requireIdle(session, label);
+		const parameter = getModelParameter(id, session.modelCatalog, session.modelId);
+		if (!parameter) {
+			throw RequestError.invalidParams(undefined, unsupported);
+		}
+		if (!hasParameterValue(parameter, value)) {
+			throw RequestError.invalidParams(undefined, `Invalid ${label}: ${value}`);
+		}
+		const modelId = applyModelParameter(id, session.modelCatalog, session.modelId, value);
+		if (!modelId) {
+			throw RequestError.invalidParams(undefined, `No model variant for ${label}: ${value}`);
+		}
+		session.modelId = modelId;
+		session.configuredModelId = modelId;
+		session[configured] = value;
+		this.syncModelParameters(session);
+		await this.persistSessionMeta(session);
 	}
 
 	private async withSessionConfigMutation<T>(
@@ -2062,44 +1819,35 @@ export class CursorAcpAgent {
 		initial: InitialSessionState = {},
 	): Promise<{ session: SessionState; response: ExtendedResumeSessionResponse }> {
 		const { cwd, additionalDirectories, mcpServers, configOptions } = request;
-		const { settings, backendSessionId } = initial;
-		const configuredModelId = settings?.modelId ?? this.defaultModelId;
+		const { backendSessionId } = initial;
 		const session: SessionState = {
-			sessionId,
-			cwd,
-			workspaceRoots: await this.resolveSessionWorkspaceRoots(cwd, additionalDirectories),
+			...createSessionState(
+				{
+					sessionId,
+					cwd,
+					workspaceRoots: await this.resolveSessionWorkspaceRoots(
+						cwd,
+						additionalDirectories,
+					),
+				},
+				this.withDefaults(initial.settings ?? {}),
+			),
 			mcpServers,
-			modeId: settings?.modeId ?? this.defaultModeId ?? DEFAULT_MODE_ID,
-			modelId: configuredModelId,
-			configuredModelId,
-			configuredThinkingLevel: settings?.thinkingLevel ?? this.defaultThinkingLevel,
-			configuredFastValue: settings?.fastValue ?? this.defaultFastValue,
-			configuredContextValue: settings?.contextValue ?? this.defaultContextValue,
-			cancelGeneration: 0,
-			customSlashCommands: [],
-			customSkills: [],
-			notificationsReady: false,
-			pendingNotifications: [],
 			backendSessionId,
 			historyPromptPrefix: initial.historyPromptPrefix,
 			costChatIds: new Set([
 				...(initial.costChatIds ?? []),
 				...(backendSessionId ? [backendSessionId] : []),
 			]),
-			chatCosts: new Map(),
 			title: initial.title,
 		};
 
 		this.sessions[sessionId] = session;
 
 		await this.loadSessionSlashExtensions(session);
-		const models = await this.getAvailableModels(session);
-		session.models = models;
+		await this.loadSessionModels(session);
 		if (configOptions?.length) {
 			await this.applyInitialConfigOptions(session, configOptions);
-			if (session.modelId) {
-				models.currentModelId = session.modelId;
-			}
 		}
 		await this.emitOrQueueNotification(session, {
 			sessionId,
@@ -2112,9 +1860,9 @@ export class CursorAcpAgent {
 		return {
 			session,
 			response: {
-				models,
+				models: legacySessionModels(session),
 				modes: availableModes(session.modeId),
-				configOptions: this.buildConfigOptions(session, models),
+				configOptions: this.buildConfigOptions(session),
 			},
 		};
 	}
@@ -2231,59 +1979,6 @@ export class CursorAcpAgent {
 		}
 	}
 
-	private extractRequestedInitialMode(params: NewSessionRequest): SessionModeId | undefined {
-		return pickNormalizedModeId(...modeCandidatesFrom(looseSessionDefaults(params)));
-	}
-
-	private extractRequestedInitialModel(params: NewSessionRequest): string | undefined {
-		return pickNormalizedModelId(...modelCandidatesFrom(looseSessionDefaults(params)));
-	}
-
-	private extractRequestedInitialThinking(params: NewSessionRequest): string | undefined {
-		return pickParameterValue(...thinkingCandidatesFrom(looseSessionDefaults(params)));
-	}
-
-	private extractRequestedInitialFast(params: NewSessionRequest): string | undefined {
-		return pickParameterValue(...fastCandidatesFrom(looseSessionDefaults(params)));
-	}
-
-	private extractRequestedInitialContext(params: NewSessionRequest): string | undefined {
-		return pickParameterValue(...contextCandidatesFrom(looseSessionDefaults(params)));
-	}
-
-	private extractInitializeDefaults(request: InitializeRequest): {
-		modeId?: SessionModeId;
-		modelId?: string;
-		thinkingLevel?: string;
-		fastValue?: string;
-		contextValue?: string;
-	} {
-		const raw = request as ExtendedInitializeRequest;
-
-		return {
-			modeId: pickNormalizedModeId(
-				...modeCandidatesFrom(raw),
-				...modeCandidatesFrom(raw.clientCapabilities?._meta ?? {}),
-			),
-			modelId: pickNormalizedModelId(
-				...modelCandidatesFrom(raw),
-				...modelCandidatesFrom(raw.clientCapabilities?._meta ?? {}),
-			),
-			thinkingLevel: pickParameterValue(
-				...thinkingCandidatesFrom(raw),
-				...thinkingCandidatesFrom(raw.clientCapabilities?._meta ?? {}),
-			),
-			fastValue: pickParameterValue(
-				...fastCandidatesFrom(raw),
-				...fastCandidatesFrom(raw.clientCapabilities?._meta ?? {}),
-			),
-			contextValue: pickParameterValue(
-				...contextCandidatesFrom(raw),
-				...contextCandidatesFrom(raw.clientCapabilities?._meta ?? {}),
-			),
-		};
-	}
-
 	/** Sends the stored history now, also while other session updates wait for a response. */
 	private async replayStoredSessionHistory(
 		session: SessionState,
@@ -2315,7 +2010,7 @@ export class CursorAcpAgent {
 		}
 	}
 
-	private async getAvailableModels(session: SessionState) {
+	private async loadSessionModels(session: SessionState): Promise<void> {
 		let listed: CursorModelDescriptor[] = [];
 		try {
 			listed = await this.runner.listModels();
@@ -2328,43 +2023,60 @@ export class CursorAcpAgent {
 				errorMessage(error),
 			);
 		}
+		this.updateSessionModels(session, listed);
+	}
 
-		listed = withCliModelParameters(mergeModelCatalogs(listed, session.modelCatalog));
-		session.modelCatalog = listed;
-
-		const configuredModelId = resolveModelId(session.configuredModelId, listed);
+	/** Adds listed models to the session and applies the configured values to them. */
+	private updateSessionModels(session: SessionState, listed: CursorModelDescriptor[]): void {
+		const modelCatalog = withCliModelParameters(
+			mergeModelCatalogs(listed, session.modelCatalog),
+		);
+		session.modelCatalog = modelCatalog;
+		const configuredModelId = resolveModelId(session.configuredModelId, modelCatalog);
 		if (configuredModelId) {
 			session.configuredModelId = configuredModelId;
 			session.modelId = configuredModelId;
-		} else {
-			session.modelId = resolveModelId(session.modelId, listed);
+		} else if (!modelCatalog.some((model) => model.modelId === session.modelId)) {
+			session.modelId = (
+				modelCatalog.find((model) => model.current) ?? modelCatalog[0]
+			)?.modelId;
 		}
-
-		const availableModels = listed.map((model) => ({
-			modelId: model.modelId,
-			name: model.name,
-			description: this.modelHoverDescription(model.modelId, model.name),
-		}));
-
-		const hasSelectedModel =
-			typeof session.modelId === "string" &&
-			listed.some((model) => model.modelId === session.modelId);
-		if (!hasSelectedModel && !configuredModelId) {
-			session.modelId = listed.find((model) => model.current)?.modelId ?? listed[0]?.modelId;
-		}
-
 		this.syncModelParameters(session);
-
-		return {
-			availableModels,
-			currentModelId: session.modelId ?? "auto",
-		};
 	}
 
-	private buildConfigOptions(
-		session: SessionState,
-		models: LegacySessionModels | undefined = session.models,
-	): SessionConfigOption[] {
+	/**
+	 * Lists the models again, for example after a login, and tells the client. Sessions with a
+	 * running turn are left out, except the given one, whose turn waits for this.
+	 */
+	private async refreshModels(waiting?: SessionState): Promise<void> {
+		try {
+			const listed = await this.runner.listModels();
+			for (const session of Object.values(this.sessions)) {
+				if (session === waiting || !isBusy(session)) {
+					this.updateSessionModels(session, listed);
+					await this.emitConfigOptions(session);
+				}
+			}
+		} catch (error) {
+			this.logger.warn?.("[cursor-acp] Unable to refresh the models", error);
+		}
+	}
+
+	/** The models for `/model`. Without a connection, these are the ones already known. */
+	private async listModelsForCommand(session: SessionState): Promise<CursorModelDescriptor[]> {
+		try {
+			this.updateSessionModels(session, await this.runner.listModels());
+			await this.emitConfigOptions(session);
+		} catch (error) {
+			if (!hasListedModels(session.modelCatalog)) {
+				throw error;
+			}
+			this.logger.warn?.("[cursor-acp] Unable to list models for /model", error);
+		}
+		return session.modelCatalog;
+	}
+
+	private buildConfigOptions(session: SessionState): SessionConfigOption[] {
 		const modeState = availableModes(session.modeId);
 		const configOptions: SessionConfigOption[] = [
 			{
@@ -2380,244 +2092,111 @@ export class CursorAcpAgent {
 					description: mode.description,
 				})),
 			},
-		];
-
-		if (models) {
-			configOptions.push({
+			{
 				id: "model",
 				name: "Model",
 				description: "AI model to use",
 				category: "model",
 				type: "select",
-				currentValue: session.modelId ?? models.currentModelId,
-				options: models.availableModels.map((model) => ({
+				currentValue: session.modelId ?? "auto",
+				options: session.modelCatalog.map((model) => ({
 					value: model.modelId,
 					name: withMaxModeLabel(
 						model.name,
 						modelRequiresMaxMode(session.modelCatalog, model.modelId),
 					),
-					description: model.description ?? undefined,
+					description: modelHoverDescription(model),
 				})),
-			});
-			const requiresMaxMode = (parameterId: string, value: string) =>
-				parameterValueRequiresMaxMode(
-					session.modelCatalog,
-					session.modelId,
-					parameterId,
-					value,
-				);
-
-			const fastParameter = getFastParameterForModel(session.modelCatalog, session.modelId);
-			if (fastParameter && session.fastValue) {
-				const common = {
-					id: FAST_PARAM_ID,
-					name: fastParameter.displayName ?? "Fast",
-					description: "Fast response variant for the selected model",
-					category: "model_config",
-				} as const;
-				const booleanShaped =
-					fastParameter.values.length === 2 &&
-					fastParameter.values.some((value) => value.value === "true") &&
-					fastParameter.values.some((value) => value.value === "false");
-				if (
-					booleanShaped &&
-					this.clientCapabilities?.session?.configOptions?.boolean != null
-				) {
-					configOptions.push({
-						...common,
-						type: "boolean",
-						currentValue: session.fastValue === "true",
-					});
-				} else {
-					configOptions.push({
-						...common,
-						type: "select",
-						currentValue: session.fastValue,
-						options: fastParameter.values.map((value) => ({
-							value: value.value,
-							name: withMaxModeLabel(
-								formatFastParameterOptionName(value.value, value.displayName),
-								requiresMaxMode(FAST_PARAM_ID, value.value),
-							),
-						})),
-					});
-				}
-			}
-
-			const thinkingParameter = getThinkingParameterForModel(
-				session.modelCatalog,
-				session.modelId,
-			);
-			if (thinkingParameter && session.thinkingLevel) {
-				const common = {
-					id: THINKING_PARAM_ID,
-					name: thinkingParameter.displayName ?? "Thinking",
-					description: "Thinking or reasoning level for the selected model",
-					category: "thought_level",
-				} as const;
-				const booleanShaped =
-					thinkingParameter.values.length === 2 &&
-					thinkingParameter.values.some((value) => value.value === "true") &&
-					thinkingParameter.values.some((value) => value.value === "false");
-				if (
-					booleanShaped &&
-					this.clientCapabilities?.session?.configOptions?.boolean != null
-				) {
-					configOptions.push({
-						...common,
-						type: "boolean",
-						currentValue: session.thinkingLevel === "true",
-					});
-				} else {
-					configOptions.push({
-						...common,
-						type: "select",
-						currentValue: session.thinkingLevel,
-						options: thinkingParameter.values.map((value) => ({
-							value: value.value,
-							name: withMaxModeLabel(
-								value.displayName ?? value.value,
-								requiresMaxMode(thinkingParameter.id, value.value),
-							),
-						})),
-					});
-				}
-			}
-
-			const contextParameter = getContextParameterForModel(
-				session.modelCatalog,
-				session.modelId,
-			);
-			if (contextParameter && session.contextValue) {
-				configOptions.push({
-					id: CONTEXT_PARAM_ID,
-					name: contextParameter.displayName ?? "Context",
-					description: "Maximum context window for the selected model",
-					category: "model_config",
-					type: "select",
-					currentValue: session.contextValue,
-					options: contextParameter.values.map((value) => ({
-						value: value.value,
-						name: withMaxModeLabel(
-							value.displayName ?? value.value,
-							requiresMaxMode(CONTEXT_PARAM_ID, value.value),
-						),
-					})),
-				});
+			},
+		];
+		for (const id of MODEL_PARAMETER_IDS) {
+			const option = this.modelParameterConfigOption(session, id);
+			if (option) {
+				configOptions.push(option);
 			}
 		}
-
 		return configOptions;
 	}
 
+	private modelParameterConfigOption(
+		session: SessionState,
+		id: ModelParameterId,
+	): SessionConfigOption | undefined {
+		const { modelCatalog, modelId } = session;
+		const control = MODEL_CONTROLS[id];
+		const parameter = getModelParameter(id, modelCatalog, modelId);
+		const currentValue = session[control.value];
+		if (!parameter || !currentValue) {
+			return undefined;
+		}
+
+		const common = {
+			id,
+			name: parameter.displayName ?? control.name,
+			description: control.description,
+			category: control.category,
+		};
+		if (
+			isBooleanParameter(parameter) &&
+			this.clientCapabilities?.session?.configOptions?.boolean != null
+		) {
+			return { ...common, type: "boolean", currentValue: currentValue === "true" };
+		}
+		return {
+			...common,
+			type: "select",
+			currentValue,
+			options: parameter.values.map((option) => ({
+				value: option.value,
+				name: withMaxModeLabel(
+					modelParameterOptionName(id, option),
+					parameterValueRequiresMaxMode(
+						modelCatalog,
+						modelId,
+						parameter.id,
+						option.value,
+					),
+				),
+			})),
+		};
+	}
+
+	/** Applies the configured parameter values to the model, which can select another model ID. */
 	private syncModelParameters(session: SessionState): void {
-		this.syncFastValueForModel(session);
+		// Replaces a fast value that the model does not offer, before it is applied.
+		this.syncModelParameter(session, "fast");
 
 		let nextModelId = session.modelId;
-		if (session.configuredContextValue) {
-			nextModelId =
-				applyContextValue(
-					session.modelCatalog,
-					nextModelId,
-					session.configuredContextValue,
-				) ?? nextModelId;
-		}
-		if (session.configuredFastValue) {
-			nextModelId =
-				applyFastValue(session.modelCatalog, nextModelId, session.configuredFastValue) ??
-				nextModelId;
-		}
-		if (session.configuredThinkingLevel) {
-			nextModelId =
-				applyThinkingValue(
-					session.modelCatalog,
-					nextModelId,
-					session.configuredThinkingLevel,
-				) ?? nextModelId;
+		for (const id of ["context", "fast", "thinking"] as const) {
+			const configured = session[MODEL_CONTROLS[id].configured];
+			if (configured) {
+				nextModelId =
+					applyModelParameter(id, session.modelCatalog, nextModelId, configured) ??
+					nextModelId;
+			}
 		}
 		if (nextModelId && nextModelId !== session.modelId) {
 			session.modelId = nextModelId;
 			session.configuredModelId = nextModelId;
 		}
-		this.syncFastValueForModel(session);
-		this.syncThinkingLevelForModel(session);
-		this.syncContextValueForModel(session);
-	}
-
-	private syncContextValueForModel(session: SessionState): void {
-		const parameterModel = findParameterModelInCatalog(session.modelCatalog, session.modelId);
-		if (!getContextParameterForModel(session.modelCatalog, session.modelId)) {
-			session.contextValue = undefined;
-			return;
-		}
-
-		const inferred = inferContextValueFromModelId(session.modelCatalog, session.modelId);
-		const resolved = isValidContextValue(parameterModel, session.configuredContextValue)
-			? session.configuredContextValue
-			: ((inferred && isValidContextValue(parameterModel, inferred) ? inferred : undefined) ??
-				resolveDefaultContextValue(parameterModel));
-		session.contextValue = resolved;
-		if (
-			session.configuredContextValue &&
-			!isValidContextValue(parameterModel, session.configuredContextValue)
-		) {
-			session.configuredContextValue = resolved;
+		for (const id of MODEL_PARAMETER_IDS) {
+			this.syncModelParameter(session, id);
 		}
 	}
 
-	private syncThinkingLevelForModel(session: SessionState): void {
-		const parameterModel = findParameterModelInCatalog(session.modelCatalog, session.modelId);
-		const thinkingParameter = getThinkingParameterForModel(
+	/** Sets the value in effect. A configured value that the model does not offer is replaced. */
+	private syncModelParameter(session: SessionState, id: ModelParameterId): void {
+		const { value, configured } = MODEL_CONTROLS[id];
+		const resolved = resolveModelParameterValue(
+			id,
 			session.modelCatalog,
 			session.modelId,
+			session[configured],
 		);
-		if (!thinkingParameter) {
-			session.thinkingLevel = undefined;
-			return;
+		session[value] = resolved;
+		if (resolved !== undefined && session[configured]) {
+			session[configured] = resolved;
 		}
-
-		const inferred = inferThinkingValueFromModelId(session.modelCatalog, session.modelId);
-		const resolved = isValidThinkingLevel(parameterModel, session.configuredThinkingLevel)
-			? session.configuredThinkingLevel
-			: ((inferred && isValidThinkingLevel(parameterModel, inferred)
-					? inferred
-					: undefined) ?? resolveDefaultThinkingLevel(parameterModel));
-		session.thinkingLevel = resolved;
-		if (
-			session.configuredThinkingLevel &&
-			!isValidThinkingLevel(parameterModel, session.configuredThinkingLevel)
-		) {
-			session.configuredThinkingLevel = resolved;
-		}
-	}
-
-	private syncFastValueForModel(session: SessionState): void {
-		const parameterModel = findParameterModelInCatalog(session.modelCatalog, session.modelId);
-		const fastParameter = getFastParameterForModel(session.modelCatalog, session.modelId);
-		if (!fastParameter) {
-			session.fastValue = undefined;
-			return;
-		}
-
-		const inferred = inferFastValueFromModelId(session.modelCatalog, session.modelId);
-		const resolved =
-			parameterModel && isValidFastValue(parameterModel, session.configuredFastValue)
-				? session.configuredFastValue
-				: ((inferred && fastParameter.values.some((value) => value.value === inferred)
-						? inferred
-						: undefined) ?? resolveDefaultFastValue(parameterModel));
-		session.fastValue = resolved;
-		if (
-			session.configuredFastValue &&
-			parameterModel &&
-			!isValidFastValue(parameterModel, session.configuredFastValue)
-		) {
-			session.configuredFastValue = resolved;
-		}
-	}
-
-	private modelHoverDescription(modelId: string, baseDescription: string): string {
-		return `${baseDescription} (id: ${modelId})`;
 	}
 
 	private async summarizeSession(session: SessionState, turn: PromptTurn): Promise<string> {

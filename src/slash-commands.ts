@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { CursorAuthClient } from "./auth.js";
 import { collectFiles, firstHeading, parseFrontmatter } from "./markdown-files.js";
-import { resolveModelId } from "./model-id.js";
+import { isKnownModelId, resolveModelId } from "./model-id.js";
 import type { CursorModelDescriptor } from "./model-types.js";
 import {
 	ADVERTISED_MODE_IDS,
@@ -35,11 +35,12 @@ export interface SlashCommandContext {
 	listModels: () => Promise<CursorModelDescriptor[]>;
 	availableCommands?: AvailableCommand[];
 	onModeChanged?: (modeId: SessionModeId) => Promise<void>;
+	/** Gets the ID as the user typed it, which can name parameter values. */
 	onModelChanged?: (modelId: string) => Promise<void>;
 	/** Cancels the wait for the browser in `/login`. */
 	signal?: AbortSignal;
 	/** Called after `/login` or `/logout`. */
-	onLoginChanged?: () => void;
+	onLoginChanged?: (change: "login" | "logout") => void | Promise<void>;
 	/** Called by `/summarize` (or `/compact`) to compact conversation context. */
 	onSummarize?: () => Promise<string>;
 }
@@ -280,7 +281,7 @@ async function login({ auth, signal, onLoginChanged }: SlashCommandContext): Pro
 			return `Already logged in as ${before.account}`;
 		}
 		await (signal ? auth.login({ signal }) : auth.login());
-		onLoginChanged?.();
+		await onLoginChanged?.("login");
 		const after = await auth.status();
 		return after.loggedIn
 			? `Logged in as ${after.account}`
@@ -322,7 +323,7 @@ export async function handleSlashCommand(
 
 		case "logout": {
 			const { stderr } = await context.auth.logout();
-			context.onLoginChanged?.();
+			await context.onLoginChanged?.("logout");
 			return reply(["Logged out", stderr.trim()].filter(Boolean).join("\n"));
 		}
 
@@ -337,13 +338,12 @@ export async function handleSlashCommand(
 				return reply(`Current model: ${current}\n${available}`);
 			}
 
-			const modelId = resolveModelId(target, models);
-			if (!modelId || !models.some((model) => model.modelId === modelId)) {
+			if (!isKnownModelId(target, models)) {
 				return reply(`Unknown model: ${target}. ${available}`);
 			}
-			context.session.modelId = modelId;
-			await context.onModelChanged?.(modelId);
-			return reply(`Model set to ${modelId}`);
+			context.session.modelId = resolveModelId(target, models);
+			await context.onModelChanged?.(target);
+			return reply(`Model set to ${context.session.modelId}`);
 		}
 
 		case "mode": {

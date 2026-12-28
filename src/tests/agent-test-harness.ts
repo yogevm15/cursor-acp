@@ -27,7 +27,7 @@ import {
 	type TestCliRunner,
 } from "./test-support.js";
 
-type OptionalRunnerMethods = Partial<Omit<CursorRunner, "listModels" | "startPrompt">>;
+type OptionalRunnerMethods = Partial<Omit<CursorRunner, "startPrompt">>;
 
 /** Gives each test of the file its own session directory. */
 export function useTempConfigDir(): void {
@@ -115,6 +115,8 @@ export function createAgentTestHarness(
 		promptText: string;
 		backendSessionId?: string;
 		reviewPolicy?: RunPromptOptions["reviewPolicy"];
+		modelId?: string;
+		modelCatalog?: CursorModelDescriptor[];
 		thinkingLevel?: string;
 		fastValue?: string;
 		contextValue?: string;
@@ -124,7 +126,6 @@ export function createAgentTestHarness(
 		async createChat() {
 			return "legacy-chat-1";
 		},
-		...runnerMethods,
 		async listModels() {
 			return (
 				models ?? [
@@ -136,11 +137,14 @@ export function createAgentTestHarness(
 				]
 			);
 		},
+		...runnerMethods,
 		startPrompt(options: RunPromptOptions) {
 			legacyPromptCalls.push({
 				promptText: options.prompt,
 				backendSessionId: options.backendSessionId,
 				reviewPolicy: options.reviewPolicy,
+				modelId: options.modelId,
+				modelCatalog: options.modelCatalog,
 				thinkingLevel: options.thinkingLevel,
 				fastValue: options.fastValue,
 				contextValue: options.contextValue,

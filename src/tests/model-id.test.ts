@@ -124,6 +124,29 @@ describe("model id normalization", () => {
 		).toMatchObject({ id: "fast" });
 	});
 
+	it("derives the parameters again when a later listing has more variants", () => {
+		const models = (...ids: string[]) => ids.map((modelId) => ({ modelId, name: modelId }));
+		const earlier = withCliModelParameters(models("gpt-5.5-medium", "gpt-5.5-medium-fast"));
+		const merged = mergeModelCatalogs(
+			models("gpt-5.5-high", "gpt-5.5-medium", "auto"),
+			earlier,
+		);
+
+		expect(merged.map((model) => model.modelId)).toEqual([
+			"gpt-5.5-high",
+			"gpt-5.5-medium",
+			"auto",
+			"gpt-5.5-medium-fast",
+		]);
+		expect(
+			getModelParameter(
+				"thinking",
+				withCliModelParameters(merged),
+				"gpt-5.5-medium",
+			)?.values.map((option) => option.value),
+		).toEqual(["medium", "high"]);
+	});
+
 	it("builds the SDK parameterized model selection used by Zed controls", () => {
 		const catalog = [
 			{
