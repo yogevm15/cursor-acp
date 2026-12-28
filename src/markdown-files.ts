@@ -11,37 +11,47 @@ export async function resolveDirent(
 		: entry;
 }
 
+const SKIPPED_DIR_NAMES = new Set(["node_modules", ".git"]);
+/** A symlink can lead into a large repository, so the search has a limit. */
+const MAX_DIRS_SCANNED = 2_000;
+
 /**
- * Finds the files under `dir` whose name matches, in name order. Symlinks are followed.
- * Missing and unreadable directories are skipped, so one bad path does not hide the rest.
+ * Finds the files under `root` whose name matches. Files nearer to `root` come first, then
+ * the order is by name. Symlinks are followed. Missing and unreadable directories are
+ * skipped, so one bad path does not hide the rest.
  */
 export async function collectFiles(
-	dir: string,
+	root: string,
 	matches: (fileName: string) => boolean,
-	ancestors: readonly string[] = [],
 ): Promise<string[]> {
-	let realDir: string;
-	let entries: Dirent[];
-	try {
-		realDir = await fs.realpath(dir);
-		entries = await fs.readdir(dir, { withFileTypes: true });
-	} catch {
-		return [];
-	}
-	// A link to a parent directory would never end.
-	if (ancestors.includes(realDir)) {
-		return [];
-	}
-	entries.sort((a, b) => a.name.localeCompare(b.name));
-
 	const files: string[] = [];
-	for (const entry of entries) {
-		const fullPath = path.join(dir, entry.name);
-		const target = await resolveDirent(dir, entry);
-		if (target?.isDirectory()) {
-			files.push(...(await collectFiles(fullPath, matches, [...ancestors, realDir])));
-		} else if (target?.isFile() && matches(entry.name)) {
-			files.push(fullPath);
+	const queue: Array<{ dir: string; ancestors: readonly string[] }> = [
+		{ dir: root, ancestors: [] },
+	];
+	for (let index = 0; index < queue.length && index < MAX_DIRS_SCANNED; index += 1) {
+		const { dir, ancestors } = queue[index]!;
+		let realDir: string;
+		let entries: Dirent[];
+		try {
+			realDir = await fs.realpath(dir);
+			entries = await fs.readdir(dir, { withFileTypes: true });
+		} catch {
+			continue;
+		}
+		// A link to a parent directory would never end.
+		if (ancestors.includes(realDir)) {
+			continue;
+		}
+
+		entries.sort((a, b) => a.name.localeCompare(b.name));
+		for (const entry of entries) {
+			const fullPath = path.join(dir, entry.name);
+			const target = await resolveDirent(dir, entry);
+			if (target?.isDirectory() && !SKIPPED_DIR_NAMES.has(entry.name)) {
+				queue.push({ dir: fullPath, ancestors: [...ancestors, realDir] });
+			} else if (target?.isFile() && matches(entry.name)) {
+				files.push(fullPath);
+			}
 		}
 	}
 	return files;

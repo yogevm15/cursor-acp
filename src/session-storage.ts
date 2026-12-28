@@ -80,6 +80,16 @@ export function encodeProjectPath(projectPath: string): string {
 	return `${prefix}-${hash}`;
 }
 
+/**
+ * The directory names that hold the sessions of a project, the current one first. Earlier
+ * versions kept backslashes (nested directories on Windows), trailing separators, and long
+ * names.
+ */
+function projectDirNames(cwd: string): string[] {
+	const legacyName = withoutTrailingSeparators(cwd).replace(/^\//, "").replace(/[/:]/g, "-");
+	return [...new Set([encodeProjectPath(cwd), legacyName, `${legacyName}-`])];
+}
+
 /** Whether a session ID can be used as a file name. */
 export function isSafeSessionId(sessionId: string): boolean {
 	return sessionId !== "" && sessionId !== "." && !/[/\\\0]|\.\./.test(sessionId);
@@ -327,12 +337,12 @@ async function listNames(dir: string): Promise<string[]> {
 }
 
 /**
- * Yields the session files of one project directory, or of all of them. The sessions root
- * is also a project directory: the one of `/`.
+ * Yields the session files of one project, or of all of them. The sessions root is also a
+ * project directory: the one of `/`.
  */
-async function* sessionFiles(encodedPath?: string): AsyncGenerator<string> {
+async function* sessionFiles(cwd?: string): AsyncGenerator<string> {
 	const root = sessionsRoot();
-	const projects = encodedPath === undefined ? ["", ...(await listNames(root))] : [encodedPath];
+	const projects = cwd ? projectDirNames(cwd) : ["", ...(await listNames(root))];
 	for (const project of projects) {
 		const dir = path.join(root, project);
 		for (const name of await listNames(dir)) {
@@ -352,13 +362,8 @@ export async function findSessionFile(sessionId: string, cwd: string): Promise<s
 		return null;
 	}
 
-	const candidates = [sessionFilePath(cwd, sessionId)];
-	if (cwd.includes("\\")) {
-		// Earlier versions kept backslashes, which made nested directories on Windows.
-		const legacyPath = cwd.replace(/[/:]/g, "-");
-		candidates.push(path.join(sessionsRoot(), legacyPath, `${sessionId}.jsonl`));
-	}
-	for (const candidate of candidates) {
+	for (const project of projectDirNames(cwd)) {
+		const candidate = path.join(sessionsRoot(), project, `${sessionId}.jsonl`);
 		if (await exists(candidate)) {
 			return candidate;
 		}
@@ -446,21 +451,26 @@ async function readSessionInfo(
  * List all sessions, optionally filtered by cwd, the most recent first.
  */
 export async function listSessions(cwd?: string): Promise<SessionInfo[]> {
-	const sessions: Array<SessionInfo & { updatedAt: string }> = [];
-	for await (const filePath of sessionFiles(cwd ? encodeProjectPath(cwd) : undefined)) {
+	const sessions = new Map<string, SessionInfo & { updatedAt: string }>();
+	for await (const filePath of sessionFiles(cwd)) {
 		if (path.basename(filePath).startsWith("agent-")) {
 			continue;
 		}
 		const session = await readSessionInfo(filePath).catch(() => undefined);
 		// Different paths can have the same encoded name.
 		if (
-			session &&
-			(!cwd || withoutTrailingSeparators(session.cwd) === withoutTrailingSeparators(cwd))
+			!session ||
+			(cwd && withoutTrailingSeparators(session.cwd) !== withoutTrailingSeparators(cwd))
 		) {
-			sessions.push(session);
+			continue;
+		}
+		// Earlier versions could split one session into two files.
+		const other = sessions.get(session.sessionId);
+		if (!other || Date.parse(session.updatedAt) > Date.parse(other.updatedAt)) {
+			sessions.set(session.sessionId, session);
 		}
 	}
-	return sessions.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+	return [...sessions.values()].sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
 }
 
 export interface ReplayOptions {

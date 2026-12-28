@@ -117,6 +117,49 @@ describe("SubagentTracker", () => {
 		});
 	});
 
+	it("replaces the title and prompt when the complete arguments arrive", () => {
+		const tracker = new SubagentTracker("parent");
+		const [, partialPrompt] = tracker.handleEvent(taskStarted("call-1", { prompt: "Find" }));
+		const updates = tracker
+			.handleEvent({
+				...taskStarted("call-1", { description: "Explore", prompt: "Find the test" }),
+				subtype: "updated",
+			})
+			.map((n) => n.update);
+
+		expect(updates).toEqual([
+			expect.objectContaining({ sessionId: "parent:subagent:call-1", title: "Explore" }),
+			{
+				...partialPrompt?.update,
+				content: [{ type: "text", text: "Find the test" }],
+			},
+		]);
+	});
+
+	it("moves to the resumed child when only the complete arguments name it", () => {
+		const tracker = new SubagentTracker("parent");
+		tracker.handleEvent(taskStarted("call-1", { description: "Explore" }));
+		tracker.handleEvent(taskCompleted("call-1", { success: { agentId: "agent-9" } }));
+		tracker.handleEvent(taskStarted("call-2", {}));
+
+		const updates = tracker
+			.handleEvent({ ...taskStarted("call-2", { resume: "agent-9" }), subtype: "updated" })
+			.map((n) => n.update);
+
+		expect(updates).toEqual([
+			{
+				sessionUpdate: "subagent_update",
+				sessionId: "parent:subagent:call-2",
+				state: { state: "idle", stopReason: "cancelled" },
+			},
+			expect.objectContaining({
+				sessionId: "parent:subagent:call-1",
+				state: { state: "running" },
+			}),
+		]);
+		expect(tracker.stopAll({ state: "unknown" })).toHaveLength(1);
+	});
+
 	it("ignores other tools and reports remaining children on stopAll", () => {
 		const tracker = new SubagentTracker("parent");
 		expect(

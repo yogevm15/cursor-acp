@@ -12,6 +12,13 @@ afterEach(() => {
 describe("stripAnsi", () => {
 	it("removes escape sequences without eating the text after them", () => {
 		expect(stripAnsi("\u001b(BLogged \u001b[3~in\u001b[0m")).toBe("Logged in");
+		expect(stripAnsi("\u001b7saved\u001b8")).toBe("saved");
+		expect(stripAnsi("\u001b[38:2::1:2:3mX\u001b[>4;1mY")).toBe("XY");
+	});
+
+	it("removes whole titles and hyperlinks", () => {
+		expect(stripAnsi("\u001b]0;Cursor Agent; a b\u0007chat-1")).toBe("chat-1");
+		expect(stripAnsi("\u001b]8;;https://a.b/c d\u001b\\link\u001b]8;;\u001b\\")).toBe("link");
 	});
 });
 

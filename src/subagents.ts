@@ -27,6 +27,8 @@ export class SubagentTracker {
 	private readonly childByAgentId = new Map<string, string>();
 	/** Parent tool call ID to child session ID, for children that still work. */
 	private readonly running = new Map<string, string>();
+	/** Parent tool call ID to the `messageId` of the delegated prompt. */
+	private readonly promptIds = new Map<string, string>();
 	/** Parent tool call ID to the streamed child reply `messageId`, when deltas arrived. */
 	private readonly streamedReplyIds = new Map<string, string>();
 
@@ -50,7 +52,11 @@ export class SubagentTracker {
 
 		const rawCallId = typeof event.call_id === "string" ? event.call_id : "";
 		const toolCallId = sanitizeToolCallId(rawCallId || "tool-call");
-		if (event.subtype === "started") {
+		// An update has the complete arguments of a call that started with partial ones.
+		if (
+			event.subtype === "started" ||
+			(event.subtype === "updated" && this.running.has(toolCallId))
+		) {
 			return this.started(toolCallId, payload.args);
 		}
 		if (event.subtype === "completed") {
@@ -68,6 +74,7 @@ export class SubagentTracker {
 			this.stateUpdate(childSessionId, state),
 		);
 		this.running.clear();
+		this.promptIds.clear();
 		this.streamedReplyIds.clear();
 		return notifications;
 	}
@@ -111,10 +118,11 @@ export class SubagentTracker {
 	}
 
 	private started(toolCallId: string, args: Record<string, unknown>): SessionNotification[] {
+		const earlierChildId = this.running.get(toolCallId);
 		const resumeId = stringArg(args.resume) ?? stringArg(args.agentId);
 		const childSessionId =
 			(resumeId ? this.childByAgentId.get(resumeId) : undefined) ??
-			this.running.get(toolCallId) ??
+			earlierChildId ??
 			`${this.parentSessionId}:subagent:${toolCallId}`;
 		if (resumeId) {
 			this.childByAgentId.set(resumeId, childSessionId);
@@ -129,7 +137,15 @@ export class SubagentTracker {
 
 		const subagentType = isObject(args.subagentType) ? args.subagentType : undefined;
 		const role = stringArg(subagentType?.name) ?? stringArg(subagentType?.kind);
-		const notifications: SessionNotification[] = [
+		const notifications: SessionNotification[] = [];
+		if (earlierChildId && earlierChildId !== childSessionId) {
+			// The complete arguments resume another child, so the first one never ran.
+			notifications.push(
+				this.stateUpdate(earlierChildId, { state: "idle", stopReason: "cancelled" }),
+			);
+			this.promptIds.delete(toolCallId);
+		}
+		notifications.push(
 			this.parentUpdate({
 				sessionUpdate: "subagent_update",
 				sessionId: childSessionId,
@@ -137,14 +153,17 @@ export class SubagentTracker {
 				...(role ? { description: role } : {}),
 				state: { state: "running" },
 			}),
-		];
+		);
 
 		const prompt = stringArg(args.prompt);
 		if (prompt) {
+			// The same ID replaces the partial prompt of an earlier message.
+			const messageId = this.promptIds.get(toolCallId) ?? this.messageId();
+			this.promptIds.set(toolCallId, messageId);
 			notifications.push(
 				this.parentUpdate({
 					sessionUpdate: "session_message",
-					messageId: this.messageId(),
+					messageId,
 					senderSessionId: this.parentSessionId,
 					recipientSessionId: childSessionId,
 					content: [{ type: "text", text: prompt }],
@@ -158,6 +177,7 @@ export class SubagentTracker {
 		toolCallId: string,
 		result: Record<string, unknown> | undefined,
 	): SessionNotification[] {
+		this.promptIds.delete(toolCallId);
 		const childSessionId = this.running.get(toolCallId);
 		if (!childSessionId) {
 			return [];

@@ -378,7 +378,10 @@ describe("CursorSdkRunner", () => {
 					onDelta: (args: { update: Record<string, unknown> }) => void;
 				};
 				for (const modelCallId of ["call-a", "call-a", "call-b"]) {
-					onDelta({ update: { type: "tool-call-started", callId: "c", modelCallId } });
+					const toolCall = { type: "shell", args: {} };
+					onDelta({
+						update: { type: "tool-call-started", callId: "c", modelCallId, toolCall },
+					});
 				}
 				return sdkRun([{ type: "usage", agent_id: "agent-real", run_id: "r", usage }]);
 			}),
@@ -1120,10 +1123,17 @@ describe("CursorSdkRunner", () => {
 				...sdkRun(),
 				async *stream() {
 					yield toolCall({ args: { command: "l" } });
-					yield toolCall({ args: { command: "ls " } });
 					await onDelta({
-						update: { type: "tool-call-started", callId: "call-1", modelCallId: "m" },
+						update: {
+							type: "tool-call-started",
+							callId: "call-1",
+							modelCallId: "m",
+							toolCall: { type: "shell", args: { command: "ls -a" } },
+						},
 					});
+					// Messages from before the delta can still wait in the queue.
+					yield toolCall({ args: { command: "ls" } });
+					yield toolCall({ args: { command: "ls " } });
 					yield toolCall({ args: { command: "ls -a" } });
 					yield toolCall({ args: { command: "ls -a" } });
 					yield toolCall({ args: { command: "ls -a" }, status: "completed" });

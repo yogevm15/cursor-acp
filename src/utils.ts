@@ -1,6 +1,5 @@
 import { Readable, Writable } from "node:stream";
 import { ReadableStream, WritableStream } from "node:stream/web";
-import { stripVTControlCharacters } from "node:util";
 
 export interface Logger {
 	log: (...args: unknown[]) => void;
@@ -92,9 +91,22 @@ export function unreachable(value: never, logger: Logger = console): never {
 	throw new Error(`Unexpected case: ${valueAsString}`);
 }
 
+/**
+ * Terminal strings (titles, hyperlinks) up to BEL or ESC \\, then CSI sequences (colors,
+ * cursor), then short escapes. `util.stripVTControlCharacters` leaves parts of a title.
+ */
+const ANSI_SEQUENCES = new RegExp(
+	[
+		"\\u001b[\\]PX^_][^\\u0007\\u001b]*(?:\\u0007|\\u001b\\\\)",
+		"\\u001b\\[[0-?]*[ -/]*[@-~]",
+		"\\u001b(?:[ -/]*[0-~])?",
+	].join("|"),
+	"g",
+);
+
 /** Removes terminal escape sequences such as colors and hyperlinks. */
 export function stripAnsi(text: string): string {
-	return stripVTControlCharacters(text);
+	return text.replace(ANSI_SEQUENCES, "");
 }
 
 /** The first `maxLength` UTF-16 units of `text`, without half of a surrogate pair at the end. */

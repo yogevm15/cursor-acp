@@ -298,6 +298,16 @@ describe("skills", () => {
 			expect(await loadNames()).toEqual(["a", "b"]);
 		});
 
+		it("does not search the dependencies of a linked repository", async () => {
+			const repository = path.join(root, "repository");
+			await writeSkill(repository, "lint", "Lint");
+			await writeSkill(path.join(repository, "node_modules", "x"), "x", "X");
+			await mkdir(path.join(workspace, ".cursor", "skills"), { recursive: true });
+			await symlink(repository, path.join(workspace, ".cursor", "skills", "lint"));
+
+			expect(await loadNames()).toEqual(["lint"]);
+		});
+
 		it("gives every skill a name that a slash command can call", async () => {
 			const skillsDir = path.join(workspace, ".cursor", "skills");
 			await mkdir(path.join(skillsDir, "deploy"), { recursive: true });

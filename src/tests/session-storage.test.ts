@@ -566,6 +566,34 @@ describe("session-storage", () => {
 			expect(await listSessions("/repo/")).toHaveLength(2);
 		});
 
+		it("finds and lists sessions in the directories of earlier versions", async () => {
+			const longPath = `/${Array.from({ length: 8 }, () => "a".repeat(25)).join("/")}`;
+			const legacyNames = new Map([
+				["/work/project", "work-project-"],
+				[longPath, longPath.slice(1).replaceAll("/", "-")],
+				["C:\\work\\project", "C-\\work\\project"],
+			]);
+			for (const [cwd, legacyName] of legacyNames) {
+				await recordUserMessage(cwd, "s1", "hello");
+				const projectDir = path.dirname(sessionFilePath(cwd, "s1"));
+				const legacyDir = path.join(tempDir, "sessions", legacyName);
+				expect(legacyDir).not.toBe(projectDir);
+				fs.renameSync(projectDir, legacyDir);
+
+				expect(await listSessions(cwd)).toMatchObject([{ sessionId: "s1", cwd }]);
+				expect(await findSessionFile("s1", cwd)).toBe(path.join(legacyDir, "s1.jsonl"));
+				fs.rmSync(legacyDir, { recursive: true });
+			}
+		});
+
+		it("lists a session once when it is split into two files", async () => {
+			await recordUserMessage("/old", "s1", "hello");
+			await recordUserMessage("/new", "s1", "again");
+			fs.utimesSync(sessionFilePath("/old", "s1"), 1, 1);
+
+			expect(await listSessions()).toMatchObject([{ sessionId: "s1", cwd: "/new" }]);
+		});
+
 		it("uses the next title when the first user message has no text", async () => {
 			await recordUserMessage("/repo", "reply", "");
 			await recordAssistantMessage("/repo", "reply", "Reply title");

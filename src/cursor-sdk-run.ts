@@ -17,8 +17,8 @@ export class SdkRunOutput {
 
 	/** The last reported message of each tool call that has not ended. */
 	private readonly openToolCalls = new Map<string, ToolCallMessage>();
-	/** Tool calls for which the SDK has sent the complete arguments. */
-	private readonly callsWithFullArgs = new Set<string>();
+	/** The complete arguments of each open tool call for which the SDK has sent them. */
+	private readonly fullArgs = new Map<string, unknown>();
 	/** Tool calls that the client knows, so that their deltas need no queue. */
 	private readonly announcedToolCalls = new Set<string>();
 	private readonly queuedDeltas = new Map<string, CursorStreamEvent[]>();
@@ -80,7 +80,7 @@ export class SdkRunOutput {
 		switch (update.type) {
 			case "tool-call-started":
 				this.modelCallIds.add(update.modelCallId);
-				this.callsWithFullArgs.add(update.callId);
+				this.fullArgs.set(update.callId, update.toolCall.args);
 				break;
 			case "model-call-completed":
 				this.lastModelCallContextTokens =
@@ -160,6 +160,7 @@ export class SdkRunOutput {
 		const callId = message.call_id;
 		if (message.status !== "running") {
 			this.openToolCalls.delete(callId);
+			this.fullArgs.delete(callId);
 			await this.releaseDeltas(callId);
 			await this.emitMessage(message);
 			return;
@@ -174,8 +175,13 @@ export class SdkRunOutput {
 		}
 
 		// The SDK repeats the running message while the model still writes the arguments.
-		// Only the complete arguments are worth an update.
-		if (this.callsWithFullArgs.has(callId) && !isDeepStrictEqual(reported.args, message.args)) {
+		// Only the complete arguments are worth an update; older messages can still be queued
+		// when the SDK announces them.
+		if (
+			this.fullArgs.has(callId) &&
+			isDeepStrictEqual(message.args, this.fullArgs.get(callId)) &&
+			!isDeepStrictEqual(message.args, reported.args)
+		) {
 			this.openToolCalls.set(callId, message);
 			for (const event of sdkMessageToCursorStreamEvent(message)) {
 				await this.emit({ ...event, subtype: "updated" });
