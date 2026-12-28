@@ -1,19 +1,22 @@
 import { PromptRequest } from "@agentclientprotocol/sdk/unstable";
 import type { CursorPromptImage } from "./cursor-runner.js";
 
+function lastPathSegment(value: string): string | undefined {
+	return value.split("/").findLast((part) => part !== "");
+}
+
 function basenameFromUri(uri: string): string {
+	if (!URL.canParse(uri)) {
+		return lastPathSegment(uri) ?? uri;
+	}
+	const segment = lastPathSegment(new URL(uri).pathname);
+	if (!segment) {
+		return uri;
+	}
 	try {
-		if (uri.startsWith("file://")) {
-			const url = new URL(uri);
-			const parts = url.pathname.split("/").filter(Boolean);
-			return parts[parts.length - 1] ?? uri;
-		}
-		const parsed = new URL(uri);
-		const parts = parsed.pathname.split("/").filter(Boolean);
-		return parts[parts.length - 1] ?? uri;
+		return decodeURIComponent(segment);
 	} catch {
-		const parts = uri.split("/").filter(Boolean);
-		return parts[parts.length - 1] ?? uri;
+		return segment;
 	}
 }
 
@@ -22,8 +25,7 @@ export function rewriteMcpSlashCommand(text: string): string {
 }
 
 function formatResourceLink(uri: string): string {
-	const name = basenameFromUri(uri);
-	return `@${name} (${uri})`;
+	return `@${basenameFromUri(uri)} (${uri})`;
 }
 
 export function promptToCursorText(prompt: PromptRequest): string {
@@ -41,8 +43,8 @@ export function promptToCursorText(prompt: PromptRequest): string {
 				break;
 			}
 			case "resource": {
+				lines.push(formatResourceLink(chunk.resource.uri));
 				if ("text" in chunk.resource) {
-					lines.push(formatResourceLink(chunk.resource.uri));
 					contexts.push(
 						`<context ref="${chunk.resource.uri}">\n${chunk.resource.text}\n</context>`,
 					);
@@ -68,16 +70,18 @@ export function promptToCursorText(prompt: PromptRequest): string {
 		}
 	}
 
-	if (contexts.length > 0) {
-		lines.push(...contexts);
-	}
-
-	return lines.join("\n\n").trim();
+	return [...lines, ...contexts].join("\n\n").trim();
 }
 
-/** Preserve ACP image chunks for the SDK instead of reducing them to prompt text. */
+/** The image chunks and embedded image files of a prompt, for the SDK. */
 export function promptToCursorImages(prompt: PromptRequest): CursorPromptImage[] {
 	return prompt.prompt.flatMap((chunk): CursorPromptImage[] => {
+		if (chunk.type === "resource") {
+			const { resource } = chunk;
+			return "blob" in resource && resource.blob && resource.mimeType?.startsWith("image/")
+				? [{ data: resource.blob, mimeType: resource.mimeType }]
+				: [];
+		}
 		if (chunk.type !== "image") {
 			return [];
 		}
@@ -125,8 +129,7 @@ export function parseLeadingSlashCommand(text: string): ParsedSlashCommand {
 	}
 
 	const firstWhitespace = withoutSlash.search(/\s/);
-	const command =
-		firstWhitespace === -1 ? withoutSlash : withoutSlash.slice(0, Math.max(firstWhitespace, 0));
+	const command = firstWhitespace === -1 ? withoutSlash : withoutSlash.slice(0, firstWhitespace);
 	let args = firstWhitespace === -1 ? "" : withoutSlash.slice(firstWhitespace).trim();
 	if (args.toUpperCase() === "(MCP)") {
 		args = "";

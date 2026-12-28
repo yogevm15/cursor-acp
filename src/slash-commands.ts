@@ -3,6 +3,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { CursorAuthClient } from "./auth.js";
+import { collectFiles, firstHeading, parseFrontmatter } from "./markdown-files.js";
 import { resolveModelId } from "./model-id.js";
 import type { CursorModelDescriptor } from "./model-types.js";
 import {
@@ -11,7 +12,8 @@ import {
 	normalizeModeId,
 	SessionModeId,
 } from "./settings.js";
-import { CustomSkill, parseFrontmatter, resolveSkillPrompt } from "./skills.js";
+import { CustomSkill, resolveSkillPrompt } from "./skills.js";
+import { errorMessage } from "./utils.js";
 import { adapterVersion, adapterVersionDetails } from "./version.js";
 
 export interface SlashSessionState {
@@ -27,10 +29,6 @@ export interface CustomSlashCommand {
 	sourcePath: string;
 }
 
-interface CommandRoot {
-	root: string;
-}
-
 export interface SlashCommandContext {
 	session: SlashSessionState;
 	auth: CursorAuthClient;
@@ -38,6 +36,8 @@ export interface SlashCommandContext {
 	availableCommands?: AvailableCommand[];
 	onModeChanged?: (modeId: SessionModeId) => Promise<void>;
 	onModelChanged?: (modelId: string) => Promise<void>;
+	/** Cancels the wait for the browser in `/login`. */
+	signal?: AbortSignal;
 	/** Called after `/login` or `/logout`. */
 	onLoginChanged?: () => void;
 	/** Called by `/summarize` (or `/compact`) to compact conversation context. */
@@ -93,41 +93,39 @@ export function isBuiltInSlashCommand(commandName: string): boolean {
 	return BUILTIN_SLASH_COMMANDS.some((command) => command.name === normalized);
 }
 
+/**
+ * Commands for the client: custom commands, then skills, then the adapter's own commands.
+ * The adapter answers its own commands first, so a custom command with such a name can
+ * never run and is left out. A skill with such a name is reachable as `skill:<name>`.
+ */
 export function mergeAvailableSlashCommands(
 	customCommands: CustomSlashCommand[] = [],
 	skills: CustomSkill[] = [],
 ): AvailableCommand[] {
-	const deduped = new Map<string, AvailableCommand>();
-	for (const command of customCommands) {
-		const key = normalizeSlashCommandName(command.name).toLowerCase();
-		if (!deduped.has(key)) {
-			deduped.set(key, {
+	const candidates: AvailableCommand[] = [
+		...customCommands
+			.filter((command) => !isBuiltInSlashCommand(command.name))
+			.map((command) => ({
 				name: command.name,
 				description: command.description,
 				input: command.argumentHint ? { hint: command.argumentHint } : null,
-			});
-		}
-	}
+			})),
+		...skills.map((skill) => ({
+			name: isBuiltInSlashCommand(skill.name) ? `skill:${skill.name}` : skill.name,
+			description: `${skill.description} (${skill.origin} skill)`,
+			input: null,
+		})),
+		...BUILTIN_SLASH_COMMANDS,
+	];
 
-	for (const skill of skills) {
-		const key = normalizeSlashCommandName(skill.name).toLowerCase();
-		if (!deduped.has(key)) {
-			deduped.set(key, {
-				name: skill.name,
-				description: `${skill.description} (${skill.origin} skill)`,
-				input: null,
-			});
-		}
-	}
-
-	for (const command of BUILTIN_SLASH_COMMANDS) {
+	const byName = new Map<string, AvailableCommand>();
+	for (const command of candidates) {
 		const key = normalizeSlashCommandName(command.name).toLowerCase();
-		if (!deduped.has(key)) {
-			deduped.set(key, command);
+		if (!byName.has(key)) {
+			byName.set(key, command);
 		}
 	}
-
-	return [...deduped.values()];
+	return [...byName.values()];
 }
 
 function formatSlashCommand(command: AvailableCommand): string {
@@ -135,68 +133,20 @@ function formatSlashCommand(command: AvailableCommand): string {
 	return command.input?.hint ? `${name} ${command.input.hint}` : name;
 }
 
-async function collectMarkdownFiles(dir: string): Promise<string[]> {
-	let entries: import("node:fs").Dirent[];
-	try {
-		entries = await fs.readdir(dir, { withFileTypes: true, encoding: "utf8" });
-	} catch (error: unknown) {
-		if (
-			typeof error === "object" &&
-			error !== null &&
-			"code" in error &&
-			(error as { code?: string }).code === "ENOENT"
-		) {
-			return [];
-		}
-		throw error;
-	}
-
-	entries.sort((a, b) => a.name.localeCompare(b.name));
-
-	const files: string[] = [];
-	for (const entry of entries) {
-		const fullPath = path.join(dir, entry.name);
-		if (entry.isDirectory()) {
-			files.push(...(await collectMarkdownFiles(fullPath)));
-			continue;
-		}
-
-		if (entry.isFile() && entry.name.toLowerCase().endsWith(".md")) {
-			files.push(fullPath);
-		}
-	}
-
-	return files;
-}
-
-function firstHeading(markdown: string): string | undefined {
-	const match = markdown.match(/^\s*#\s+(.+)$/m);
-	if (!match?.[1]) {
-		return undefined;
-	}
-	const heading = match[1].trim();
-	return heading.length > 0 ? heading : undefined;
-}
-
+/** The path below the command folder without `.md`; a command ends at the first space. */
 function commandNameFromPath(filePath: string, root: string): string {
-	const relative = path.relative(root, filePath);
-	const parsed = path.parse(relative);
-	const withoutExtension = path.join(parsed.dir, parsed.name);
-	return withoutExtension
+	return path
+		.relative(root, filePath)
+		.slice(0, -".md".length)
 		.split(path.sep)
-		.filter((part) => part.length > 0)
-		.join("/");
+		.join("/")
+		.replace(/\s+/g, "-");
 }
 
 async function readCustomCommand(
 	filePath: string,
 	root: string,
 ): Promise<CustomSlashCommand | null> {
-	const name = commandNameFromPath(filePath, root).trim();
-	if (!name) {
-		return null;
-	}
-
 	const raw = await fs.readFile(filePath, "utf8");
 	const { metadata, body } = parseFrontmatter(raw);
 	const template = body.trim();
@@ -204,22 +154,17 @@ async function readCustomCommand(
 		return null;
 	}
 
-	const argumentHint = (
-		metadata["argument-hint"] ??
-		metadata["arguments"] ??
-		metadata["input-hint"] ??
-		metadata["argumenthint"]
-	)?.trim();
-
-	const description =
-		metadata.description?.trim() ??
-		firstHeading(template) ??
-		`Custom command from ${path.basename(filePath)}`;
-
 	return {
-		name,
-		description,
-		argumentHint: argumentHint || undefined,
+		name: commandNameFromPath(filePath, root),
+		description:
+			metadata.description ??
+			firstHeading(template) ??
+			`Custom command from ${path.basename(filePath)}`,
+		argumentHint:
+			metadata["argument-hint"] ??
+			metadata["arguments"] ??
+			metadata["input-hint"] ??
+			metadata["argumenthint"],
 		template,
 		sourcePath: filePath,
 	};
@@ -229,28 +174,18 @@ export async function loadCustomSlashCommands(
 	workspace: string,
 	homeDirectory: string = os.homedir(),
 ): Promise<CustomSlashCommand[]> {
-	const commandRoots: CommandRoot[] = [
-		{ root: path.join(workspace, ".cursor", "commands") },
-		{ root: path.join(workspace, ".agents", "commands") },
-		{ root: path.join(homeDirectory, ".cursor", "commands") },
-		{ root: path.join(homeDirectory, ".agents", "commands") },
-	];
+	const commandRoots = [workspace, homeDirectory].flatMap((dir) => [
+		path.join(dir, ".cursor", "commands"),
+		path.join(dir, ".agents", "commands"),
+	]);
 
 	const byName = new Map<string, CustomSlashCommand>();
-	for (const { root } of commandRoots) {
-		const files = await collectMarkdownFiles(root);
+	for (const root of commandRoots) {
+		const files = await collectFiles(root, (name) => name.toLowerCase().endsWith(".md"));
 		for (const file of files) {
-			let command: CustomSlashCommand | null;
-			try {
-				command = await readCustomCommand(file, root);
-			} catch {
-				continue;
-			}
-			if (!command) {
-				continue;
-			}
-			const key = normalizeSlashCommandName(command.name).toLowerCase();
-			if (!byName.has(key)) {
+			const command = await readCustomCommand(file, root).catch(() => null);
+			const key = command && normalizeSlashCommandName(command.name).toLowerCase();
+			if (command && key && !byName.has(key)) {
 				byName.set(key, command);
 			}
 		}
@@ -260,35 +195,28 @@ export async function loadCustomSlashCommands(
 }
 
 function splitSlashArgs(args: string): string[] {
-	const tokens: string[] = [];
-	const pattern = /"([^"]*)"|'([^']*)'|`([^`]*)`|(\S+)/g;
-	let match: RegExpExecArray | null;
-	while ((match = pattern.exec(args)) !== null) {
-		tokens.push(match[1] ?? match[2] ?? match[3] ?? match[4] ?? "");
-	}
-	return tokens;
+	return Array.from(
+		args.matchAll(/"([^"]*)"|'([^']*)'|`([^`]*)`|(\S+)/g),
+		(match) => match[1] ?? match[2] ?? match[3] ?? match[4] ?? "",
+	);
 }
 
+/**
+ * Fills `$ARGUMENTS` and `$1` to `$9`; `$$` is a literal dollar sign. Arguments go after a
+ * template that has no placeholder.
+ */
 function applyCustomCommandArgs(template: string, args: string): string {
 	const trimmedArgs = args.trim();
 	const tokens = splitSlashArgs(trimmedArgs);
-	const hasPlaceholders = /\$ARGUMENTS|\$[1-9]\b/.test(template);
-	const escapedDollar = "__CURSOR_ACP_ESCAPED_DOLLAR__";
-
-	let result = template.replace(/\$\$/g, escapedDollar);
-	result = result.replace(/\$ARGUMENTS/g, trimmedArgs);
-	tokens.forEach((token, index) => {
-		result = result.replace(new RegExp(`\\$${index + 1}\\b`, "g"), token);
+	let hasPlaceholder = false;
+	const prompt = template.replace(/\$(\$|ARGUMENTS|[1-9]\b)/g, (_match, name: string) => {
+		if (name === "$") {
+			return "$";
+		}
+		hasPlaceholder = true;
+		return name === "ARGUMENTS" ? trimmedArgs : (tokens[Number(name) - 1] ?? "");
 	});
-	result = result.replace(/\$[1-9]\b/g, "");
-	result = result.split(escapedDollar).join("$");
-
-	if (trimmedArgs && !hasPlaceholders) {
-		const prefix = result.trimEnd();
-		result = prefix.length > 0 ? `${prefix}\n\n${trimmedArgs}` : trimmedArgs;
-	}
-
-	return result.trim();
+	return (hasPlaceholder ? prompt : `${prompt.trimEnd()}\n\n${trimmedArgs}`).trim();
 }
 
 export function resolveCustomSlashCommandPrompt(
@@ -319,36 +247,53 @@ export function resolveSkillSlashCommandPrompt(
 	return trimmedArgs ? `${template}\n\n${trimmedArgs}` : template;
 }
 
-export function builtInSlashCommandNames(): string[] {
-	return BUILTIN_SLASH_COMMANDS.map(formatSlashCommand);
+export function parseModelListOutput(output: string): CursorModelDescriptor[] {
+	return output.split(/\r?\n/).flatMap((line) => {
+		const match = line.trim().match(/^(\S+)\s+-\s+(.+)$/);
+		if (!match) {
+			return [];
+		}
+		const [, modelId, label] = match as [string, string, string];
+		return [
+			{
+				modelId,
+				name: label.replace(/\(current\)/gi, "").trim(),
+				current: /\(current\)/i.test(label),
+			},
+		];
+	});
 }
 
-export function parseModelListOutput(output: string): CursorModelDescriptor[] {
-	const models: CursorModelDescriptor[] = [];
-	const lines = output.split(/\r?\n/);
-
-	for (const line of lines) {
-		const trimmed = line.trim();
-		if (!trimmed || !trimmed.includes(" - ")) {
-			continue;
-		}
-
-		const [idPart, rest] = trimmed.split(/\s+-\s+/, 2);
-		if (!idPart || !rest) {
-			continue;
-		}
-
-		const current = /\(current\)/i.test(rest);
-		const name = rest.replace(/\(current\)/gi, "").trim();
-
-		models.push({
-			modelId: idPart.trim(),
-			name,
-			current,
-		});
+async function loginStatusText(auth: CursorAuthClient): Promise<string> {
+	try {
+		const status = await auth.status();
+		return status.loggedIn ? `Logged in as ${status.account}` : "Not logged in";
+	} catch (error) {
+		return `Unable to check the login status: ${errorMessage(error)}`;
 	}
+}
 
-	return models;
+async function login({ auth, signal, onLoginChanged }: SlashCommandContext): Promise<string> {
+	try {
+		const before = await auth.status();
+		if (before.loggedIn) {
+			return `Already logged in as ${before.account}`;
+		}
+		await (signal ? auth.login({ signal }) : auth.login());
+		onLoginChanged?.();
+		const after = await auth.status();
+		return after.loggedIn
+			? `Logged in as ${after.account}`
+			: "Login did not complete successfully";
+	} catch (error) {
+		return signal?.aborted
+			? "Login cancelled"
+			: `Login did not complete: ${errorMessage(error)}`;
+	}
+}
+
+function reply(responseText: string): SlashCommandResult {
+	return { handled: true, responseText };
 }
 
 export async function handleSlashCommand(
@@ -356,135 +301,76 @@ export async function handleSlashCommand(
 	args: string,
 	context: SlashCommandContext,
 ): Promise<SlashCommandResult> {
-	const normalized = normalizeSlashCommandName(command).toLowerCase();
+	const target = args.trim();
 
-	switch (normalized) {
-		case "help":
-			return {
-				handled: true,
-				responseText: `Supported commands: ${(context.availableCommands?.length
-					? context.availableCommands
-					: BUILTIN_SLASH_COMMANDS
-				)
-					.map(formatSlashCommand)
-					.join(", ")}`,
-			};
+	switch (normalizeSlashCommandName(command).toLowerCase()) {
+		case "help": {
+			const commands = context.availableCommands?.length
+				? context.availableCommands
+				: BUILTIN_SLASH_COMMANDS;
+			return reply(`Supported commands: ${commands.map(formatSlashCommand).join(", ")}`);
+		}
 
 		case "version":
-			return { handled: true, responseText: adapterVersionDetails() };
+			return reply(adapterVersionDetails());
 
-		case "status": {
-			const status = await context.auth.status();
-			if (status.loggedIn) {
-				return {
-					handled: true,
-					responseText: `Logged in as ${status.account}`,
-				};
-			}
-			return { handled: true, responseText: "Not logged in" };
-		}
+		case "status":
+			return reply(await loginStatusText(context.auth));
 
-		case "login": {
-			const statusBefore = await context.auth.status();
-			if (statusBefore.loggedIn) {
-				return {
-					handled: true,
-					responseText: `Already logged in as ${statusBefore.account}`,
-				};
-			}
-
-			await context.auth.login();
-			context.onLoginChanged?.();
-			const statusAfter = await context.auth.status();
-			if (statusAfter.loggedIn) {
-				return {
-					handled: true,
-					responseText: `Logged in as ${statusAfter.account}`,
-				};
-			}
-			return {
-				handled: true,
-				responseText: "Login did not complete successfully",
-			};
-		}
+		case "login":
+			return reply(await login(context));
 
 		case "logout": {
-			await context.auth.logout();
+			const { stderr } = await context.auth.logout();
 			context.onLoginChanged?.();
-			return { handled: true, responseText: "Logged out" };
+			return reply(["Logged out", stderr.trim()].filter(Boolean).join("\n"));
 		}
 
 		case "model": {
-			const target = args.trim();
 			const models = await context.listModels();
-
+			const available = `Available: ${models.map((model) => model.modelId).join(", ")}`;
 			if (!target) {
 				const current =
-					context.session.modelId ?? models.find((m) => m.current)?.modelId ?? "auto";
-				return {
-					handled: true,
-					responseText: `Current model: ${current}\nAvailable: ${models
-						.map((m) => m.modelId)
-						.join(", ")}`,
-				};
+					context.session.modelId ??
+					models.find((model) => model.current)?.modelId ??
+					"auto";
+				return reply(`Current model: ${current}\n${available}`);
 			}
 
-			const resolvedTarget = resolveModelId(target, models);
-			const match = models.find((m) => m.modelId === resolvedTarget);
-			if (!match) {
-				return {
-					handled: true,
-					responseText: `Unknown model: ${target}. Available: ${models
-						.map((m) => m.modelId)
-						.join(", ")}`,
-				};
+			const modelId = resolveModelId(target, models);
+			if (!modelId || !models.some((model) => model.modelId === modelId)) {
+				return reply(`Unknown model: ${target}. ${available}`);
 			}
-
-			context.session.modelId = match.modelId;
-			if (context.onModelChanged) {
-				await context.onModelChanged(match.modelId);
-			}
-			return { handled: true, responseText: `Model set to ${match.modelId}` };
+			context.session.modelId = modelId;
+			await context.onModelChanged?.(modelId);
+			return reply(`Model set to ${modelId}`);
 		}
 
 		case "mode": {
-			const target = args.trim();
-			const modeList = ADVERTISED_MODE_IDS.map(modeDisplayName).join(", ");
+			const available = `Available: ${ADVERTISED_MODE_IDS.map(modeDisplayName).join(", ")}`;
 			if (!target) {
-				return {
-					handled: true,
-					responseText: `Current mode: ${modeDisplayName(context.session.modeId)}\nAvailable: ${modeList}`,
-				};
+				return reply(
+					`Current mode: ${modeDisplayName(context.session.modeId)}\n${available}`,
+				);
 			}
 
-			const nextMode = normalizeModeId(target);
-			if (!nextMode) {
-				return {
-					handled: true,
-					responseText: `Unknown mode: ${target}. Available: ${modeList}`,
-				};
+			// The list shows display names, which are the IDs with upper-case letters.
+			const modeId = normalizeModeId(target) ?? normalizeModeId(target.toLowerCase());
+			if (!modeId) {
+				return reply(`Unknown mode: ${target}. ${available}`);
 			}
-
-			context.session.modeId = nextMode;
-			if (context.onModeChanged) {
-				await context.onModeChanged(nextMode);
-			}
-			return { handled: true, responseText: `Mode set to ${modeDisplayName(nextMode)}` };
+			context.session.modeId = modeId;
+			await context.onModeChanged?.(modeId);
+			return reply(`Mode set to ${modeDisplayName(modeId)}`);
 		}
 
 		case "summarize":
-		case "compact": {
-			if (!context.onSummarize) {
-				return {
-					handled: true,
-					responseText: "Conversation summarization is not available in this session.",
-				};
-			}
-			return {
-				handled: true,
-				responseText: await context.onSummarize(),
-			};
-		}
+		case "compact":
+			return reply(
+				context.onSummarize
+					? await context.onSummarize()
+					: "Conversation summarization is not available in this session.",
+			);
 
 		default:
 			return { handled: false };

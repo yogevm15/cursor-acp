@@ -77,11 +77,13 @@ function repairMcpServer(server: unknown): Record<string, unknown> | undefined {
 		return typeof server.serverId === "string" ? server : undefined;
 	}
 
-	if (typeof server.command !== "string") {
+	const { type, ...stdioServer } = server;
+	if ((type != null && type !== "stdio") || typeof server.command !== "string") {
 		return undefined;
 	}
 	return {
-		...server,
+		...stdioServer,
+		...(type === "stdio" ? { type } : {}),
 		args: Array.isArray(server.args)
 			? server.args.filter((arg): arg is string => typeof arg === "string")
 			: [],

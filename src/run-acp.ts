@@ -26,12 +26,14 @@ function createCursorAcpClient(client: AgentContext): CursorAcpClient {
 }
 
 /**
- * Builds an ACP v1 `AgentApp` wired to a {@link CursorAcpAgent} instance created per connection.
+ * Builds an ACP v1 `AgentApp` wired to one {@link CursorAcpAgent}. The agent sends its
+ * updates to one client, so the app accepts one connection; create one app per connection.
  */
 export function createCursorAcpApp(
 	options: CursorAcpAgentOptions = {},
 	onAgentCreated?: (agent: CursorAcpAgent) => void,
 ): AgentApp {
+	let connected = false;
 	let instance: CursorAcpAgent | undefined;
 	const requireAgent = (client: AgentContext): CursorAcpAgent => {
 		if (!instance) {
@@ -43,6 +45,12 @@ export function createCursorAcpApp(
 
 	return createAgentApp({ name: "cursor-acp" })
 		.onConnect(({ client }) => {
+			if (connected) {
+				throw new Error(
+					"createCursorAcpApp supports one connection; create one app per connection",
+				);
+			}
+			connected = true;
 			requireAgent(client);
 		})
 		.onRequest(methods.agent.initialize, ({ params, client }) =>
@@ -135,6 +143,7 @@ export function runAcp(): void {
 			.finally(() => process.exit(0));
 	};
 	void connection.closed.then(shutdown);
+	process.stdout.on("error", shutdown);
 	process.once("SIGTERM", shutdown);
 	process.once("SIGINT", shutdown);
 }

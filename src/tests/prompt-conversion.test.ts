@@ -41,6 +41,37 @@ describe("prompt conversion", () => {
 		expect(text).toContain('<context ref="file:///tmp/foo/baz.ts">');
 	});
 
+	it("mentions embedded binary files and passes embedded images on", () => {
+		const request: PromptRequest = {
+			sessionId: "s1",
+			prompt: [
+				{ type: "resource", resource: { uri: "file:///a.pdf", blob: "aGk=" } },
+				{
+					type: "resource",
+					resource: { uri: "file:///b.png", blob: "aW1n", mimeType: "image/png" },
+				},
+			],
+		};
+		expect(promptToCursorText(request)).toBe(
+			"@a.pdf (file:///a.pdf)\n\n@b.png (file:///b.png)",
+		);
+		expect(promptToCursorImages(request)).toEqual([{ data: "aW1n", mimeType: "image/png" }]);
+	});
+
+	it.each([
+		["file:///tmp/my%20file.ts", "my file.ts"],
+		["file:///tmp/%D1%84.ts", "\u0444.ts"],
+		["file:///tmp/100%.ts", "100%.ts"],
+		["src/a%20b.ts", "a%20b.ts"],
+		["https://example.com/", "https://example.com/"],
+	])("names the mention of %s", (uri, name) => {
+		const request: PromptRequest = {
+			sessionId: "s1",
+			prompt: [{ type: "resource_link", name: "file", uri }],
+		};
+		expect(promptToCursorText(request)).toBe(`@${name} (${uri})`);
+	});
+
 	it("parses slash command arguments after newline", () => {
 		const parsed = parseLeadingSlashCommand("/commit\nfeat(parser)");
 		expect(parsed).toEqual({
