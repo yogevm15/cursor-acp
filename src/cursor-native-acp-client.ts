@@ -20,6 +20,7 @@ import {
 } from "@agentclientprotocol/sdk/unstable";
 import { ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import { getAcpMaxMessageBytes, withLenientClientRequests } from "./acp-wire-compat.js";
+import { terminateChild } from "./child-process.js";
 import { getDefaultCursorAgentCommand } from "./cursor-agent-command.js";
 import type {
 	ExtendedLoadSessionResponse,
@@ -117,7 +118,6 @@ export class CursorNativeAcpClient implements NativeSessionBackend {
 	private closing = false;
 	private connection: ClientConnection | null = null;
 	private initPromise: Promise<void> | null = null;
-	private currentPrompt: Promise<PromptResponse> | null = null;
 
 	nativeSessionId: string | undefined;
 
@@ -170,15 +170,7 @@ export class CursorNativeAcpClient implements NativeSessionBackend {
 			prompt: [{ type: "text", text: promptText }],
 		};
 
-		const promptPromise = connection.agent.request(methods.agent.session.prompt, request);
-		this.currentPrompt = promptPromise;
-		try {
-			return await promptPromise;
-		} finally {
-			if (this.currentPrompt === promptPromise) {
-				this.currentPrompt = null;
-			}
-		}
+		return await connection.agent.request(methods.agent.session.prompt, request);
 	}
 
 	async setNativeMode(modeId: NativeModeId): Promise<SetSessionModeResponse | void> {
@@ -226,12 +218,7 @@ export class CursorNativeAcpClient implements NativeSessionBackend {
 
 			child.once("close", onClose);
 			child.stdin.end();
-			child.kill("SIGTERM");
-			setTimeout(() => {
-				if (!child.killed) {
-					child.kill("SIGKILL");
-				}
-			}, 1000).unref?.();
+			terminateChild(child);
 		});
 
 		this.child = null;
@@ -249,11 +236,20 @@ export class CursorNativeAcpClient implements NativeSessionBackend {
 		try {
 			await this.initPromise;
 		} catch (error) {
-			this.initPromise = null;
-			this.child = null;
-			this.connection = null;
+			const child = this.child;
+			this.forgetChild();
+			if (child) {
+				terminateChild(child);
+			}
 			throw error;
 		}
+	}
+
+	private forgetChild(): void {
+		this.child = null;
+		this.connection = null;
+		this.nativeSessionId = undefined;
+		this.initPromise = null;
 	}
 
 	private async start(): Promise<void> {
@@ -276,8 +272,9 @@ export class CursorNativeAcpClient implements NativeSessionBackend {
 		});
 		this.child = child;
 
-		child.stderr.on("data", (chunk: Buffer) => {
-			const text = stripAnsi(chunk.toString("utf8")).trim();
+		child.stderr.setEncoding("utf8");
+		child.stderr.on("data", (chunk: string) => {
+			const text = stripAnsi(chunk).trim();
 			if (text.length > 0) {
 				this.options.logger?.error?.("[cursor-acp] native ACP stderr:", text);
 			}
@@ -293,16 +290,16 @@ export class CursorNativeAcpClient implements NativeSessionBackend {
 		this.connection = connection;
 
 		child.once("error", (error) => {
-			if (!this.closing) {
+			if (this.child === child && !this.closing) {
 				this.callbacks.onUnexpectedClose?.(error);
 			}
 		});
 		child.once("close", (code, signal) => {
-			this.child = null;
-			this.connection = null;
-			this.nativeSessionId = undefined;
-			this.initPromise = null;
-
+			// A child that failed to start can end after a newer one has replaced it.
+			if (this.child !== child) {
+				return;
+			}
+			this.forgetChild();
 			if (this.closing) {
 				return;
 			}

@@ -19,6 +19,8 @@ describe("classifyCursorFailure", () => {
 			false,
 		],
 		[{ message: "[unavailable] transport closed" }, "transient", true],
+		[{ message: "Connection stalled", code: "connection_stalled" }, "transient", true],
+		[{ message: "Request aborted", code: "ABORT_ERR" }, "transient", true],
 		[{ message: "Something odd", retryable: true }, "transient", true],
 		[{ message: "Something odd" }, "unknown", false],
 	])("classifies %o as %s", (input, kind, retryable) => {
@@ -63,6 +65,19 @@ describe("describeCursorFailure", () => {
 		expect(title).toBe("Cursor rate limit reached");
 		expect(description).toContain("requests for Opus 5.5");
 		expect(description).toContain("resend your message");
+	});
+
+	it("names the key of the environment that Cursor did not accept", () => {
+		const failure = classifyCursorFailure({ message: "Invalid key", code: "unauthenticated" });
+		const context = { modelName: "Auto", toolsRan: false, retries: 0 };
+
+		expect(describeCursorFailure(failure, context).description).toContain("cursor-acp login");
+		const { description } = describeCursorFailure(failure, {
+			...context,
+			environmentKey: "GROK_BUILD_API_KEY",
+		});
+		expect(description).toContain("the key from GROK_BUILD_API_KEY");
+		expect(description).not.toContain("cursor-acp login");
 	});
 
 	it("reports retries and kept work", () => {

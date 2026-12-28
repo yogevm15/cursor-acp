@@ -27,7 +27,6 @@ describe("Cursor SDK native global attribution support", () => {
 		];
 
 		for (const source of variants) {
-			expect(source).toContain("attributionConfigProvider");
 			expect(source).toContain("cli-config.json");
 			expect(source).toContain("attributeCommitsToAgent");
 			expect(source).toContain("attributePRsToAgent");

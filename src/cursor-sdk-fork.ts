@@ -40,7 +40,7 @@ export async function forkLocalAgent(options: {
 		}
 
 		const agentId = `agent-${randomUUID()}`;
-		const latestCheckpoint = await lastFinishedCheckpoint(source, record);
+		const latestCheckpoint = await settledCheckpoint(source, record);
 		try {
 			await copyCheckpointBlobs(source, target, record.agentId, agentId);
 			const now = Date.now();
@@ -74,14 +74,24 @@ export async function forkLocalAgent(options: {
 
 /**
  * The checkpoint of a running agent can hold a partial turn. Then the fork uses the
- * checkpoint of the last finished run.
+ * checkpoint from before the running turn, or the last finished one when the store does not
+ * have it.
  */
-async function lastFinishedCheckpoint(
+async function settledCheckpoint(
 	store: LocalAgentStore,
 	record: LocalAgentDocument,
 ): Promise<LocalAgentCheckpointRef | null> {
 	if (record.status !== "running" && !record.activeRunId) {
 		return record.latestCheckpoint ?? null;
+	}
+	if (record.activeRunId) {
+		const activeRun = await store.runs.get({
+			agentId: record.agentId,
+			runId: record.activeRunId,
+		});
+		if (activeRun?.startCheckpointRef) {
+			return activeRun.startCheckpointRef;
+		}
 	}
 
 	let latest: { turnNumber: number; checkpoint: LocalAgentCheckpointRef } | undefined;

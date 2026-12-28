@@ -16,8 +16,18 @@ const SHUTDOWN_DEADLINE_MS = 5_000;
 function createCursorAcpClient(client: AgentContext): CursorAcpClient {
 	return {
 		sessionUpdate: (params) => client.notify(methods.client.session.update, params),
-		requestPermission: (params) =>
-			client.request(methods.client.session.requestPermission, params),
+		authStatusUpdate: (params) => client.notify(methods.client.auth.statusUpdate, params),
+		requestPermission: (params, signal) =>
+			client.request(methods.client.session.requestPermission, params, {
+				cancellationSignal: signal,
+				stopWaitingOnCancel: true,
+			}),
+		createElicitation: (params, signal) =>
+			client.request(methods.client.elicitation.create, params, {
+				cancellationSignal: signal,
+				stopWaitingOnCancel: true,
+			}),
+		completeElicitation: (params) => client.notify(methods.client.elicitation.complete, params),
 		readTextFile: (params) => client.request(methods.client.fs.readTextFile, params),
 		writeTextFile: (params) => client.request(methods.client.fs.writeTextFile, params),
 		extMethod: (method, params) => client.request<Record<string, unknown>>(method, params),
@@ -26,12 +36,14 @@ function createCursorAcpClient(client: AgentContext): CursorAcpClient {
 }
 
 /**
- * Builds an ACP v1 `AgentApp` wired to a {@link CursorAcpAgent} instance created per connection.
+ * Builds an ACP v1 `AgentApp` wired to one {@link CursorAcpAgent}. The agent sends its
+ * updates to one client, so the app accepts one connection; create one app per connection.
  */
 export function createCursorAcpApp(
 	options: CursorAcpAgentOptions = {},
 	onAgentCreated?: (agent: CursorAcpAgent) => void,
 ): AgentApp {
+	let connected = false;
 	let instance: CursorAcpAgent | undefined;
 	const requireAgent = (client: AgentContext): CursorAcpAgent => {
 		if (!instance) {
@@ -43,6 +55,12 @@ export function createCursorAcpApp(
 
 	return createAgentApp({ name: "cursor-acp" })
 		.onConnect(({ client }) => {
+			if (connected) {
+				throw new Error(
+					"createCursorAcpApp supports one connection; create one app per connection",
+				);
+			}
+			connected = true;
 			requireAgent(client);
 		})
 		.onRequest(methods.agent.initialize, ({ params, client }) =>
@@ -135,6 +153,7 @@ export function runAcp(): void {
 			.finally(() => process.exit(0));
 	};
 	void connection.closed.then(shutdown);
+	process.stdout.on("error", shutdown);
 	process.once("SIGTERM", shutdown);
 	process.once("SIGINT", shutdown);
 }

@@ -1,28 +1,12 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import type {
-	ClientCapabilities,
-	PromptResponse,
-	RequestPermissionRequest,
-	RequestPermissionResponse,
-	SessionNotification,
-} from "@agentclientprotocol/sdk/unstable";
-import type {
-	ExtendedLoadSessionResponse,
-	ExtendedNewSessionResponse,
-} from "../legacy-session-models.js";
-import {
-	CreateNativeSessionOptions,
-	NativeModeId,
-	NativeSessionBackend,
-	NativeSessionCallbacks,
-} from "../cursor-native-acp-client.js";
+import type { ClientCapabilities, SessionNotification } from "@agentclientprotocol/sdk/unstable";
 import { CursorAcpAgent } from "../cursor-acp-agent.js";
-import type { CursorAcpClient } from "../cursor-acp-client.js";
-import type { CursorStreamEvent, RunPromptOptions } from "../cursor-cli-runner.js";
+import { buildConfigOptions } from "../session-config-options.js";
 import type { SteerOutcome } from "../cursor-runner.js";
+import type { CursorModelDescriptor } from "../model-types.js";
 import {
 	findHistoryForkPoint,
 	readSessionMeta,
@@ -31,490 +15,30 @@ import {
 	recordUserMessage,
 	sessionFilePath,
 } from "../session-storage.js";
-import type { CursorModelDescriptor } from "../slash-commands.js";
+import {
+	assistantText,
+	chunkMessageIds,
+	createAgentTestHarness,
+	FakeClient,
+	historyLines,
+	isAgentText,
+	shellToolCall,
+	successResult,
+	thinkingText,
+	useTempConfigDir,
+	waitForScheduledUpdates,
+} from "./agent-test-harness.js";
 import {
 	agentTestAccess,
-	ensureNativeBackend,
 	getSessionState,
 	initRequest,
 	newSessionRequest,
 } from "./test-support.js";
-import type { LegacyPromptHandler, TestCliRunner } from "./test-support.js";
 
-class FakeClient implements CursorAcpClient {
-	updates: SessionNotification[] = [];
-	permissionCalls: RequestPermissionRequest[] = [];
-	extMethodCalls: { method: string; params: Record<string, unknown> }[] = [];
-	extNotificationCalls: { method: string; params: Record<string, unknown> }[] = [];
-	extMethodResponses: Record<string, Record<string, unknown>> = {};
-
-	async sessionUpdate(params: SessionNotification): Promise<void> {
-		this.updates.push(params);
-	}
-
-	async requestPermission(params: RequestPermissionRequest): Promise<RequestPermissionResponse> {
-		this.permissionCalls.push(params);
-		const allowOption = params.options.find((option) => option.kind.startsWith("allow"));
-		return {
-			outcome: {
-				outcome: "selected",
-				optionId: allowOption?.optionId ?? params.options[0]?.optionId ?? "allow-once",
-			},
-		};
-	}
-
-	async extMethod(
-		method: string,
-		params: Record<string, unknown>,
-	): Promise<Record<string, unknown>> {
-		this.extMethodCalls.push({ method, params });
-		return this.extMethodResponses[method] ?? {};
-	}
-
-	async extNotification(method: string, params: Record<string, unknown>): Promise<void> {
-		this.extNotificationCalls.push({ method, params });
-	}
-
-	async readTextFile(): Promise<{ content: string }> {
-		return { content: "" };
-	}
-
-	async writeTextFile(): Promise<Record<string, never>> {
-		return {};
-	}
-}
-
-class FakeNativeBackend implements NativeSessionBackend {
-	alive = true;
-	closeCalls = 0;
-	createCalls = 0;
-	loadCalls: string[] = [];
-	modeCalls: NativeModeId[] = [];
-	modelCalls: string[] = [];
-	nativeSessionId: string | undefined;
-	promptCalls: string[] = [];
-	promptHandler?: (promptText: string) => Promise<PromptResponse>;
-
-	constructor(
-		readonly options: CreateNativeSessionOptions,
-		readonly callbacks: NativeSessionCallbacks,
-		private readonly index: number,
-		private readonly backendOptions: {
-			createCurrentModelId?: string;
-			createCurrentModeId?: NativeModeId;
-			createSessionBlocker?: Promise<void>;
-			createSessionBlockers?: Array<Promise<void> | undefined>;
-		} = {},
-	) {
-		this.nativeSessionId = `native-${index}`;
-	}
-
-	async cancel(): Promise<void> {}
-
-	async close(): Promise<void> {
-		this.alive = false;
-		this.closeCalls += 1;
-	}
-
-	async createSessionBackend(): Promise<ExtendedNewSessionResponse> {
-		this.createCalls += 1;
-		await (this.backendOptions.createSessionBlocker ??
-			this.backendOptions.createSessionBlockers?.[this.index - 1]);
-		const currentModelId =
-			this.backendOptions.createCurrentModelId ?? this.options.modelId ?? "auto";
-		await this.callbacks.onSessionUpdate({
-			sessionId: this.nativeSessionId!,
-			update: {
-				sessionUpdate: "available_commands_update",
-				availableCommands: [
-					{ name: "commit", description: "Commit helper", input: null },
-					{ name: "mode", description: "Native mode", input: null },
-				],
-			},
-		});
-
-		return {
-			sessionId: this.nativeSessionId!,
-			models: {
-				currentModelId,
-				availableModels: [
-					{
-						modelId: currentModelId,
-						name: currentModelId === "auto" ? "Auto" : currentModelId,
-						description: currentModelId === "auto" ? "Auto" : currentModelId,
-					},
-				],
-			},
-			modes: {
-				currentModeId: this.backendOptions.createCurrentModeId ?? "agent",
-				availableModes: [
-					{ id: "agent", name: "Agent", description: "Agent mode" },
-					{ id: "plan", name: "Plan", description: "Plan mode" },
-					{ id: "ask", name: "Ask", description: "Ask mode" },
-				],
-			},
-		};
-	}
-
-	async loadSessionBackend(nativeSessionId: string): Promise<ExtendedLoadSessionResponse> {
-		this.loadCalls.push(nativeSessionId);
-		this.nativeSessionId = nativeSessionId;
-		await this.callbacks.onSessionUpdate({
-			sessionId: this.nativeSessionId!,
-			update: {
-				sessionUpdate: "available_commands_update",
-				availableCommands: [
-					{ name: "commit", description: "Commit helper", input: null },
-					{ name: "mode", description: "Native mode", input: null },
-				],
-			},
-		});
-
-		return {
-			models: {
-				currentModelId: "gpt-5.4-medium",
-				availableModels: [
-					{ modelId: "gpt-5.4-medium", name: "GPT-5.4", description: "GPT-5.4" },
-					{
-						modelId: "gpt-5.4-medium-fast",
-						name: "GPT-5.4 Fast",
-						description: "GPT-5.4 Fast",
-					},
-					{ modelId: "gpt-5.2", name: "GPT-5.2", description: "GPT-5.2" },
-				],
-			},
-			modes: {
-				currentModeId: "agent",
-				availableModes: [
-					{ id: "agent", name: "Agent", description: "Agent mode" },
-					{ id: "plan", name: "Plan", description: "Plan mode" },
-					{ id: "ask", name: "Ask", description: "Ask mode" },
-				],
-			},
-		};
-	}
-
-	async prompt(promptText: string): Promise<PromptResponse> {
-		this.promptCalls.push(promptText);
-		if (this.promptHandler) {
-			return await this.promptHandler(promptText);
-		}
-
-		return { stopReason: "end_turn" };
-	}
-
-	async restartBackend(): Promise<ExtendedNewSessionResponse> {
-		return await this.createSessionBackend();
-	}
-
-	async setNativeMode(modeId: NativeModeId): Promise<Record<string, never>> {
-		this.modeCalls.push(modeId);
-		await this.callbacks.onSessionUpdate({
-			sessionId: this.nativeSessionId!,
-			update: {
-				sessionUpdate: "current_mode_update",
-				currentModeId: modeId,
-			},
-		});
-		return {};
-	}
-
-	async setNativeModel(modelId: string): Promise<Record<string, never>> {
-		this.modelCalls.push(modelId);
-		return {};
-	}
-
-	/** Simulate native `agent acp` invoking a Cursor extension RPC toward the client. */
-	async simulateNativeExtMethod(
-		method: string,
-		params: Record<string, unknown>,
-	): Promise<Record<string, unknown>> {
-		if (!this.callbacks.onExtMethod) {
-			throw new Error("onExtMethod not wired");
-		}
-
-		return await this.callbacks.onExtMethod(method, params);
-	}
-
-	async simulateNativeExtNotification(
-		method: string,
-		params: Record<string, unknown>,
-	): Promise<void> {
-		if (!this.callbacks.onExtNotification) {
-			throw new Error("onExtNotification not wired");
-		}
-
-		await this.callbacks.onExtNotification(method, params);
-	}
-}
-
-function createAgentTestHarness(
-	backendOptions: {
-		createCurrentModelId?: string;
-		createCurrentModeId?: NativeModeId;
-		createSessionBlocker?: Promise<void>;
-		createSessionBlockers?: Array<Promise<void> | undefined>;
-		models?: CursorModelDescriptor[];
-		promptRetryDelaysMs?: number[];
-		forkChat?: TestCliRunner["forkChat"];
-		getChatCost?: TestCliRunner["getChatCost"];
-		closeChat?: TestCliRunner["closeChat"];
-		dispose?: TestCliRunner["dispose"];
-		/** The login check waits for this promise. */
-		authStatusBlocker?: Promise<void>;
-	} = {},
-) {
-	const backends: FakeNativeBackend[] = [];
-	const client = new FakeClient();
-	let legacyPromptHandler: LegacyPromptHandler | undefined;
-	let steerHandler: ((text: string) => Promise<SteerOutcome>) | undefined;
-	const legacyPromptCalls: {
-		promptText: string;
-		backendSessionId?: string;
-		reviewPolicy?: RunPromptOptions["reviewPolicy"];
-		thinkingLevel?: string;
-		fastValue?: string;
-		contextValue?: string;
-	}[] = [];
-
-	const runner: TestCliRunner = {
-		async createChat() {
-			return "legacy-chat-1";
-		},
-		...(backendOptions.forkChat ? { forkChat: backendOptions.forkChat } : {}),
-		...(backendOptions.getChatCost ? { getChatCost: backendOptions.getChatCost } : {}),
-		...(backendOptions.closeChat ? { closeChat: backendOptions.closeChat } : {}),
-		...(backendOptions.dispose ? { dispose: backendOptions.dispose } : {}),
-		async listModels() {
-			return (
-				backendOptions.models ?? [
-					{ modelId: "auto", name: "Auto", current: true },
-					{ modelId: "gpt-5.4-medium", name: "GPT-5.4" },
-					{ modelId: "gpt-5.4-medium-fast", name: "GPT-5.4 Fast" },
-					{ modelId: "gpt-5.2", name: "GPT-5.2" },
-					{ modelId: "claude-4.5-opus-high", name: "Opus 4.5" },
-				]
-			);
-		},
-		startPrompt(options: RunPromptOptions) {
-			legacyPromptCalls.push({
-				promptText: options.prompt,
-				backendSessionId: options.backendSessionId,
-				reviewPolicy: options.reviewPolicy,
-				thinkingLevel: options.thinkingLevel,
-				fastValue: options.fastValue,
-				contextValue: options.contextValue,
-			});
-			const completed = (async () => {
-				if (legacyPromptHandler) {
-					return await legacyPromptHandler(options.prompt, {
-						backendSessionId: options.backendSessionId,
-						reviewPolicy: options.reviewPolicy,
-						onEvent: options.onEvent,
-					});
-				}
-				return {
-					events: [],
-					resultEvent: { type: "result", subtype: "success", is_error: false },
-					stderr: "",
-					exitCode: 0,
-				};
-			})();
-			return {
-				completed,
-				cancel() {},
-				...(steerHandler ? { steer: steerHandler } : {}),
-			};
-		},
-	};
-
-	const agent = new CursorAcpAgent(client, {
-		auth: {
-			async status() {
-				await backendOptions.authStatusBlocker;
-				return { loggedIn: true as const, account: "u@e", raw: "" };
-			},
-			async ensureLoggedIn() {
-				return { loggedIn: true as const, account: "u@e", raw: "" };
-			},
-			async login() {
-				return { code: 0, stdout: "", stderr: "" };
-			},
-			async logout() {
-				return { code: 0, stdout: "", stderr: "" };
-			},
-		},
-		runner,
-		promptRetryDelaysMs: backendOptions.promptRetryDelaysMs ?? [],
-		costRefreshDelaysMs: [0],
-		createNativeClient(options, callbacks) {
-			const backend = new FakeNativeBackend(
-				options,
-				callbacks,
-				backends.length + 1,
-				backendOptions,
-			);
-			backends.push(backend);
-			return backend;
-		},
-	});
-
-	return {
-		agent,
-		backends,
-		client,
-		legacyPromptCalls,
-		setLegacyPromptHandler(handler: LegacyPromptHandler) {
-			legacyPromptHandler = handler;
-		},
-		setSteerHandler(handler: (text: string) => Promise<SteerOutcome>) {
-			steerHandler = handler;
-		},
-	};
-}
-
-function createLoggedOutAgentTestHarness() {
-	const backends: FakeNativeBackend[] = [];
-	const client = new FakeClient();
-
-	const agent = new CursorAcpAgent(client, {
-		auth: {
-			async status() {
-				return { loggedIn: false as const, raw: "" };
-			},
-			async ensureLoggedIn() {
-				return { loggedIn: false as const, raw: "" };
-			},
-			async login() {
-				return { code: 0, stdout: "", stderr: "" };
-			},
-			async logout() {
-				return { code: 0, stdout: "", stderr: "" };
-			},
-		},
-		runner: {
-			async listModels() {
-				return [{ modelId: "auto", name: "Auto", current: true }];
-			},
-			async createChat() {
-				return "legacy-chat-1";
-			},
-			startPrompt() {
-				return {
-					completed: Promise.resolve({
-						events: [],
-						resultEvent: { type: "result", subtype: "success", is_error: false },
-						stderr: "",
-						exitCode: 0,
-					}),
-					cancel() {},
-				};
-			},
-		},
-		createNativeClient(options, callbacks) {
-			const backend = new FakeNativeBackend(options, callbacks, backends.length + 1);
-			backends.push(backend);
-			return backend;
-		},
-	});
-
-	return { agent, backends, client };
-}
-
-async function startNativeBackend(agent: CursorAcpAgent, sessionId: string): Promise<void> {
-	await ensureNativeBackend(agent, sessionId);
-}
-
-async function waitForScheduledUpdates(): Promise<void> {
-	await new Promise((resolve) => setTimeout(resolve, 0));
-}
-
-function assistantText(text: string): CursorStreamEvent {
-	return { type: "assistant", message: { content: [{ type: "text", text }] } };
-}
-
-function thinkingText(text: string): CursorStreamEvent {
-	return { type: "thinking", subtype: "delta", text };
-}
-
-function shellToolCall(callId: string, subtype: "started" | "completed"): CursorStreamEvent {
-	return {
-		type: "tool_call",
-		subtype,
-		call_id: callId,
-		tool_call: {
-			shellToolCall: {
-				args: { command: "ls" },
-				...(subtype === "completed" ? { result: { success: { stdout: "a.txt" } } } : {}),
-			},
-		},
-	};
-}
-
-function successResult() {
-	return {
-		events: [],
-		resultEvent: { type: "result", subtype: "success", is_error: false },
-		stderr: "",
-		exitCode: 0,
-	};
-}
-
-function isAgentText(text: string): (notification: SessionNotification) => boolean {
-	return (notification) =>
-		notification.update.sessionUpdate === "agent_message_chunk" &&
-		notification.update.content.type === "text" &&
-		notification.update.content.text === text;
-}
-
-/** The ACP `messageId` of each text and thought chunk, as `kind:text:id`. */
-function chunkMessageIds(updates: SessionNotification[]): Array<[string, string, string]> {
-	return updates.flatMap((notification): Array<[string, string, string]> => {
-		const update = notification.update;
-		if (
-			(update.sessionUpdate === "agent_message_chunk" ||
-				update.sessionUpdate === "agent_thought_chunk") &&
-			update.content.type === "text"
-		) {
-			return [[update.sessionUpdate, update.content.text, update.messageId ?? ""]];
-		}
-		return [];
-	});
-}
-
-/** The user and assistant entries of a session history file, as `role: text`. */
-async function historyLines(cwd: string, sessionId: string): Promise<string[]> {
-	const content = await readFile(sessionFilePath(cwd, sessionId), "utf8");
-	return content
-		.trim()
-		.split("\n")
-		.map((line) => JSON.parse(line) as { type: string; message?: { content: string } })
-		.filter((entry) => entry.type === "user" || entry.type === "assistant")
-		.map((entry) => `${entry.type}: ${entry.message?.content ?? ""}`);
-}
-
-const originalCursorAcpConfigDir = process.env.CURSOR_ACP_CONFIG_DIR;
-let tempConfigDir: string | undefined;
-
-beforeEach(async () => {
-	tempConfigDir = await mkdtemp(path.join(os.tmpdir(), "cursor-acp-agent-config-"));
-	process.env.CURSOR_ACP_CONFIG_DIR = tempConfigDir;
-});
-
-afterEach(async () => {
-	if (originalCursorAcpConfigDir) {
-		process.env.CURSOR_ACP_CONFIG_DIR = originalCursorAcpConfigDir;
-	} else {
-		delete process.env.CURSOR_ACP_CONFIG_DIR;
-	}
-	if (tempConfigDir) {
-		await rm(tempConfigDir, { recursive: true, force: true });
-		tempConfigDir = undefined;
-	}
-});
+useTempConfigDir();
 
 describe("CursorAcpAgent", () => {
-	it("handles adapter slash commands without invoking native prompt", async () => {
+	it("handles adapter slash commands without a Cursor run", async () => {
 		const { agent, client, legacyPromptCalls } = createAgentTestHarness();
 
 		await agent.initialize(
@@ -525,7 +49,7 @@ describe("CursorAcpAgent", () => {
 		);
 		const session = await agent.newSession(
 			newSessionRequest({
-				cwd: "/tmp",
+				cwd: "/tmp/project",
 				mcpServers: [],
 			}),
 		);
@@ -542,8 +66,8 @@ describe("CursorAcpAgent", () => {
 		);
 	});
 
-	it("advertises builtin slash commands during newSession without starting native ACP", async () => {
-		const { agent, backends, client } = createAgentTestHarness();
+	it("advertises builtin slash commands during newSession", async () => {
+		const { agent, client } = createAgentTestHarness();
 
 		await agent.initialize(
 			initRequest({
@@ -553,13 +77,12 @@ describe("CursorAcpAgent", () => {
 		);
 		await agent.newSession(
 			newSessionRequest({
-				cwd: "/tmp",
+				cwd: "/tmp/project",
 				mcpServers: [],
 			}),
 		);
 		await waitForScheduledUpdates();
 
-		expect(backends).toHaveLength(0);
 		const commandsUpdate = client.updates.find(
 			(update) => update.update?.sessionUpdate === "available_commands_update",
 		);
@@ -571,125 +94,7 @@ describe("CursorAcpAgent", () => {
 		expect(names ?? []).toContain("mode");
 	});
 
-	it("forwards colliding slash commands to the native backend", async () => {
-		const { agent, legacyPromptCalls } = createAgentTestHarness();
-
-		await agent.initialize(
-			initRequest({
-				protocolVersion: 1,
-				clientCapabilities: {},
-			}),
-		);
-		const session = await agent.newSession(
-			newSessionRequest({
-				cwd: "/tmp",
-				mcpServers: [],
-			}),
-		);
-		await startNativeBackend(agent, session.sessionId);
-
-		const response = await agent.prompt({
-			sessionId: session.sessionId,
-			prompt: [{ type: "text", text: "/mode plan" }],
-		});
-
-		expect(response.stopReason).toBe("end_turn");
-		expect(legacyPromptCalls.map((call) => call.promptText)).toEqual(["/mode plan"]);
-		expect(agentTestAccess(agent).sessions[session.sessionId]?.modeId).toBe("auto-review");
-	});
-
-	it("forwards native slash commands when advertised with a leading slash", async () => {
-		const { agent, legacyPromptCalls } = createAgentTestHarness();
-
-		await agent.initialize(
-			initRequest({
-				protocolVersion: 1,
-				clientCapabilities: {},
-			}),
-		);
-		const session = await agent.newSession(
-			newSessionRequest({
-				cwd: "/tmp",
-				mcpServers: [],
-			}),
-		);
-		await startNativeBackend(agent, session.sessionId);
-
-		agentTestAccess(agent).sessions[session.sessionId].nativeAvailableCommands = [
-			{ name: "/mode", description: "Native mode", input: null },
-		];
-
-		const response = await agent.prompt({
-			sessionId: session.sessionId,
-			prompt: [{ type: "text", text: "/mode ask" }],
-		});
-
-		expect(response.stopReason).toBe("end_turn");
-		expect(legacyPromptCalls.map((call) => call.promptText)).toEqual(["/mode ask"]);
-	});
-
-	it("forwards native mcp slash commands across equivalent spellings", async () => {
-		const { agent, legacyPromptCalls } = createAgentTestHarness();
-
-		await agent.initialize(
-			initRequest({
-				protocolVersion: 1,
-				clientCapabilities: {},
-			}),
-		);
-		const session = await agent.newSession(
-			newSessionRequest({
-				cwd: "/tmp",
-				mcpServers: [],
-			}),
-		);
-		await startNativeBackend(agent, session.sessionId);
-
-		agentTestAccess(agent).sessions[session.sessionId].nativeAvailableCommands = [
-			{ name: "mcp:github:issue", description: "MCP issue helper", input: null },
-		];
-
-		const response = await agent.prompt({
-			sessionId: session.sessionId,
-			prompt: [{ type: "text", text: "/mcp:github:issue 123" }],
-		});
-
-		expect(response.stopReason).toBe("end_turn");
-		expect(legacyPromptCalls.map((call) => call.promptText)).toEqual(["/mcp:github:issue 123"]);
-	});
-
-	it("merges native available commands with wrapper built-ins", async () => {
-		const { agent, client } = createAgentTestHarness();
-
-		await agent.initialize(
-			initRequest({
-				protocolVersion: 1,
-				clientCapabilities: {},
-			}),
-		);
-		const session = await agent.newSession(
-			newSessionRequest({
-				cwd: "/tmp",
-				mcpServers: [],
-			}),
-		);
-		await startNativeBackend(agent, session.sessionId);
-		await new Promise((resolve) => setTimeout(resolve, 0));
-
-		const commandsUpdate = client.updates.find(
-			(update) => update.update?.sessionUpdate === "available_commands_update",
-		);
-		const names =
-			commandsUpdate?.update.sessionUpdate === "available_commands_update"
-				? commandsUpdate.update.availableCommands.map((command) => command.name)
-				: undefined;
-		expect(names ?? []).toContain("help");
-		expect(names ?? []).toContain("mode");
-		expect(names ?? []).toContain("commit");
-		expect((names ?? []).filter((name) => name === "mode")).toHaveLength(1);
-	});
-
-	it("advertises custom slash commands and skills with native command updates", async () => {
+	it("advertises custom slash commands and skills", async () => {
 		const workspace = await mkdtemp(path.join(os.tmpdir(), "cursor-acp-commands-"));
 		await mkdir(path.join(workspace, ".cursor", "commands"), { recursive: true });
 		await mkdir(path.join(workspace, ".cursor", "skills", "workspace-skill"), {
@@ -802,52 +207,10 @@ describe("CursorAcpAgent", () => {
 		}
 	});
 
-	it("forwards native Cursor extension methods to the outer client with wrapper session id", async () => {
-		const { agent, backends, client } = createAgentTestHarness();
-
-		await agent.initialize(
-			initRequest({
-				protocolVersion: 1,
-				clientCapabilities: {},
-			}),
-		);
-		const session = await agent.newSession(
-			newSessionRequest({
-				cwd: "/tmp",
-				mcpServers: [],
-			}),
-		);
-		await startNativeBackend(agent, session.sessionId);
-
-		client.extMethodResponses["cursor/ask_question"] = { picked: "a" };
-		const backend = backends[0]!;
-		const result = await backend.simulateNativeExtMethod("cursor/ask_question", {
-			sessionId: backend.nativeSessionId,
-			questionId: "q1",
+	it("creates sessions before auth and asks for login at the first prompt", async () => {
+		const { agent } = createAgentTestHarness({
+			auth: { status: async () => ({ loggedIn: false, raw: "" }) },
 		});
-
-		expect(result).toEqual({ picked: "a" });
-		expect(client.extMethodCalls).toEqual([
-			{
-				method: "cursor/ask_question",
-				params: { sessionId: session.sessionId, questionId: "q1" },
-			},
-		]);
-
-		await backend.simulateNativeExtNotification("cursor/update_todos", {
-			sessionId: backend.nativeSessionId,
-			todos: [],
-		});
-		expect(client.extNotificationCalls).toEqual([
-			{
-				method: "cursor/update_todos",
-				params: { sessionId: session.sessionId, todos: [] },
-			},
-		]);
-	});
-
-	it("creates sessions before auth and defers native backend startup until first prompt", async () => {
-		const { agent, backends } = createLoggedOutAgentTestHarness();
 
 		await agent.initialize(
 			initRequest({
@@ -858,13 +221,12 @@ describe("CursorAcpAgent", () => {
 
 		const session = await agent.newSession(
 			newSessionRequest({
-				cwd: "/tmp",
+				cwd: "/tmp/project",
 				mcpServers: [],
 			}),
 		);
 
 		expect(session.models?.currentModelId).toBe("auto");
-		expect(backends).toHaveLength(0);
 
 		await expect(
 			agent.prompt({
@@ -872,8 +234,6 @@ describe("CursorAcpAgent", () => {
 				prompt: [{ type: "text", text: "hello" }],
 			}),
 		).rejects.toThrow("Authentication required");
-
-		expect(backends).toHaveLength(0);
 	});
 
 	it("exposes listed models in newSession model listing", async () => {
@@ -888,97 +248,13 @@ describe("CursorAcpAgent", () => {
 
 		const session = await agent.newSession(
 			newSessionRequest({
-				cwd: "/tmp",
+				cwd: "/tmp/project",
 				mcpServers: [],
 			}),
 		);
 
 		expect(session.models?.currentModelId).toBe("auto");
 		expect(session.models?.availableModels.map((model) => model.modelId)).toEqual([
-			"auto",
-			"gpt-5.4-medium",
-			"gpt-5.4-medium-fast",
-			"gpt-5.2",
-			"claude-4.5-opus-high",
-		]);
-	});
-
-	it("returns newSession without starting native backend warm-up", async () => {
-		let unblockWarmup!: () => void;
-		const createSessionBlocker = new Promise<void>((resolve) => {
-			unblockWarmup = resolve;
-		});
-		const { agent, backends } = createAgentTestHarness({ createSessionBlocker });
-
-		await agent.initialize(
-			initRequest({
-				protocolVersion: 1,
-				clientCapabilities: {},
-			}),
-		);
-
-		// An empty workspace, because session setup scans the workspace for skills.
-		const cwd = await mkdtemp(path.join(os.tmpdir(), "cursor-acp-warmup-"));
-		try {
-			const newSessionPromise = agent.newSession({ cwd, mcpServers: [] });
-
-			await expect(
-				Promise.race([
-					newSessionPromise.then((session) => session.models?.currentModelId),
-					new Promise((resolve) => setTimeout(() => resolve("blocked"), 1_000)),
-				]),
-			).resolves.toBe("auto");
-			expect(backends).toHaveLength(0);
-
-			unblockWarmup();
-			await newSessionPromise;
-			await waitForScheduledUpdates();
-		} finally {
-			await rm(cwd, { recursive: true, force: true });
-		}
-	});
-
-	it("prefers CLI model ids over native config-style model ids to avoid duplicates", async () => {
-		const { agent } = createAgentTestHarness();
-
-		await agent.initialize(
-			initRequest({
-				protocolVersion: 1,
-				clientCapabilities: {},
-			}),
-		);
-
-		const session = await agent.newSession(
-			newSessionRequest({
-				cwd: "/tmp",
-				mcpServers: [],
-			}),
-		);
-
-		const internalSession = agentTestAccess(agent).sessions[session.sessionId];
-		await agentTestAccess(agent).applyNativeSessionModelsAndModes(internalSession, {
-			models: {
-				currentModelId: "default[]",
-				availableModels: [
-					{ modelId: "default[]", name: "default", description: "default" },
-					{
-						modelId: "gpt-5.4[reasoning=medium,context=272k,fast=false]",
-						name: "gpt-5.4",
-						description: "gpt-5.4",
-					},
-					{
-						modelId: "gpt-5.4-mini[reasoning=medium]",
-						name: "gpt-5.4-mini",
-						description: "gpt-5.4-mini",
-					},
-				],
-			},
-		});
-
-		expect(internalSession.nativeSessionModels?.currentModelId).toBe("auto");
-		expect(
-			internalSession.nativeSessionModels?.availableModels.map((model) => model.modelId),
-		).toEqual([
 			"auto",
 			"gpt-5.4-medium",
 			"gpt-5.4-medium-fast",
@@ -999,7 +275,7 @@ describe("CursorAcpAgent", () => {
 
 		const session = await agent.newSession(
 			newSessionRequest({
-				cwd: "/tmp",
+				cwd: "/tmp/project",
 				mcpServers: [],
 			}),
 		);
@@ -1019,7 +295,7 @@ describe("CursorAcpAgent", () => {
 
 		const session = await agent.newSession(
 			newSessionRequest({
-				cwd: "/tmp",
+				cwd: "/tmp/project",
 				mcpServers: [],
 				modeId: "auto-review",
 			}),
@@ -1045,7 +321,7 @@ describe("CursorAcpAgent", () => {
 	});
 
 	it("honors requested yolo mode when creating a new session", async () => {
-		const { agent, backends, client } = createAgentTestHarness();
+		const { agent, client, legacyPromptCalls } = createAgentTestHarness();
 
 		await agent.initialize(
 			initRequest({
@@ -1056,7 +332,7 @@ describe("CursorAcpAgent", () => {
 
 		const session = await agent.newSession(
 			newSessionRequest({
-				cwd: "/tmp",
+				cwd: "/tmp/project",
 				mcpServers: [],
 				modeId: "yolo",
 			}),
@@ -1064,42 +340,17 @@ describe("CursorAcpAgent", () => {
 
 		expect(session.modes?.currentModeId).toBe("yolo");
 
-		await startNativeBackend(agent, session.sessionId);
-		backends[0]!.promptHandler = async () => {
-			const response = await backends[0]!.callbacks.onRequestPermission({
-				sessionId: backends[0]!.nativeSessionId!,
-				options: [
-					{
-						optionId: "allow-always",
-						kind: "allow_always",
-						name: "Always allow",
-					},
-				],
-				toolCall: {
-					toolCallId: "t1",
-					title: "`pwd`",
-					rawInput: { command: "pwd" },
-				},
-			});
-			expect(response).toMatchObject({
-				outcome: {
-					outcome: "selected",
-					optionId: "allow-always",
-				},
-			});
-			return { stopReason: "end_turn" };
-		};
-
 		await agent.prompt({
 			sessionId: session.sessionId,
 			prompt: [{ type: "text", text: "run pwd" }],
 		});
 
+		expect(legacyPromptCalls[0]?.reviewPolicy).toBe("run-everything");
 		expect(client.permissionCalls).toHaveLength(0);
 	});
 
 	it("accepts snake_case default_mode from ACP clients", async () => {
-		const { agent, backends, client } = createAgentTestHarness();
+		const { agent, client, legacyPromptCalls } = createAgentTestHarness();
 
 		await agent.initialize(
 			initRequest({
@@ -1110,7 +361,7 @@ describe("CursorAcpAgent", () => {
 
 		const session = await agent.newSession(
 			newSessionRequest({
-				cwd: "/tmp",
+				cwd: "/tmp/project",
 				mcpServers: [],
 				default_mode: "yolo",
 			}),
@@ -1118,42 +369,17 @@ describe("CursorAcpAgent", () => {
 
 		expect(session.modes?.currentModeId).toBe("yolo");
 
-		await startNativeBackend(agent, session.sessionId);
-		backends[0]!.promptHandler = async () => {
-			const response = await backends[0]!.callbacks.onRequestPermission({
-				sessionId: backends[0]!.nativeSessionId!,
-				options: [
-					{
-						optionId: "allow-always",
-						kind: "allow_always",
-						name: "Always allow",
-					},
-				],
-				toolCall: {
-					toolCallId: "t1",
-					title: "`pwd`",
-					rawInput: { command: "pwd" },
-				},
-			});
-			expect(response).toMatchObject({
-				outcome: {
-					outcome: "selected",
-					optionId: "allow-always",
-				},
-			});
-			return { stopReason: "end_turn" };
-		};
-
 		await agent.prompt({
 			sessionId: session.sessionId,
 			prompt: [{ type: "text", text: "run pwd" }],
 		});
 
+		expect(legacyPromptCalls[0]?.reviewPolicy).toBe("run-everything");
 		expect(client.permissionCalls).toHaveLength(0);
 	});
 
 	it("accepts snake_case default_model from ACP clients", async () => {
-		const { agent, backends } = createAgentTestHarness();
+		const { agent } = createAgentTestHarness();
 
 		await agent.initialize(
 			initRequest({
@@ -1164,7 +390,7 @@ describe("CursorAcpAgent", () => {
 
 		const session = await agent.newSession(
 			newSessionRequest({
-				cwd: "/tmp",
+				cwd: "/tmp/project",
 				mcpServers: [],
 				default_model: "gpt-5.2",
 			}),
@@ -1172,12 +398,11 @@ describe("CursorAcpAgent", () => {
 
 		expect(session.models?.currentModelId).toBe("gpt-5.2");
 
-		await startNativeBackend(agent, session.sessionId);
-		expect(backends[0]!.options.modelId).toBe("gpt-5.2");
+		expect(getSessionState(agent, session.sessionId).modelId).toBe("gpt-5.2");
 	});
 
 	it("normalizes legacy default_model syntax from ACP clients", async () => {
-		const { agent, backends } = createAgentTestHarness();
+		const { agent } = createAgentTestHarness();
 
 		await agent.initialize(
 			initRequest({
@@ -1188,7 +413,7 @@ describe("CursorAcpAgent", () => {
 
 		const session = await agent.newSession(
 			newSessionRequest({
-				cwd: "/tmp",
+				cwd: "/tmp/project",
 				mcpServers: [],
 				default_model: "gpt-5.4-medium[fast=true]",
 			}),
@@ -1196,8 +421,7 @@ describe("CursorAcpAgent", () => {
 
 		expect(session.models?.currentModelId).toBe("gpt-5.4-medium-fast");
 
-		await startNativeBackend(agent, session.sessionId);
-		expect(backends[0]!.options.modelId).toBe("gpt-5.4-medium-fast");
+		expect(getSessionState(agent, session.sessionId).modelId).toBe("gpt-5.4-medium-fast");
 	});
 
 	it("accepts default_config_options mode and model from ACP clients", async () => {
@@ -1212,7 +436,7 @@ describe("CursorAcpAgent", () => {
 
 		const session = await agent.newSession(
 			newSessionRequest({
-				cwd: "/tmp",
+				cwd: "/tmp/project",
 				mcpServers: [],
 				default_config_options: {
 					mode: "yolo",
@@ -1232,7 +456,7 @@ describe("CursorAcpAgent", () => {
 	});
 
 	it("accepts fast and thinking defaults from ACP config options", async () => {
-		const { agent, backends } = createAgentTestHarness({
+		const { agent } = createAgentTestHarness({
 			models: [
 				{ modelId: "auto", name: "Auto", current: true },
 				{ modelId: "gpt-5.4-medium", name: "GPT-5.4" },
@@ -1251,7 +475,7 @@ describe("CursorAcpAgent", () => {
 
 		const session = await agent.newSession(
 			newSessionRequest({
-				cwd: "/tmp",
+				cwd: "/tmp/project",
 				mcpServers: [],
 				default_config_options: {
 					model: "gpt-5.4-medium",
@@ -1268,7 +492,7 @@ describe("CursorAcpAgent", () => {
 		});
 		expect(session.configOptions?.find((option) => option.id === "fast")).toMatchObject({
 			currentValue: "true",
-			category: "model_config",
+			category: "speed",
 		});
 		expect(session.configOptions?.map((option) => option.id)).toEqual([
 			"mode",
@@ -1277,8 +501,7 @@ describe("CursorAcpAgent", () => {
 			"thinking",
 		]);
 
-		await startNativeBackend(agent, session.sessionId);
-		expect(backends[0]!.options.modelId).toBe("gpt-5.4-high-fast");
+		expect(getSessionState(agent, session.sessionId).modelId).toBe("gpt-5.4-high-fast");
 	});
 
 	it("exposes fast config when only the base model variant is listed initially", async () => {
@@ -1295,7 +518,7 @@ describe("CursorAcpAgent", () => {
 
 		const session = await agent.newSession(
 			newSessionRequest({
-				cwd: "/tmp",
+				cwd: "/tmp/project",
 				mcpServers: [],
 				default_model: "composer-2.5-fast",
 			}),
@@ -1353,7 +576,7 @@ describe("CursorAcpAgent", () => {
 		);
 		const session = await agent.newSession(
 			newSessionRequest({
-				cwd: "/tmp",
+				cwd: "/tmp/project",
 				mcpServers: [],
 			}),
 		);
@@ -1371,7 +594,7 @@ describe("CursorAcpAgent", () => {
 
 		expect(fast).toMatchObject({
 			type: "boolean",
-			category: "model_config",
+			category: "speed",
 			currentValue: true,
 		});
 		expect(thinking).toMatchObject({
@@ -1434,7 +657,7 @@ describe("CursorAcpAgent", () => {
 		await agent.initialize(initRequest({ clientCapabilities: {} }));
 		const session = await agent.newSession(
 			newSessionRequest({
-				cwd: "/tmp",
+				cwd: "/tmp/project",
 				mcpServers: [],
 				default_config_options: { model: "claude-opus-5-5" },
 			}),
@@ -1455,7 +678,6 @@ describe("CursorAcpAgent", () => {
 					outputTokens: 400,
 					cacheReadTokens: 15_000,
 					cacheWriteTokens: 0,
-					totalTokens: 35_400,
 				},
 				model_calls: 1,
 			});
@@ -1467,22 +689,26 @@ describe("CursorAcpAgent", () => {
 			};
 		});
 		client.updates.length = 0;
-		const response = await agent.prompt({
+		await agent.prompt({
 			sessionId: session.sessionId,
 			prompt: [{ type: "text", text: "hello" }],
 		});
 
 		expect(legacyPromptCalls[0]?.contextValue).toBe("300k");
-		expect(response.usage).toEqual({
-			totalTokens: 35_400,
-			inputTokens: 20_000,
-			outputTokens: 400,
-			cachedReadTokens: 15_000,
-			cachedWriteTokens: 0,
-		});
 		expect(
 			client.updates.find((update) => update.update.sessionUpdate === "usage_update")?.update,
-		).toEqual({ sessionUpdate: "usage_update", used: 20_400, size: 300_000 });
+		).toEqual({
+			sessionUpdate: "usage_update",
+			used: 20_400,
+			size: 300_000,
+			cumulativeUsage: {
+				totalTokens: 20_400,
+				inputTokens: 20_000,
+				outputTokens: 400,
+				cachedReadTokens: 15_000,
+				cachedWriteTokens: 0,
+			},
+		});
 
 		client.updates.length = 0;
 		const contextResponse = await agent.setSessionConfigOption({
@@ -1671,8 +897,8 @@ describe("CursorAcpAgent", () => {
 		});
 	});
 
-	it("does not start native ACP when a config model changes before first prompt", async () => {
-		const { agent, backends } = createAgentTestHarness({
+	it("applies a config model change before the first prompt", async () => {
+		const { agent } = createAgentTestHarness({
 			models: [
 				{ modelId: "auto", name: "Auto" },
 				{ modelId: "gpt-5.3-codex", name: "Codex 5.3", current: true },
@@ -1689,7 +915,7 @@ describe("CursorAcpAgent", () => {
 		);
 		const session = await agent.newSession(
 			newSessionRequest({
-				cwd: "/tmp",
+				cwd: "/tmp/project",
 				mcpServers: [],
 				default_model: "gpt-5.3-codex",
 			}),
@@ -1712,19 +938,11 @@ describe("CursorAcpAgent", () => {
 
 		const internalSession = agentTestAccess(agent).sessions[session.sessionId]!;
 		expect(internalSession.modelId).toBe("composer-2.5-fast");
-		expect(backends).toHaveLength(0);
-		expect(agentTestAccess(agent).buildConfigOptions(internalSession)).toEqual(
-			response.configOptions,
-		);
+		expect(buildConfigOptions(internalSession, {})).toEqual(response.configOptions);
 	});
 
-	it("keeps all config options when mode changes before native warmup completes", async () => {
-		let releaseNativeSession!: () => void;
-		const createSessionBlocker = new Promise<void>((resolve) => {
-			releaseNativeSession = resolve;
-		});
+	it("keeps all config options when mode changes before the first prompt", async () => {
 		const { agent } = createAgentTestHarness({
-			createSessionBlocker,
 			models: [
 				{ modelId: "auto", name: "Auto", current: true },
 				{ modelId: "composer-2.5", name: "Composer 2.5" },
@@ -1732,47 +950,43 @@ describe("CursorAcpAgent", () => {
 			],
 		});
 
-		try {
-			await agent.initialize(
-				initRequest({
-					protocolVersion: 1,
-					clientCapabilities: {},
-				}),
-			);
-			const session = await agent.newSession(
-				newSessionRequest({
-					cwd: "/tmp",
-					mcpServers: [],
-					default_model: "composer-2.5",
-				}),
-			);
+		await agent.initialize(
+			initRequest({
+				protocolVersion: 1,
+				clientCapabilities: {},
+			}),
+		);
+		const session = await agent.newSession(
+			newSessionRequest({
+				cwd: "/tmp/project",
+				mcpServers: [],
+				default_model: "composer-2.5",
+			}),
+		);
 
-			expect(session.configOptions?.map((option) => option.id)).toEqual([
-				"mode",
-				"model",
-				"fast",
-			]);
+		expect(session.configOptions?.map((option) => option.id)).toEqual([
+			"mode",
+			"model",
+			"fast",
+		]);
 
-			const response = await agent.setSessionConfigOption({
-				sessionId: session.sessionId,
-				configId: "mode",
-				value: "yolo",
-			});
+		const response = await agent.setSessionConfigOption({
+			sessionId: session.sessionId,
+			configId: "mode",
+			value: "yolo",
+		});
 
-			expect(response.configOptions.map((option) => option.id)).toEqual([
-				"mode",
-				"model",
-				"fast",
-			]);
-			expect(response.configOptions.find((option) => option.id === "mode")).toMatchObject({
-				currentValue: "yolo",
-			});
-			expect(response.configOptions.find((option) => option.id === "model")).toMatchObject({
-				currentValue: "composer-2.5",
-			});
-		} finally {
-			releaseNativeSession();
-		}
+		expect(response.configOptions.map((option) => option.id)).toEqual([
+			"mode",
+			"model",
+			"fast",
+		]);
+		expect(response.configOptions.find((option) => option.id === "mode")).toMatchObject({
+			currentValue: "yolo",
+		});
+		expect(response.configOptions.find((option) => option.id === "model")).toMatchObject({
+			currentValue: "composer-2.5",
+		});
 	});
 
 	it("restores selected model config when loading a stored session", async () => {
@@ -1850,7 +1064,7 @@ describe("CursorAcpAgent", () => {
 
 		const session = await agent.newSession(
 			newSessionRequest({
-				cwd: "/tmp",
+				cwd: "/tmp/project",
 				mcpServers: [],
 			}),
 		);
@@ -1877,7 +1091,7 @@ describe("CursorAcpAgent", () => {
 
 		const session = await agent.newSession(
 			newSessionRequest({
-				cwd: "/tmp",
+				cwd: "/tmp/project",
 				mcpServers: [],
 			}),
 		);
@@ -1887,7 +1101,7 @@ describe("CursorAcpAgent", () => {
 	});
 
 	it("uses default_model from initialize clientCapabilities._meta when newSession omits it", async () => {
-		const { agent, backends } = createAgentTestHarness();
+		const { agent } = createAgentTestHarness();
 
 		await agent.initialize(
 			initRequest({
@@ -1898,15 +1112,14 @@ describe("CursorAcpAgent", () => {
 
 		const session = await agent.newSession(
 			newSessionRequest({
-				cwd: "/tmp",
+				cwd: "/tmp/project",
 				mcpServers: [],
 			}),
 		);
 
 		expect(session.models?.currentModelId).toBe("gpt-5.2");
 
-		await startNativeBackend(agent, session.sessionId);
-		expect(backends[0]!.options.modelId).toBe("gpt-5.2");
+		expect(getSessionState(agent, session.sessionId).modelId).toBe("gpt-5.2");
 	});
 
 	it("uses environment variables as ultimate fallback for defaults", async () => {
@@ -1924,7 +1137,7 @@ describe("CursorAcpAgent", () => {
 
 			const session = await agent.newSession(
 				newSessionRequest({
-					cwd: "/tmp",
+					cwd: "/tmp/project",
 					mcpServers: [],
 				}),
 			);
@@ -1950,7 +1163,7 @@ describe("CursorAcpAgent", () => {
 
 		const session = await agent.newSession(
 			newSessionRequest({
-				cwd: "/tmp",
+				cwd: "/tmp/project",
 				mcpServers: [],
 				default_mode: "yolo",
 			}),
@@ -1976,8 +1189,8 @@ describe("CursorAcpAgent", () => {
 		});
 	});
 
-	it("records /model before first prompt without starting native ACP", async () => {
-		const { agent, backends } = createAgentTestHarness();
+	it("records /model before first prompt", async () => {
+		const { agent } = createAgentTestHarness();
 
 		await agent.initialize(
 			initRequest({
@@ -1987,12 +1200,10 @@ describe("CursorAcpAgent", () => {
 		);
 		const session = await agent.newSession(
 			newSessionRequest({
-				cwd: "/tmp",
+				cwd: "/tmp/project",
 				mcpServers: [],
 			}),
 		);
-
-		const recordSpy = vi.spyOn(agentTestAccess(agent), "restartBackend");
 
 		const response = await agent.prompt({
 			sessionId: session.sessionId,
@@ -2000,15 +1211,11 @@ describe("CursorAcpAgent", () => {
 		});
 
 		expect(response.stopReason).toBe("end_turn");
-		expect(backends).toHaveLength(0);
-		expect(recordSpy).not.toHaveBeenCalled();
 		expect(agentTestAccess(agent).sessions[session.sessionId]?.modelId).toBe("gpt-5.4-medium");
-
-		recordSpy.mockRestore();
 	});
 
-	it("accepts /model fast variants before first prompt without starting native ACP", async () => {
-		const { agent, backends } = createAgentTestHarness();
+	it("accepts /model fast variants before first prompt", async () => {
+		const { agent } = createAgentTestHarness();
 
 		await agent.initialize(
 			initRequest({
@@ -2018,12 +1225,10 @@ describe("CursorAcpAgent", () => {
 		);
 		const session = await agent.newSession(
 			newSessionRequest({
-				cwd: "/tmp",
+				cwd: "/tmp/project",
 				mcpServers: [],
 			}),
 		);
-
-		const restartSpy = vi.spyOn(agentTestAccess(agent), "restartBackend");
 
 		const response = await agent.prompt({
 			sessionId: session.sessionId,
@@ -2031,17 +1236,13 @@ describe("CursorAcpAgent", () => {
 		});
 
 		expect(response.stopReason).toBe("end_turn");
-		expect(backends).toHaveLength(0);
-		expect(restartSpy).not.toHaveBeenCalled();
 		expect(agentTestAccess(agent).sessions[session.sessionId]?.modelId).toBe(
 			"gpt-5.4-medium-fast",
 		);
-
-		restartSpy.mockRestore();
 	});
 
-	it("accepts legacy /model fast syntax before first prompt without starting native ACP", async () => {
-		const { agent, backends } = createAgentTestHarness();
+	it("accepts legacy /model fast syntax before first prompt", async () => {
+		const { agent } = createAgentTestHarness();
 
 		await agent.initialize(
 			initRequest({
@@ -2051,12 +1252,10 @@ describe("CursorAcpAgent", () => {
 		);
 		const session = await agent.newSession(
 			newSessionRequest({
-				cwd: "/tmp",
+				cwd: "/tmp/project",
 				mcpServers: [],
 			}),
 		);
-
-		const restartSpy = vi.spyOn(agentTestAccess(agent), "restartBackend");
 
 		const response = await agent.prompt({
 			sessionId: session.sessionId,
@@ -2064,16 +1263,12 @@ describe("CursorAcpAgent", () => {
 		});
 
 		expect(response.stopReason).toBe("end_turn");
-		expect(backends).toHaveLength(0);
-		expect(restartSpy).not.toHaveBeenCalled();
 		expect(agentTestAccess(agent).sessions[session.sessionId]?.modelId).toBe(
 			"gpt-5.4-medium-fast",
 		);
-
-		restartSpy.mockRestore();
 	});
 
-	it("forwards permission requests in default mode", async () => {
+	it("reports a transport failure after a refused tool call", async () => {
 		const { agent, client, setLegacyPromptHandler } = createAgentTestHarness();
 
 		await agent.initialize(
@@ -2084,108 +1279,7 @@ describe("CursorAcpAgent", () => {
 		);
 		const session = await agent.newSession(
 			newSessionRequest({
-				cwd: "/tmp",
-				mcpServers: [],
-			}),
-		);
-
-		setLegacyPromptHandler(async (_promptText, options) => {
-			await options.onEvent?.({
-				type: "tool_call",
-				subtype: "started",
-				call_id: "t1",
-				tool_call: {
-					shellToolCall: {
-						args: { command: "pwd" },
-					},
-				},
-			});
-			await options.onEvent?.({
-				type: "tool_call",
-				subtype: "completed",
-				call_id: "t1",
-				tool_call: {
-					shellToolCall: {
-						args: { command: "pwd" },
-						result: { rejected: { command: "pwd", reason: "need approval" } },
-					},
-				},
-			});
-			return {
-				events: [],
-				resultEvent: { type: "result", subtype: "success", is_error: false },
-				stderr: "",
-				exitCode: 0,
-			};
-		});
-
-		await agent.prompt({
-			sessionId: session.sessionId,
-			prompt: [{ type: "text", text: "run pwd" }],
-		});
-
-		expect(client.permissionCalls).toHaveLength(1);
-		expect(client.permissionCalls[0]!.toolCall.title).toBe("pwd");
-	});
-
-	it("surfaces rejected stream-json tool calls to the client in auto-review mode", async () => {
-		const { agent, client, setLegacyPromptHandler } = createAgentTestHarness();
-
-		await agent.initialize(
-			initRequest({
-				protocolVersion: 1,
-				clientCapabilities: {},
-			}),
-		);
-		const session = await agent.newSession(
-			newSessionRequest({
-				cwd: "/tmp",
-				mcpServers: [],
-				modeId: "auto-review",
-			}),
-		);
-
-		setLegacyPromptHandler(async (_promptText, options) => {
-			await options.onEvent?.({
-				type: "tool_call",
-				subtype: "completed",
-				call_id: "t1",
-				tool_call: {
-					shellToolCall: {
-						args: { command: "rm -rf /" },
-						result: { rejected: { command: "rm -rf /", reason: "blocked" } },
-					},
-				},
-			});
-			return {
-				events: [],
-				resultEvent: { type: "result", subtype: "success", is_error: false },
-				stderr: "",
-				exitCode: 0,
-			};
-		});
-
-		await agent.prompt({
-			sessionId: session.sessionId,
-			prompt: [{ type: "text", text: "delete everything" }],
-		});
-
-		expect(client.permissionCalls).toHaveLength(1);
-		expect(client.permissionCalls[0]!.toolCall.title).toBe("rm -rf /");
-	});
-
-	it("does not turn a transport failure into an approval retry", async () => {
-		const { agent, client, setLegacyPromptHandler } = createAgentTestHarness();
-
-		await agent.initialize(
-			initRequest({
-				protocolVersion: 1,
-				clientCapabilities: {},
-			}),
-		);
-		const session = await agent.newSession(
-			newSessionRequest({
-				cwd: "/tmp",
+				cwd: "/tmp/project",
 				mcpServers: [],
 			}),
 		);
@@ -2224,362 +1318,6 @@ describe("CursorAcpAgent", () => {
 		expect(client.permissionCalls).toHaveLength(0);
 	});
 
-	it("auto-approves permission requests in yolo mode", async () => {
-		const { agent, backends, client } = createAgentTestHarness();
-
-		await agent.initialize(
-			initRequest({
-				protocolVersion: 1,
-				clientCapabilities: {},
-			}),
-		);
-		const session = await agent.newSession(
-			newSessionRequest({
-				cwd: "/tmp",
-				mcpServers: [],
-			}),
-		);
-		await startNativeBackend(agent, session.sessionId);
-		await agent.setSessionMode({
-			sessionId: session.sessionId,
-			modeId: "yolo",
-		});
-
-		backends[0]!.promptHandler = async () => {
-			const response = await backends[0]!.callbacks.onRequestPermission({
-				sessionId: backends[0]!.nativeSessionId!,
-				options: [
-					{
-						optionId: "allow-always",
-						kind: "allow_always",
-						name: "Always allow",
-					},
-				],
-				toolCall: {
-					toolCallId: "t1",
-					title: "`pwd`",
-					rawInput: { command: "pwd" },
-				},
-			});
-			expect(response.outcome.outcome).toBe("selected");
-			expect(response).toMatchObject({
-				outcome: {
-					outcome: "selected",
-					optionId: "allow-always",
-				},
-			});
-			return { stopReason: "end_turn" };
-		};
-
-		await agent.prompt({
-			sessionId: session.sessionId,
-			prompt: [{ type: "text", text: "run pwd" }],
-		});
-
-		expect(client.permissionCalls).toHaveLength(0);
-	});
-
-	it("forwards permission requests in auto-review mode instead of auto-approving", async () => {
-		const { agent, backends, client } = createAgentTestHarness();
-
-		await agent.initialize(
-			initRequest({
-				protocolVersion: 1,
-				clientCapabilities: {},
-			}),
-		);
-		const session = await agent.newSession(
-			newSessionRequest({
-				cwd: "/tmp",
-				mcpServers: [],
-				modeId: "auto-review",
-			}),
-		);
-
-		await startNativeBackend(agent, session.sessionId);
-		const response = await backends[0]!.callbacks.onRequestPermission({
-			sessionId: backends[0]!.nativeSessionId!,
-			options: [
-				{
-					optionId: "allow-always",
-					kind: "allow_always",
-					name: "Always allow",
-				},
-			],
-			toolCall: {
-				toolCallId: "t1",
-				title: "`pwd`",
-				rawInput: { command: "pwd" },
-			},
-		});
-
-		expect(response).toMatchObject({
-			outcome: {
-				outcome: "selected",
-				optionId: "allow-always",
-			},
-		});
-		expect(client.permissionCalls).toHaveLength(1);
-	});
-
-	it("auto-approves edit-with-diff permission requests in yolo mode", async () => {
-		const { agent, backends, client } = createAgentTestHarness();
-
-		await agent.initialize(
-			initRequest({
-				protocolVersion: 1,
-				clientCapabilities: {},
-			}),
-		);
-		const session = await agent.newSession(
-			newSessionRequest({
-				cwd: "/tmp",
-				mcpServers: [],
-			}),
-		);
-		await startNativeBackend(agent, session.sessionId);
-		await agent.setSessionMode({
-			sessionId: session.sessionId,
-			modeId: "yolo",
-		});
-
-		backends[0]!.promptHandler = async () => {
-			const response = await backends[0]!.callbacks.onRequestPermission({
-				sessionId: backends[0]!.nativeSessionId!,
-				options: [
-					{
-						optionId: "approved",
-						kind: "allow_once",
-						name: "Yes",
-					},
-					{
-						optionId: "abort",
-						kind: "reject_once",
-						name: "No, provide feedback",
-					},
-				],
-				toolCall: {
-					toolCallId: "patch-1",
-					kind: "edit",
-					title: "Edit foo.ts",
-					content: [
-						{
-							type: "diff",
-							path: "/tmp/foo.ts",
-							oldText: "a",
-							newText: "b",
-						},
-					],
-				},
-			});
-			expect(response).toMatchObject({
-				outcome: { outcome: "selected", optionId: "approved" },
-			});
-			return { stopReason: "end_turn" };
-		};
-
-		await agent.prompt({
-			sessionId: session.sessionId,
-			prompt: [{ type: "text", text: "change foo" }],
-		});
-
-		expect(client.permissionCalls).toHaveLength(0);
-	});
-
-	it("maps wrapper plan mode to native plan mode and emits updates", async () => {
-		const { agent, backends, client } = createAgentTestHarness();
-
-		await agent.initialize(
-			initRequest({
-				protocolVersion: 1,
-				clientCapabilities: {},
-			}),
-		);
-		const session = await agent.newSession(
-			newSessionRequest({
-				cwd: "/tmp",
-				mcpServers: [],
-			}),
-		);
-		await startNativeBackend(agent, session.sessionId);
-
-		await agent.setSessionMode({
-			sessionId: session.sessionId,
-			modeId: "plan",
-		});
-
-		expect(backends[0]!.modeCalls).toContain("plan");
-		expect(
-			client.updates.some(
-				(update) =>
-					update.update?.sessionUpdate === "current_mode_update" &&
-					update.update?.currentModeId === "plan",
-			),
-		).toBe(true);
-	});
-
-	it("normalizes native execute tool calls to text when terminal_output is unsupported", async () => {
-		const { agent, backends, client } = createAgentTestHarness();
-
-		await agent.initialize(
-			initRequest({
-				protocolVersion: 1,
-				clientCapabilities: {},
-			}),
-		);
-		const session = await agent.newSession(
-			newSessionRequest({
-				cwd: "/tmp",
-				mcpServers: [],
-			}),
-		);
-		await startNativeBackend(agent, session.sessionId);
-
-		await backends[0]!.callbacks.onSessionUpdate({
-			sessionId: backends[0]!.nativeSessionId!,
-			update: {
-				sessionUpdate: "tool_call",
-				toolCallId: "t1",
-				kind: "execute",
-				title: "Terminal",
-				status: "in_progress",
-				rawInput: {
-					command: "pwd",
-				},
-				content: [{ type: "terminal", terminalId: "cursor-shell-t1" }],
-				_meta: {
-					terminal_info: {
-						terminal_id: "cursor-shell-t1",
-						cwd: "/tmp",
-					},
-				},
-			},
-		});
-
-		await backends[0]!.callbacks.onSessionUpdate({
-			sessionId: backends[0]!.nativeSessionId!,
-			update: {
-				sessionUpdate: "tool_call_update",
-				toolCallId: "t1",
-				kind: "execute",
-				status: "completed",
-				rawOutput: "/tmp\n",
-				content: [{ type: "terminal", terminalId: "cursor-shell-t1" }],
-				_meta: {
-					terminal_output: {
-						terminal_id: "cursor-shell-t1",
-						data: "/tmp\n",
-					},
-					terminal_exit: {
-						terminal_id: "cursor-shell-t1",
-						exit_code: 0,
-						signal: null,
-					},
-				},
-			},
-		});
-
-		const started = client.updates.find(
-			(u) => u.update.sessionUpdate === "tool_call" && u.update.toolCallId === "t1",
-		);
-		if (started?.update.sessionUpdate !== "tool_call") {
-			throw new Error("Expected tool_call update");
-		}
-		expect(started.update.title).toBe("pwd");
-		expect(
-			started?.update.sessionUpdate === "tool_call"
-				? started.update._meta?.terminal_info
-				: undefined,
-		).toBeUndefined();
-		expect(
-			started?.update.sessionUpdate === "tool_call" ? started.update.content : undefined,
-		).toEqual([
-			{
-				type: "content",
-				content: { type: "text", text: "```sh\npwd\n```\n\nCurrent directory:\n/tmp" },
-			},
-		]);
-
-		const completed = client.updates.filter(
-			(u) =>
-				(u.update.sessionUpdate === "tool_call" ||
-					u.update.sessionUpdate === "tool_call_update") &&
-				u.update.toolCallId === "t1",
-		)[1];
-		expect(
-			completed?.update.sessionUpdate === "tool_call_update"
-				? completed.update._meta?.terminal_output
-				: undefined,
-		).toBeUndefined();
-		expect(
-			completed?.update.sessionUpdate === "tool_call_update"
-				? completed.update._meta?.terminal_exit
-				: undefined,
-		).toBeUndefined();
-		expect(
-			completed?.update.sessionUpdate === "tool_call_update"
-				? completed.update.content
-				: undefined,
-		).toEqual([
-			{
-				type: "content",
-				content: { type: "text", text: "```\n/tmp\n```" },
-			},
-		]);
-	});
-
-	it("still normalizes shell-like terminal updates to text even when terminal_output is supported", async () => {
-		const { agent, backends, client } = createAgentTestHarness();
-
-		await agent.initialize(
-			initRequest({
-				protocolVersion: 1,
-				clientCapabilities: { _meta: { terminal_output: true } },
-			}),
-		);
-		const session = await agent.newSession(
-			newSessionRequest({
-				cwd: "/tmp",
-				mcpServers: [],
-			}),
-		);
-		await startNativeBackend(agent, session.sessionId);
-
-		await backends[0]!.callbacks.onSessionUpdate({
-			sessionId: backends[0]!.nativeSessionId!,
-			update: {
-				sessionUpdate: "tool_call",
-				toolCallId: "t2",
-				kind: "execute",
-				title: "Terminal",
-				status: "in_progress",
-				rawInput: {
-					command: "pwd",
-				},
-				content: [{ type: "terminal", terminalId: "cursor-shell-t2" }],
-				_meta: {
-					terminal_info: {
-						terminal_id: "cursor-shell-t2",
-						cwd: "/tmp",
-					},
-				},
-			},
-		});
-
-		const started = client.updates.find(
-			(u) => u.update.sessionUpdate === "tool_call" && u.update.toolCallId === "t2",
-		);
-		expect(
-			started?.update.sessionUpdate === "tool_call" ? started.update.content : undefined,
-		).toEqual([
-			{
-				type: "content",
-				content: { type: "text", text: "```sh\npwd\n```\n\nCurrent directory:\n/tmp" },
-			},
-		]);
-		expect(started?.update?._meta?.terminal_info).toBeUndefined();
-	});
-
 	describe("prompts during a running turn", () => {
 		async function startBlockedTurn(
 			options: {
@@ -2599,7 +1337,7 @@ describe("CursorAcpAgent", () => {
 				}),
 			);
 			const session = await harness.agent.newSession(
-				newSessionRequest({ cwd: "/tmp", mcpServers: [] }),
+				newSessionRequest({ cwd: "/tmp/project", mcpServers: [] }),
 			);
 
 			const releases: Array<() => void> = [];
@@ -2625,14 +1363,10 @@ describe("CursorAcpAgent", () => {
 				sessionId: session.sessionId,
 				prompt: [{ type: "text", text: "run something" }],
 			});
-			while (harness.legacyPromptCalls.length === 0) {
-				await new Promise((resolve) => setTimeout(resolve, 0));
-			}
+			await vi.waitFor(() => expect(harness.legacyPromptCalls).not.toHaveLength(0));
 
 			const releaseNext = async () => {
-				while (releases.length === 0) {
-					await new Promise((resolve) => setTimeout(resolve, 0));
-				}
+				await vi.waitFor(() => expect(releases).not.toHaveLength(0));
 				releases.shift()?.();
 			};
 			return { ...harness, session, first, releaseNext };
@@ -2672,9 +1406,7 @@ describe("CursorAcpAgent", () => {
 				sessionId: session.sessionId,
 				prompt: [{ type: "text", text: "also do this" }],
 			});
-			while (steered.length === 0) {
-				await new Promise((resolve) => setTimeout(resolve, 0));
-			}
+			await vi.waitFor(() => expect(steered).not.toHaveLength(0));
 			await releaseNext();
 
 			await expect(first).resolves.toMatchObject({ stopReason: "end_turn" });
@@ -2811,7 +1543,6 @@ describe("CursorAcpAgent", () => {
 				sessionId: session.sessionId,
 				prompt: [{ type: "text", text: "second" }],
 			});
-			await new Promise((resolve) => setTimeout(resolve, 0));
 			expect(legacyPromptCalls).toHaveLength(1);
 
 			await releaseNext();
@@ -2833,7 +1564,6 @@ describe("CursorAcpAgent", () => {
 				sessionId: session.sessionId,
 				prompt: [{ type: "text", text: "/mode yolo" }],
 			});
-			await new Promise((resolve) => setTimeout(resolve, 0));
 			await releaseNext();
 
 			await expect(first).resolves.toMatchObject({ stopReason: "end_turn" });
@@ -2861,7 +1591,9 @@ describe("CursorAcpAgent", () => {
 				return "complete_delivered";
 			});
 			await harness.agent.initialize(initRequest());
-			const session = await harness.agent.newSession(newSessionRequest({ cwd: "/tmp" }));
+			const session = await harness.agent.newSession(
+				newSessionRequest({ cwd: "/tmp/project" }),
+			);
 
 			const turn = harness.agent.prompt({
 				sessionId: session.sessionId,
@@ -2887,7 +1619,9 @@ describe("CursorAcpAgent", () => {
 			const harness = createAgentTestHarness();
 			harness.setSteerHandler(async () => "complete_delivered");
 			await harness.agent.initialize(initRequest());
-			const session = await harness.agent.newSession(newSessionRequest({ cwd: "/tmp" }));
+			const session = await harness.agent.newSession(
+				newSessionRequest({ cwd: "/tmp/project" }),
+			);
 			let deliver!: () => void;
 			const delivered = new Promise<void>((resolve) => {
 				deliver = resolve;
@@ -2903,9 +1637,9 @@ describe("CursorAcpAgent", () => {
 				sessionId: session.sessionId,
 				prompt: [{ type: "text", text: "do it" }],
 			});
-			while (!harness.client.updates.some(isAgentText("Working on it."))) {
-				await new Promise((resolve) => setTimeout(resolve, 0));
-			}
+			await vi.waitFor(() =>
+				expect(harness.client.updates.some(isAgentText("Working on it."))).toBe(true),
+			);
 			await harness.agent.extMethod("_session/steering", {
 				sessionId: session.sessionId,
 				prompt: [{ type: "text", text: "and that" }],
@@ -2913,7 +1647,7 @@ describe("CursorAcpAgent", () => {
 			deliver();
 			await turn;
 
-			expect(await historyLines("/tmp", session.sessionId)).toEqual([
+			expect(await historyLines("/tmp/project", session.sessionId)).toEqual([
 				"user: do it",
 				"assistant: Working on it.",
 				"user: and that",
@@ -2927,12 +1661,10 @@ describe("CursorAcpAgent", () => {
 
 			const resumed = agent.resumeSession({
 				sessionId: session.sessionId,
-				cwd: "/tmp",
+				cwd: "/tmp/project",
 				mcpServers: [],
 			});
-			while (!previous.cancelled) {
-				await new Promise((resolve) => setTimeout(resolve, 0));
-			}
+			await vi.waitFor(() => expect(previous.activeTurn?.signal.aborted).toBe(true));
 			await releaseNext();
 			await resumed;
 
@@ -2980,7 +1712,6 @@ describe("CursorAcpAgent", () => {
 				sessionId: session.sessionId,
 				prompt: [{ type: "text", text: "second" }],
 			});
-			await new Promise((resolve) => setTimeout(resolve, 0));
 			await agent.cancel({ sessionId: session.sessionId });
 			await releaseNext();
 
@@ -3001,7 +1732,7 @@ describe("CursorAcpAgent", () => {
 		);
 		const session = await agent.newSession(
 			newSessionRequest({
-				cwd: "/tmp",
+				cwd: "/tmp/project",
 				mcpServers: [],
 			}),
 		);
@@ -3024,9 +1755,7 @@ describe("CursorAcpAgent", () => {
 			sessionId: session.sessionId,
 			prompt: [{ type: "text", text: "run something" }],
 		});
-		while (legacyPromptCalls.length === 0) {
-			await new Promise((resolve) => setTimeout(resolve, 0));
-		}
+		await vi.waitFor(() => expect(legacyPromptCalls).not.toHaveLength(0));
 
 		await expect(
 			agent.unstable_setSessionModel({
@@ -3040,7 +1769,7 @@ describe("CursorAcpAgent", () => {
 	});
 
 	it("does not replay stored history when resuming", async () => {
-		const { agent, backends, client } = createAgentTestHarness();
+		const { agent, client } = createAgentTestHarness();
 		await recordUserMessage("/tmp/project", "session-1", "hello");
 		await recordAssistantMessage("/tmp/project", "session-1", "world");
 		await agent.initialize(initRequest());
@@ -3048,7 +1777,6 @@ describe("CursorAcpAgent", () => {
 		await agent.resumeSession({ sessionId: "session-1", cwd: "/tmp/project", mcpServers: [] });
 		await waitForScheduledUpdates();
 
-		expect(backends).toHaveLength(0);
 		expect(
 			client.updates.filter(
 				(u) =>
@@ -3085,18 +1813,7 @@ describe("CursorAcpAgent", () => {
 	});
 
 	describe("saved Cursor agents", () => {
-		let tempRoot: string;
 		const noticeCapabilities = { session: { notices: {} } } as ClientCapabilities;
-
-		beforeEach(async () => {
-			tempRoot = await mkdtemp(path.join(os.tmpdir(), "cursor-acp-agent-fork-"));
-			process.env.CURSOR_ACP_CONFIG_DIR = tempRoot;
-		});
-
-		afterEach(async () => {
-			delete process.env.CURSOR_ACP_CONFIG_DIR;
-			await rm(tempRoot, { recursive: true, force: true });
-		});
 
 		async function seedSourceSession() {
 			await recordSessionMeta("/tmp/source", "source", {
@@ -3385,9 +2102,9 @@ describe("CursorAcpAgent", () => {
 				sessionId: session.sessionId,
 				prompt: [{ type: "text", text: "go" }],
 			});
-			while (!client.updates.some(isAgentText("Half of the answer"))) {
-				await new Promise((resolve) => setTimeout(resolve, 0));
-			}
+			await vi.waitFor(() =>
+				expect(client.updates.some(isAgentText("Half of the answer"))).toBe(true),
+			);
 			await agent.cancel({ sessionId: session.sessionId });
 			release();
 
@@ -3538,7 +2255,7 @@ describe("CursorAcpAgent", () => {
 			await agent.initialize(initRequest());
 
 			await expect(
-				agent.unstable_forkSession({ sessionId: "missing", cwd: "/tmp" }),
+				agent.unstable_forkSession({ sessionId: "missing", cwd: "/tmp/project" }),
 			).rejects.toThrow("Invalid params");
 		});
 
@@ -3581,7 +2298,7 @@ describe("CursorAcpAgent", () => {
 					clientCapabilities: notices ? { session: { notices } } : {},
 				}),
 			);
-			await agent.loadSession({ sessionId: "missing", cwd: "/tmp", mcpServers: [] });
+			await agent.loadSession({ sessionId: "missing", cwd: "/tmp/project", mcpServers: [] });
 			await waitForScheduledUpdates();
 
 			const notice = client.updates.find((u) => u.update.sessionUpdate === "notice");
@@ -3606,7 +2323,7 @@ describe("CursorAcpAgent", () => {
 					clientCapabilities: subagents ? { subagents } : {},
 				}),
 			);
-			const session = await agent.newSession(newSessionRequest({ cwd: "/tmp" }));
+			const session = await agent.newSession(newSessionRequest({ cwd: "/tmp/project" }));
 			setLegacyPromptHandler(async (_prompt, { onEvent }) => {
 				await onEvent?.({
 					type: "tool_call",
@@ -3690,7 +2407,9 @@ describe("CursorAcpAgent", () => {
 					clientCapabilities: { session: { notices: {} } },
 				}),
 			);
-			const session = await harness.agent.newSession(newSessionRequest({ cwd: "/tmp" }));
+			const session = await harness.agent.newSession(
+				newSessionRequest({ cwd: "/tmp/project" }),
+			);
 			return { ...harness, sessionId: session.sessionId };
 		}
 

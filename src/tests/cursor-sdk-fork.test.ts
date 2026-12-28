@@ -133,6 +133,34 @@ describe("forkLocalAgent", () => {
 		});
 	});
 
+	it("keeps the context when a fork is forked during its first turn", async () => {
+		const startCheckpointRef = { schemaVersion: 1, rootBlobId: "blob-a" } as const;
+		const store = await seedSource({ status: "running", activeRunId: "run-1" });
+		await store.runs.create({
+			run: {
+				runId: "run-1",
+				agentId: SOURCE_ID,
+				turnNumber: 1,
+				status: "running",
+				createdAt: 1,
+				updatedAt: 1,
+				startCheckpointRef,
+				latestCheckpointRef: { schemaVersion: 1, rootBlobId: "blob-b" },
+			},
+		});
+
+		const forkId = await forkLocalAgent({
+			agentId: SOURCE_ID,
+			sourceWorkspace: "/work/source",
+			workspace: "/work/source",
+			openStore,
+		});
+
+		expect(await store.agents.get({ agentId: forkId! })).toMatchObject({
+			latestCheckpoint: startCheckpointRef,
+		});
+	});
+
 	it("returns undefined when the source agent is not in the store", async () => {
 		await expect(
 			forkLocalAgent({

@@ -1,9 +1,9 @@
-import { describe, expect, it } from "vitest";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { describe, expect, it, vi } from "vitest";
+import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
-	availableSlashCommands,
+	mergeAvailableSlashCommands,
 	handleSlashCommand,
 	isBuiltInSlashCommand,
 	loadCustomSlashCommands,
@@ -12,6 +12,7 @@ import {
 	resolveCustomSlashCommandPrompt,
 	resolveSkillSlashCommandPrompt,
 } from "../slash-commands.js";
+import { parseLeadingSlashCommand } from "../prompt-conversion.js";
 
 const mockAuth = {
 	async status() {
@@ -27,6 +28,19 @@ const mockAuth = {
 		return { loggedIn: true as const, account: "user@example.com", raw: "" };
 	},
 };
+
+function customCommand(name: string, template: string) {
+	return { name, description: `Custom ${name}`, template, sourcePath: `/tmp/${name}.md` };
+}
+
+async function withTempRoot(run: (root: string) => Promise<void>): Promise<void> {
+	const root = await mkdtemp(path.join(os.tmpdir(), "cursor-acp-test-"));
+	try {
+		await run(root);
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+}
 
 describe("slash commands", () => {
 	it("knows which commands the adapter answers itself", () => {
@@ -77,7 +91,8 @@ describe("slash commands", () => {
 		expect(result.responseText).toMatch(/^@raphael\/cursor-acp \d+\.\d+\.\d+\nBuilt: \d{4}-/);
 		expect(result.responseText).toContain(`Process: ${process.pid}`);
 		expect(
-			availableSlashCommands().find((command) => command.name === "version")?.description,
+			mergeAvailableSlashCommands().find((command) => command.name === "version")
+				?.description,
 		).toMatch(/\(\d+\.\d+\.\d+\+\d{14}\)$/);
 	});
 
@@ -182,22 +197,6 @@ describe("slash commands", () => {
 		expect(session.modeId).toBe("default");
 	});
 
-	it("prefers native command metadata over built-in command metadata", () => {
-		const commands = availableSlashCommands([
-			{
-				name: "model",
-				description: "Native model command",
-				input: { hint: "<native-model>" },
-			},
-		]);
-
-		expect(commands.find((command) => command.name === "model")).toEqual({
-			name: "model",
-			description: "Native model command",
-			input: { hint: "<native-model>" },
-		});
-	});
-
 	it("loads custom slash commands from workspace and home", async () => {
 		const tempRoot = await mkdtemp(path.join(os.tmpdir(), "cursor-acp-test-"));
 		const workspace = path.join(tempRoot, "workspace");
@@ -265,37 +264,25 @@ describe("slash commands", () => {
 		expect(prompt).toContain("Price: $20");
 	});
 
-	it("keeps wrapper built-ins only when native commands do not collide", () => {
-		const commands = availableSlashCommands([
-			{ name: "mode", description: "native mode", input: null },
-			{ name: "commit", description: "commit helper", input: null },
-		]);
-
-		expect(commands.find((command) => command.name === "mode")?.description).toBe(
-			"native mode",
-		);
-		expect(commands.some((command) => command.name === "commit")).toBe(true);
-		expect(commands.some((command) => command.name === "help")).toBe(true);
-	});
-
 	it("lists merged command metadata in /help output", async () => {
 		const result = await handleSlashCommand("help", "", {
 			session: { modelId: "auto", modeId: "default" },
 			auth: mockAuth,
 			listModels: async () => [],
-			availableCommands: availableSlashCommands([
+			availableCommands: mergeAvailableSlashCommands([
 				{
-					name: "model",
-					description: "Native model command",
-					input: { hint: "<native-model>" },
+					name: "commit",
+					description: "commit helper",
+					argumentHint: "<scope>",
+					template: "",
+					sourcePath: "/tmp/commit.md",
 				},
-				{ name: "commit", description: "commit helper", input: null },
 			]),
 		});
 
 		expect(result.handled).toBe(true);
-		expect(result.responseText).toContain("/model <native-model>");
-		expect(result.responseText).toContain("/commit");
+		expect(result.responseText).toContain("/model <model-id>");
+		expect(result.responseText).toContain("/commit <scope>");
 		expect(result.responseText).toContain("/help");
 	});
 
@@ -304,5 +291,190 @@ describe("slash commands", () => {
 		expect(normalizeSlashCommandName("/mode")).toBe("mode");
 		expect(normalizeSlashCommandName("mcp:github:issue")).toBe("github:issue");
 		expect(normalizeSlashCommandName("/github:issue (MCP)")).toBe("github:issue");
+	});
+
+	it.each([
+		["Do: $ARGUMENTS", "price is $5 not $6", "Do: price is $5 not $6"],
+		["Do: $ARGUMENTS", "regex $& and $$ and $'", "Do: regex $& and $$ and $'"],
+		["A $1 B $2", "'use $2' x", "A use $2 B x"],
+		["A $1 B $2", "only", "A only B"],
+		["cost $$1", "hello", "cost $1\n\nhello"],
+		["Plain\n", "", "Plain"],
+	])("expands %j with the arguments %j", (template, args, expected) => {
+		expect(resolveCustomSlashCommandPrompt("c", args, [customCommand("c", template)])).toBe(
+			expected,
+		);
+	});
+
+	it.each([
+		["Auto-review", "auto-review"],
+		["Yolo", "yolo"],
+		["Ask", "ask"],
+		["Plan", "plan"],
+	])("accepts the display name %s for /mode", async (name, modeId) => {
+		const session = { modeId: "default" as const };
+		await handleSlashCommand("mode", name, {
+			session,
+			auth: mockAuth,
+			listModels: async () => [],
+		});
+		expect(session.modeId).toBe(modeId);
+	});
+
+	it("does not advertise custom commands and skills that a built-in command hides", () => {
+		const skill = {
+			name: "Status",
+			description: "Project status",
+			template: "Report the status.",
+			sourcePath: "/skills/status/SKILL.md",
+			origin: "user" as const,
+		};
+		const commands = mergeAvailableSlashCommands([customCommand("version", "Bump")], [skill]);
+
+		expect(commands.filter((command) => command.name === "version")).toMatchObject([
+			{ description: expect.stringContaining("adapter version") },
+		]);
+		expect(commands.map((command) => command.name)).toContain("status");
+		expect(commands.map((command) => command.name)).toContain("skill:Status");
+		expect(resolveSkillSlashCommandPrompt("skill:Status", "", [skill])).toBe(
+			"Report the status.",
+		);
+	});
+
+	it("keeps all of a model name that has separators", () => {
+		expect(
+			parseModelListOutput("gpt - GPT - Fast (current)\nSome prose - not a model"),
+		).toEqual([{ modelId: "gpt", name: "GPT - Fast", current: true }]);
+	});
+
+	it("loads the readable commands next to a bad path", async () => {
+		await withTempRoot(async (root) => {
+			const commandDir = path.join(root, "workspace", ".cursor", "commands");
+			await mkdir(commandDir, { recursive: true });
+			await mkdir(path.join(root, "workspace", ".agents"));
+			await writeFile(path.join(root, "workspace", ".agents", "commands"), "a plain file");
+			await writeFile(
+				path.join(root, "linked.md"),
+				'---\ndescription: "Quoted"\nargument-hint: "[env]"\n---\nRun it.',
+			);
+			await symlink(path.join(root, "linked.md"), path.join(commandDir, "my cmd.md"));
+			await symlink(path.join(root, "missing.md"), path.join(commandDir, "dangling.md"));
+			await writeFile(
+				path.join(commandDir, "empty.md"),
+				'---\ndescription: ""\n---\n# Heading\nBody',
+			);
+
+			const commands = await loadCustomSlashCommands(
+				path.join(root, "workspace"),
+				path.join(root, "home"),
+			);
+
+			expect(commands).toMatchObject([
+				{ name: "empty", description: "Heading", argumentHint: undefined },
+				{ name: "my-cmd", description: "Quoted", argumentHint: "[env]" },
+			]);
+			const parsed = parseLeadingSlashCommand(`/${commands[1]?.name} now`);
+			expect(resolveCustomSlashCommandPrompt(parsed.command!, parsed.args, commands)).toBe(
+				"Run it.\n\nnow",
+			);
+		});
+	});
+
+	describe("login commands", () => {
+		const loggedOut = async () => ({ loggedIn: false as const, raw: "Not logged in" });
+		const run = async (
+			command: string,
+			auth: Partial<typeof mockAuth> | object,
+			signal?: AbortSignal,
+		) => {
+			const onLoginChanged = vi.fn();
+			const { responseText } = await handleSlashCommand(command, "", {
+				session: { modeId: "default" },
+				auth: { ...mockAuth, ...auth },
+				listModels: async () => [],
+				signal,
+				onLoginChanged,
+			});
+			return { responseText, onLoginChanged };
+		};
+
+		it("shows the warning of a logout", async () => {
+			const warning = "CURSOR_API_KEY remains active";
+			const { responseText } = await run("logout", {
+				logout: async () => ({ code: 0, stdout: "", stderr: `${warning}\n` }),
+			});
+			expect(responseText).toBe(`Logged out\n${warning}`);
+			expect((await run("logout", {})).responseText).toBe("Logged out");
+		});
+
+		it("answers with the reason when the login check fails", async () => {
+			const status = async () => {
+				throw new Error("fetch failed");
+			};
+			expect((await run("status", { status })).responseText).toBe(
+				"Unable to check the login status: fetch failed",
+			);
+			const { responseText, onLoginChanged } = await run("login", { status });
+			expect(responseText).toBe("Login did not complete: fetch failed");
+			expect(onLoginChanged).not.toHaveBeenCalled();
+		});
+
+		it("starts no login when Cursor rejects the key of the environment", async () => {
+			const status = async () => ({
+				loggedIn: false as const,
+				raw: "Invalid key",
+				rejectedKey: "GROK_BUILD_API_KEY",
+			});
+			const login = vi.fn(mockAuth.login);
+
+			const { responseText } = await run("login", { status, login });
+
+			expect(responseText).toContain("Cursor rejected the key from GROK_BUILD_API_KEY");
+			expect(login).not.toHaveBeenCalled();
+			expect((await run("status", { status })).responseText).toBe(
+				"Not logged in: Cursor rejected the key from GROK_BUILD_API_KEY",
+			);
+		});
+
+		it("passes the signal to the login and reports a cancel", async () => {
+			const controller = new AbortController();
+			const login = vi.fn(async ({ signal }: { signal: AbortSignal }) => {
+				controller.abort();
+				signal.throwIfAborted();
+			});
+			const { responseText } = await run(
+				"login",
+				{ status: loggedOut, login },
+				controller.signal,
+			);
+			expect(login).toHaveBeenCalledWith({ signal: controller.signal });
+			expect(responseText).toBe("Login cancelled");
+		});
+
+		it("logs in again when Cursor rejects the stored login", async () => {
+			let rejected = true;
+			const { responseText, onLoginChanged } = await run("login", {
+				status: async (options?: { verify?: boolean }) =>
+					options?.verify && rejected
+						? await loggedOut()
+						: { loggedIn: true, account: "u@e", raw: "" },
+				login: async () => {
+					rejected = false;
+				},
+			});
+			expect(responseText).toBe("Logged in as u@e");
+			expect(onLoginChanged).toHaveBeenCalledOnce();
+		});
+
+		it("logs in without options when there is no signal", async () => {
+			const login = vi.fn(mockAuth.login);
+			const { responseText, onLoginChanged } = await run("login", {
+				status: loggedOut,
+				login,
+			});
+			expect(login).toHaveBeenCalledWith();
+			expect(onLoginChanged).toHaveBeenCalledOnce();
+			expect(responseText).toBe("Login did not complete successfully");
+		});
 	});
 });

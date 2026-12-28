@@ -2,14 +2,21 @@ import type { ModelSelection } from "@cursor/sdk";
 import type {
 	CursorModelDescriptor,
 	ModelParameterDescriptor,
+	ModelParameterOption,
 	ModelVariantDescriptor,
-} from "./slash-commands.js";
+} from "./model-types.js";
 
-export const THINKING_PARAM_ID = "thinking";
-export const FAST_PARAM_ID = "fast";
-export const CONTEXT_PARAM_ID = "context";
+const THINKING_PARAM_ID = "thinking";
+const FAST_PARAM_ID = "fast";
+const CONTEXT_PARAM_ID = "context";
+
+/** The ACP controls for model parameters. The ids are also the ACP config option ids. */
+export const MODEL_PARAMETER_IDS = [FAST_PARAM_ID, THINKING_PARAM_ID, CONTEXT_PARAM_ID] as const;
+export type ModelParameterId = (typeof MODEL_PARAMETER_IDS)[number];
 
 const THINKING_PARAM_IDS = [THINKING_PARAM_ID, "reasoning_effort", "reasoning", "effort"];
+
+const FAST_SUFFIX = "-fast";
 
 const AUTO_MODEL: CursorModelDescriptor = {
 	modelId: "auto",
@@ -30,10 +37,21 @@ const THINKING_LEVEL_LABELS: Record<string, string> = {
 	false: "Off",
 };
 
-interface ParsedLegacyModelId {
-	baseModelId: string;
-	fast?: boolean;
-	thinking?: string;
+/** The fast control for models that offer it as a separate `-fast` model id. */
+const FAST_VARIANT_PARAMETER: ModelParameterDescriptor = {
+	id: FAST_PARAM_ID,
+	displayName: "Fast",
+	values: [
+		{ value: "false", displayName: "Default" },
+		{ value: "true", displayName: "Fast" },
+	],
+};
+
+/** The parameter values that a model ID names. */
+interface NamedParameters {
+	thinkingLevel?: string;
+	fastValue?: string;
+	contextValue?: string;
 }
 
 interface CliVariantInfo {
@@ -44,91 +62,89 @@ interface CliVariantInfo {
 	thinking?: boolean;
 }
 
-function parseLegacyModelId(modelId: string): ParsedLegacyModelId | null {
-	const trimmed = modelId.trim();
-	if (trimmed.length === 0) {
-		return null;
-	}
-
-	const match = trimmed.match(/^([^[\]]+)\[([^[\]]*)\]$/);
+function parseLegacyModelId(
+	modelId: string,
+): { baseModelId: string; parameters: NamedParameters } | null {
+	const match = modelId.trim().match(/^([^[\]]+)\[([^[\]]*)\]$/);
 	if (!match) {
 		return null;
 	}
 
-	const [, baseModelId, rawOptions] = match;
-	if (!baseModelId) {
-		return null;
-	}
-
-	const parsed: ParsedLegacyModelId = { baseModelId: baseModelId.trim() };
-	if (!rawOptions?.trim()) {
-		return parsed;
-	}
-
-	for (const rawEntry of rawOptions.split(",")) {
-		const [rawKey, rawValue] = rawEntry.split("=", 2);
-		if (!rawKey || !rawValue) {
-			return null;
-		}
-
-		const key = rawKey.trim().toLowerCase();
-		const value = rawValue.trim().toLowerCase();
-		if (key === FAST_PARAM_ID) {
-			if (value !== "true" && value !== "false") {
+	const [, baseModelId = "", rawOptions = ""] = match;
+	const parameters: NamedParameters = {};
+	if (rawOptions.trim()) {
+		for (const rawEntry of rawOptions.split(",")) {
+			const [rawKey, rawValue] = rawEntry.split("=", 2);
+			if (!rawKey || !rawValue) {
 				return null;
 			}
-			parsed.fast = value === "true";
-			continue;
-		}
 
-		if (THINKING_PARAM_IDS.includes(key)) {
-			parsed.thinking = value;
-			continue;
+			const key = rawKey.trim().toLowerCase();
+			const value = rawValue.trim().toLowerCase();
+			if (key === FAST_PARAM_ID && (value === "true" || value === "false")) {
+				parameters.fastValue = value;
+			} else if (THINKING_PARAM_IDS.includes(key)) {
+				parameters.thinkingLevel = value;
+			} else if (key === CONTEXT_PARAM_ID) {
+				parameters.contextValue = value;
+			} else {
+				return null;
+			}
 		}
-
-		return null;
 	}
 
-	return parsed;
+	return { baseModelId: baseModelId.trim(), parameters };
+}
+
+/**
+ * The parameter values in a bracket id such as `gpt-5.6[reasoning=high,fast=true]`, and, for a
+ * model that the catalog describes, in a CLI id such as `gpt-5.6-high-fast`. SDK models have no
+ * model id per value, so `resolveModelId` cannot express these values for them.
+ */
+export function modelParametersFromId(
+	modelId: string,
+	models: CursorModelDescriptor[] = [],
+): NamedParameters {
+	if (isDefaultModelAlias(modelId)) {
+		return {};
+	}
+	return (
+		findSdkModelForCliId(modelId, models)?.parameters ??
+		parseLegacyModelId(modelId)?.parameters ??
+		{}
+	);
 }
 
 function isDefaultModelAlias(modelId: string): boolean {
 	return /^default(?:\[[^[\]]*\])?$/i.test(modelId.trim());
 }
 
+function stripFastSuffix(modelId: string): string {
+	return modelId.endsWith(FAST_SUFFIX) ? modelId.slice(0, -FAST_SUFFIX.length) : modelId;
+}
+
 export function normalizeModelId(modelId: string): string {
 	const trimmed = modelId.trim();
-	if (trimmed.length === 0) {
-		return trimmed;
-	}
-
 	if (isDefaultModelAlias(trimmed)) {
 		return "auto";
 	}
 
 	const parsed = parseLegacyModelId(trimmed);
-	if (!parsed) {
+	if (!parsed || parsed.parameters.thinkingLevel) {
 		return trimmed;
 	}
 
-	if (parsed.thinking) {
-		return trimmed;
+	switch (parsed.parameters.fastValue) {
+		case "true":
+			return `${stripFastSuffix(parsed.baseModelId)}${FAST_SUFFIX}`;
+		case "false":
+			return stripFastSuffix(parsed.baseModelId);
+		default:
+			return parsed.baseModelId;
 	}
-
-	if (parsed.fast === true) {
-		return parsed.baseModelId.endsWith("-fast")
-			? parsed.baseModelId
-			: `${parsed.baseModelId}-fast`;
-	}
-
-	if (parsed.fast === false) {
-		return parsed.baseModelId.replace(/-fast$/, "");
-	}
-
-	return parsed.baseModelId;
 }
 
-export function normalizeModelCatalog(models: CursorModelDescriptor[]): CursorModelDescriptor[] {
+function normalizeModelCatalog(models: CursorModelDescriptor[]): CursorModelDescriptor[] {
 	const normalized = models.map((model) => {
 		const modelId = normalizeModelId(model.modelId);
 		if (modelId === "auto") {
@@ -170,16 +186,16 @@ export function buildSdkModelSelection(
 	}
 
 	const parameterModel = findParameterModelInCatalog(modelCatalog, normalizedModelId);
-	const thinkingParameter = getThinkingParameter(parameterModel);
+	const thinkingParameter = getOwnParameter(THINKING_PARAM_ID, parameterModel);
 	const params: NonNullable<ModelSelection["params"]> = [];
-	if (isValidThinkingLevel(parameterModel, thinkingLevel)) {
-		params.push({ id: thinkingParameter!.id, value: thinkingLevel! });
-	}
-	if (isValidFastValue(parameterModel, fastValue)) {
-		params.push({ id: FAST_PARAM_ID, value: fastValue! });
-	}
-	if (isValidContextValue(parameterModel, contextValue)) {
-		params.push({ id: CONTEXT_PARAM_ID, value: contextValue! });
+	for (const [parameter, value] of [
+		[thinkingParameter, thinkingLevel],
+		[getOwnParameter(FAST_PARAM_ID, parameterModel), fastValue],
+		[getOwnParameter(CONTEXT_PARAM_ID, parameterModel), contextValue],
+	] as const) {
+		if (parameter && value && hasParameterValue(parameter, value)) {
+			params.push({ id: parameter.id, value });
+		}
 	}
 	const thinkingSwitchValue = companionThinkingSwitchValue(
 		parameterModel,
@@ -210,63 +226,62 @@ export function resolveModelId(
 	}
 
 	const parsed = parseLegacyModelId(modelId);
-	if (parsed?.thinking || parsed?.fast !== undefined) {
-		const catalog = withCliModelParameters(models);
-		const base = resolveModelId(parsed.baseModelId, catalog) ?? parsed.baseModelId;
-		let resolved = base;
-		if (parsed.thinking) {
-			resolved = applyThinkingValue(catalog, resolved, parsed.thinking) ?? resolved;
-		}
-		if (parsed.fast !== undefined) {
-			resolved = applyFastValue(catalog, resolved, String(parsed.fast)) ?? resolved;
-		}
-		return catalog.find((model) => model.modelId === resolved)?.modelId ?? resolved;
+	const { thinkingLevel, fastValue } = parsed?.parameters ?? {};
+	if (!parsed || (!thinkingLevel && !fastValue)) {
+		return (
+			findModelInCatalog(models, normalized)?.modelId ??
+			findSdkModelForCliId(normalized, models)?.modelId ??
+			normalized
+		);
 	}
 
-	return models.find((model) => model.modelId === normalized)?.modelId ?? normalized;
+	const catalog = withCliModelParameters(models);
+	let resolved = resolveModelId(parsed.baseModelId, catalog);
+	if (thinkingLevel) {
+		resolved =
+			applyModelParameter(THINKING_PARAM_ID, catalog, resolved, thinkingLevel) ?? resolved;
+	}
+	if (fastValue) {
+		resolved = applyModelParameter(FAST_PARAM_ID, catalog, resolved, fastValue) ?? resolved;
+	}
+	return resolved;
 }
 
-function stripFast(modelId: string): { modelId: string; fast: boolean } {
-	if (modelId.endsWith("-fast")) {
-		return { modelId: modelId.slice(0, -"-fast".length), fast: true };
-	}
-	return { modelId, fast: false };
+/** False when the catalog has only Auto, because then the model listing failed. */
+export function hasListedModels(models: CursorModelDescriptor[]): boolean {
+	return models.some((model) => model.modelId !== AUTO_MODEL.modelId);
 }
 
-function stripLevel(modelId: string): { modelId: string; level?: string } {
-	const match = modelId.match(/-(extra-high|xhigh|none|low|medium|high|max)$/);
-	if (!match?.[1]) {
-		return { modelId };
+/**
+ * True when the id selects a listed model, directly, by alias, or as a parameter or fast variant.
+ * Every id passes without listed models.
+ */
+export function isKnownModelId(modelId: string, models: CursorModelDescriptor[]): boolean {
+	const resolved = resolveModelId(modelId, models);
+	if (!resolved) {
+		return false;
 	}
-	return { modelId: modelId.slice(0, -match[0].length), level: match[1] };
+	return (
+		!hasListedModels(models) ||
+		findParameterModelInCatalog(models, resolved) !== undefined ||
+		getModelParameter(FAST_PARAM_ID, models, resolved) !== undefined
+	);
 }
+
+const CLI_VARIANT_PATTERN = new RegExp(
+	`^(?<group>.+?)(?:-(?<level>${THINKING_LEVELS.join("|")}))?` +
+		`(?<thinking>-thinking(?:-(?<thinkingLevel>${THINKING_LEVELS.join("|")}))?)?` +
+		`(?<fast>${FAST_SUFFIX})?$`,
+);
 
 function parseCliVariant(modelId: string): CliVariantInfo {
-	const fastStripped = stripFast(modelId);
-	let id = fastStripped.modelId;
-	let thinking: boolean | undefined;
-	let level: string | undefined;
-
-	const thinkingWithLevel = id.match(/-thinking-(extra-high|xhigh|none|low|medium|high|max)$/);
-	if (thinkingWithLevel?.[1]) {
-		thinking = true;
-		level = thinkingWithLevel[1];
-		id = id.slice(0, -thinkingWithLevel[0].length);
-	} else if (id.endsWith("-thinking")) {
-		thinking = true;
-		id = id.slice(0, -"-thinking".length);
-	}
-
-	const levelStripped = stripLevel(id);
-	id = levelStripped.modelId;
-	level ??= levelStripped.level;
-
+	const groups = modelId.match(CLI_VARIANT_PATTERN)?.groups;
 	return {
 		modelId,
-		groupId: id,
-		fast: fastStripped.fast,
-		level,
-		thinking,
+		groupId: groups?.group ?? modelId,
+		fast: Boolean(groups?.fast),
+		level: groups?.thinkingLevel ?? groups?.level,
+		thinking: groups?.thinking ? true : undefined,
 	};
 }
 
@@ -291,100 +306,120 @@ function allVariantInfo(models: CursorModelDescriptor[]): CliVariantInfo[] {
 	});
 }
 
-function paramsForVariant(info: CliVariantInfo): Array<{ id: string; value: string }> {
-	const params = [{ id: FAST_PARAM_ID, value: String(info.fast) }];
-	if (info.thinking !== undefined) {
-		params.push({ id: THINKING_PARAM_ID, value: String(info.thinking) });
-	} else if (info.level) {
-		params.push({ id: THINKING_PARAM_ID, value: info.level });
-	}
-	return params;
+/** Variants derived from CLI ids always have a model id, and variants from the SDK never do. */
+function hasSdkMetadata(model: CursorModelDescriptor): boolean {
+	return model.variants?.length
+		? model.variants.some((variant) => !variant.modelId)
+		: Boolean(model.parameters?.length);
 }
 
+/**
+ * The SDK model and the parameter values that a CLI id such as `gpt-5.6-xhigh-fast` stands for,
+ * with the values in its brackets.
+ * `undefined` when the id is listed itself or when no SDK model with parameters matches it.
+ */
+export function findSdkModelForCliId(
+	modelId: string,
+	models: CursorModelDescriptor[],
+): { modelId: string; parameters: NamedParameters } | undefined {
+	const parsed = parseLegacyModelId(modelId);
+	const cliId = parsed?.baseModelId ?? modelId.trim();
+	if (findModelInCatalog(models, cliId)) {
+		return undefined;
+	}
+	const { groupId, level, thinking, fast } = parseCliVariant(cliId);
+	// A level at the end can be a part of the listed name, as in `gpt-5.1-codex-max`.
+	const withoutFast = findModelInCatalog(models, stripFastSuffix(cliId));
+	const model = withoutFast ?? findModelInCatalog(models, groupId);
+	if (!model || !hasSdkMetadata(model) || parameterMetadataScore(model) === 0) {
+		return undefined;
+	}
+
+	const offered = (id: ModelParameterId, values: Array<string | undefined>) =>
+		values.find((value) => hasParameterValue(getOwnParameter(id, model), value));
+	const levels = level === "xhigh" || level === "extra-high" ? ["xhigh", "extra-high"] : [level];
+	return {
+		modelId: model.modelId,
+		parameters: {
+			thinkingLevel: withoutFast
+				? undefined
+				: offered(THINKING_PARAM_ID, [...levels, thinking ? "true" : undefined]),
+			fastValue: fast ? offered(FAST_PARAM_ID, ["true"]) : undefined,
+			...parsed?.parameters,
+		},
+	};
+}
+
+/**
+ * Derive parameters from CLI ids such as `gpt-5.5-high-fast`. The SDK lists parameters itself,
+ * and similar ids are separate models there, so SDK catalogs stay as they are.
+ */
 export function withCliModelParameters(models: CursorModelDescriptor[]): CursorModelDescriptor[] {
 	const normalized = ensureAutoModel(models);
-	const infoById = new Map(allVariantInfo(normalized).map((info) => [info.modelId, info]));
+	if (normalized.some(hasSdkMetadata)) {
+		return normalized;
+	}
 
-	return normalized.map((model) => {
-		if (model.modelId === "auto" || model.parameters?.length || model.variants?.length) {
+	const infos = allVariantInfo(normalized);
+	return normalized.map((model, index) => {
+		const info = infos[index];
+		if (!info || model.modelId === "auto") {
 			return model;
 		}
 
-		const info = infoById.get(model.modelId);
-		if (!info) {
-			return model;
-		}
-
-		const siblings = [...infoById.values()].filter(
-			(candidate) =>
-				candidate.groupId === info.groupId &&
-				candidate.level === info.level &&
-				candidate.thinking === info.thinking,
+		const group = infos.filter((candidate) => candidate.groupId === info.groupId);
+		const sameLevel = group.filter((candidate) => candidate.level === info.level);
+		const sameThinking = group.filter((candidate) => candidate.thinking === info.thinking);
+		const isThinkingSwitch = sameLevel.some(
+			(candidate) => candidate.thinking !== info.thinking,
 		);
+		const siblings = isThinkingSwitch ? sameLevel : sameThinking;
+		if (siblings.length < 2) {
+			return model;
+		}
 
 		const parameters: ModelParameterDescriptor[] = [];
-		const hasFast = siblings.some((candidate) => candidate.fast);
-		const hasDefaultSpeed = siblings.some((candidate) => !candidate.fast);
-		if (hasFast && hasDefaultSpeed) {
-			parameters.push({
-				id: FAST_PARAM_ID,
-				displayName: "Fast",
-				values: [
-					{ value: "false", displayName: "Default" },
-					{ value: "true", displayName: "Fast" },
-				],
-			});
+		if (
+			sameLevel.some(
+				(candidate) => candidate.thinking === info.thinking && candidate.fast !== info.fast,
+			)
+		) {
+			parameters.push(FAST_VARIANT_PARAMETER);
 		}
 
-		const thinkingValues = resolveThinkingValues(info, [...infoById.values()]);
+		const thinkingValues = isThinkingSwitch
+			? ["false", "true"]
+			: THINKING_LEVELS.filter((level) =>
+					siblings.some((candidate) => candidate.level === level),
+				);
 		if (thinkingValues.length > 1) {
 			parameters.push({
 				id: THINKING_PARAM_ID,
 				displayName: "Thinking",
 				values: thinkingValues.map((value) => ({
 					value,
-					displayName: THINKING_LEVEL_LABELS[value] ?? value,
+					displayName: THINKING_LEVEL_LABELS[value],
 				})),
 			});
 		}
 
-		const variants = [...infoById.values()]
-			.filter((candidate) => candidate.groupId === info.groupId)
-			.map((candidate) => ({
+		const variants = siblings.map((candidate) => {
+			const thinkingValue = isThinkingSwitch ? String(candidate.thinking) : candidate.level;
+			return {
 				modelId: candidate.modelId,
-				params: paramsForVariant(candidate),
+				params: [
+					{ id: FAST_PARAM_ID, value: String(candidate.fast) },
+					...(thinkingValue ? [{ id: THINKING_PARAM_ID, value: thinkingValue }] : []),
+				],
 				isDefault: candidate.modelId === model.modelId,
-			}));
+			};
+		});
 
-		return {
-			...model,
-			...(parameters.length > 0 ? { parameters } : {}),
-			...(variants.length > 1 ? { variants } : {}),
-		};
+		return { ...model, ...(parameters.length > 0 ? { parameters } : {}), variants };
 	});
 }
 
-function resolveThinkingValues(info: CliVariantInfo, catalog: CliVariantInfo[]): string[] {
-	const siblings = catalog.filter((candidate) => candidate.groupId === info.groupId);
-	const booleanSiblings = siblings.filter(
-		(candidate) => candidate.level === info.level && candidate.thinking !== undefined,
-	);
-	if (new Set(booleanSiblings.map((candidate) => candidate.thinking)).size > 1) {
-		return ["false", "true"];
-	}
-
-	const levelSiblings = siblings.filter((candidate) => candidate.thinking === info.thinking);
-	const values = [
-		...new Set(
-			levelSiblings
-				.map((candidate) => candidate.level)
-				.filter((value): value is string => Boolean(value)),
-		),
-	];
-	return values.sort((a, b) => THINKING_LEVELS.indexOf(a) - THINKING_LEVELS.indexOf(b));
-}
-
-export function findModelInCatalog(
+function findModelInCatalog(
 	modelCatalog: CursorModelDescriptor[] | undefined,
 	modelId: string | undefined,
 ): CursorModelDescriptor | undefined {
@@ -393,7 +428,10 @@ export function findModelInCatalog(
 	}
 
 	const normalized = normalizeModelId(modelId);
-	return modelCatalog.find((model) => model.modelId === normalized);
+	return (
+		modelCatalog.find((model) => model.modelId === normalized) ??
+		modelCatalog.find((model) => model.aliases?.includes(normalized))
+	);
 }
 
 /** Keep sibling variants when a later model listing is temporarily incomplete. */
@@ -405,42 +443,36 @@ export function mergeModelCatalogs(
 		return primary;
 	}
 
-	const byId = new Map<string, CursorModelDescriptor>();
-	for (const model of fallback) {
-		byId.set(normalizeModelId(model.modelId), model);
-	}
-	for (const model of primary) {
+	const missing = new Map(fallback.map((model) => [normalizeModelId(model.modelId), model]));
+	const merged = primary.map((model) => {
 		const modelId = normalizeModelId(model.modelId);
-		const previous = byId.get(modelId);
-		if (!previous) {
-			byId.set(modelId, model);
-			continue;
-		}
-
-		byId.set(modelId, {
-			...previous,
-			...model,
-			parameters: model.parameters?.length ? model.parameters : previous.parameters,
-			variants: model.variants?.length ? model.variants : previous.variants,
-		});
-	}
-
-	return [...byId.values()];
+		const previous = missing.get(modelId);
+		missing.delete(modelId);
+		return previous
+			? {
+					...previous,
+					...model,
+					parameters: model.parameters?.length ? model.parameters : previous.parameters,
+					variants: model.variants?.length ? model.variants : previous.variants,
+				}
+			: model;
+	});
+	return [...merged, ...missing.values()];
 }
 
 function modelGroupId(modelId: string): string {
 	return parseCliVariant(normalizeModelId(modelId)).groupId;
 }
 
-function parameterMetadataScore(model: CursorModelDescriptor | undefined): number {
-	return (
-		Number(Boolean(getFastParameter(model))) +
-		Number(Boolean(getThinkingParameter(model))) +
-		Number(Boolean(getContextParameter(model)))
-	);
+function parameterMetadataScore(model: CursorModelDescriptor): number {
+	return MODEL_PARAMETER_IDS.filter((id) => getOwnParameter(id, model)).length;
 }
 
-/** Resolve parameter metadata from a model group, not only the exact selected variant. */
+/**
+ * The model whose parameters apply to an id. A listed model always describes itself. An id that
+ * is not listed gets the parameters of its base model, or else of the best described model with
+ * the same base name.
+ */
 export function findParameterModelInCatalog(
 	modelCatalog: CursorModelDescriptor[] | undefined,
 	modelId: string | undefined,
@@ -449,33 +481,22 @@ export function findParameterModelInCatalog(
 		return undefined;
 	}
 
-	const normalized = normalizeModelId(modelId);
-	const candidates: CursorModelDescriptor[] = [];
-	const direct = findModelInCatalog(modelCatalog, normalized);
-
-	if (normalized.endsWith("-fast")) {
-		const baseModel = findModelInCatalog(modelCatalog, normalized.slice(0, -"-fast".length));
-		if (baseModel) {
-			candidates.push(baseModel);
-		}
-	}
-
+	const direct = findModelInCatalog(modelCatalog, modelId);
 	if (direct) {
-		candidates.push(direct);
+		return direct;
 	}
 
+	const normalized = normalizeModelId(modelId);
 	const groupId = modelGroupId(normalized);
-	for (const candidate of modelCatalog) {
-		if (modelGroupId(candidate.modelId) !== groupId) {
-			continue;
-		}
-		if (!candidates.includes(candidate)) {
-			candidates.push(candidate);
-		}
-	}
+	const base =
+		findModelInCatalog(modelCatalog, stripFastSuffix(normalized)) ??
+		findModelInCatalog(modelCatalog, groupId);
+	const candidates = base
+		? [base]
+		: modelCatalog.filter((model) => modelGroupId(model.modelId) === groupId);
 
-	let best = direct;
-	let bestScore = parameterMetadataScore(direct);
+	let best: CursorModelDescriptor | undefined;
+	let bestScore = 0;
 	for (const candidate of candidates) {
 		const score = parameterMetadataScore(candidate);
 		if (score > bestScore) {
@@ -483,7 +504,6 @@ export function findParameterModelInCatalog(
 			bestScore = score;
 		}
 	}
-
 	return best;
 }
 
@@ -509,189 +529,199 @@ function findVariantInModel(
 	);
 }
 
-function findVariantByDescriptorParams(
-	modelCatalog: CursorModelDescriptor[] | undefined,
-	modelId: string | undefined,
-	params: Record<string, string>,
-): string | undefined {
-	const parameterModel = findParameterModelInCatalog(modelCatalog, modelId);
-	if (!parameterModel?.variants?.length) {
-		return undefined;
-	}
-
-	const currentVariant =
-		findVariantInModel(parameterModel, modelId) ??
-		parameterModel.variants.find((variant) => variant.isDefault);
-	const targetParams = new Map<string, string>();
-	for (const param of currentVariant?.params ?? []) {
-		targetParams.set(param.id, param.value);
-	}
-	for (const [id, value] of Object.entries(params)) {
-		targetParams.set(id, value);
-	}
-
-	for (const variant of parameterModel.variants) {
-		if (typeof variant.modelId !== "string") {
-			continue;
-		}
-		let matches = true;
-		for (const [id, value] of targetParams) {
-			if (variantParamValue(variant, id) !== value) {
-				matches = false;
-				break;
-			}
-		}
-		if (matches) {
-			return normalizeModelId(variant.modelId);
-		}
-	}
-
-	return undefined;
-}
-
-export function inferParameterValueFromModelId(
-	modelCatalog: CursorModelDescriptor[] | undefined,
+/** The model id of the variant that differs from the current one only in the given parameter. */
+function findVariantModelId(
+	model: CursorModelDescriptor,
 	modelId: string | undefined,
 	parameterId: string,
+	value: string,
 ): string | undefined {
-	const parameterModel = findParameterModelInCatalog(modelCatalog, modelId);
-	const variant = findVariantInModel(parameterModel, modelId);
-	const variantValue = variantParamValue(variant, parameterId);
-	if (
-		variantValue &&
-		parameterModel?.parameters?.some(
-			(parameter) =>
-				parameter.id === parameterId &&
-				parameter.values.some((value) => value.value === variantValue),
-		)
-	) {
-		return variantValue;
+	const currentVariant =
+		findVariantInModel(model, modelId) ?? model.variants?.find((variant) => variant.isDefault);
+	const params = new Map(currentVariant?.params.map((param) => [param.id, param.value]));
+	params.set(parameterId, value);
+
+	const findMatch = () =>
+		model.variants?.find(
+			(variant) =>
+				variant.modelId &&
+				[...params].every(([id, wanted]) => variantParamValue(variant, id) === wanted),
+		)?.modelId;
+	const exact = findMatch();
+	if (exact || parameterId === FAST_PARAM_ID) {
+		return exact;
 	}
 
-	return undefined;
+	// Not every thinking level has a fast variant.
+	params.delete(FAST_PARAM_ID);
+	return findMatch();
 }
 
-export function getThinkingParameterForModel(
+/** The listed model whose id differs from this one only by the `-fast` suffix. */
+function findFastSibling(
 	modelCatalog: CursorModelDescriptor[] | undefined,
 	modelId: string | undefined,
-): ModelParameterDescriptor | undefined {
-	const parameterModel = findParameterModelInCatalog(modelCatalog, modelId);
-	const thinkingParameter = getThinkingParameter(parameterModel);
-	if (!thinkingParameter) {
+): CursorModelDescriptor | undefined {
+	if (typeof modelId !== "string") {
 		return undefined;
 	}
-
-	if (inferThinkingValueFromModelId(modelCatalog, modelId)) {
-		return thinkingParameter;
-	}
-
-	const direct = findModelInCatalog(modelCatalog, modelId);
-	return direct === parameterModel && getThinkingParameter(direct)
-		? thinkingParameter
-		: undefined;
-}
-
-const SYNTHETIC_FAST_PARAMETER: ModelParameterDescriptor = {
-	id: FAST_PARAM_ID,
-	displayName: "Fast",
-	values: [
-		{ value: "false", displayName: "Default" },
-		{ value: "true", displayName: "Fast" },
-	],
-};
-
-/** Fast toggle metadata for a selected model, including inferred `-fast` variants. */
-export function getFastParameterForModel(
-	modelCatalog: CursorModelDescriptor[] | undefined,
-	modelId: string | undefined,
-): ModelParameterDescriptor | undefined {
-	const parameterModel = findParameterModelInCatalog(modelCatalog, modelId);
-	const existing = getFastParameter(parameterModel);
-	if (existing) {
-		return existing;
-	}
-
-	if (!modelCatalog || typeof modelId !== "string") {
-		return undefined;
-	}
-
 	const normalized = normalizeModelId(modelId);
-	if (normalized.endsWith("-fast")) {
-		const baseId = normalized.slice(0, -"-fast".length);
-		if (findModelInCatalog(modelCatalog, baseId)) {
-			return SYNTHETIC_FAST_PARAMETER;
-		}
-	}
-
-	const fastVariantId = `${normalized}-fast`;
-	if (findModelInCatalog(modelCatalog, fastVariantId)) {
-		return SYNTHETIC_FAST_PARAMETER;
-	}
-
-	return undefined;
+	const siblingId = normalized.endsWith(FAST_SUFFIX)
+		? stripFastSuffix(normalized)
+		: `${normalized}${FAST_SUFFIX}`;
+	return modelCatalog?.find((model) => model.modelId === siblingId);
 }
 
-export function inferFastValueFromModelId(
-	modelCatalog: CursorModelDescriptor[] | undefined,
-	modelId: string | undefined,
-): string | undefined {
-	const variantValue = inferParameterValueFromModelId(modelCatalog, modelId, FAST_PARAM_ID);
-	if (variantValue) {
-		return variantValue;
-	}
-
-	if (!modelCatalog || typeof modelId !== "string") {
-		return undefined;
-	}
-
-	const normalized = normalizeModelId(modelId);
-	if (normalized.endsWith("-fast")) {
-		const baseId = normalized.slice(0, -"-fast".length);
-		if (findModelInCatalog(modelCatalog, baseId)) {
-			return "true";
-		}
-	}
-
-	if (findModelInCatalog(modelCatalog, `${normalized}-fast`)) {
-		return "false";
-	}
-
-	return undefined;
+function isFastModelId(modelId: string | undefined): boolean {
+	return modelId !== undefined && normalizeModelId(modelId).endsWith(FAST_SUFFIX);
 }
 
-/** Infer the current thinking/reasoning/effort value from a concrete catalog model id. */
-export function inferThinkingValueFromModelId(
-	modelCatalog: CursorModelDescriptor[] | undefined,
-	modelId: string | undefined,
-): string | undefined {
-	const parameterModel = findParameterModelInCatalog(modelCatalog, modelId);
-	const thinkingParameter = getThinkingParameter(parameterModel);
-	return thinkingParameter
-		? inferParameterValueFromModelId(modelCatalog, modelId, thinkingParameter.id)
-		: undefined;
-}
-
-function isBooleanParameter(parameter: ModelParameterDescriptor): boolean {
+export function isBooleanParameter(parameter: ModelParameterDescriptor): boolean {
 	return (
 		parameter.values.length === 2 &&
 		parameter.values.every((value) => value.value === "true" || value.value === "false")
 	);
 }
 
+export function hasParameterValue(
+	parameter: ModelParameterDescriptor | undefined,
+	value: string | undefined,
+): boolean {
+	return parameter?.values.some((option) => option.value === value) ?? false;
+}
+
 /**
- * The catalog parameter behind the ACP `thinking` control. A multi-level parameter
+ * The catalog parameter behind an ACP control. For `thinking`, a multi-level parameter
  * (`reasoning_effort`, `reasoning`, `effort`, or leveled `thinking`) wins over an on/off
  * `thinking` parameter, because Claude models list both.
  */
-export function getThinkingParameter(
+function getOwnParameter(
+	id: ModelParameterId,
 	model: CursorModelDescriptor | undefined,
 ): ModelParameterDescriptor | undefined {
-	const candidates = THINKING_PARAM_IDS.map((parameterId) =>
-		model?.parameters?.find((entry) => entry.id === parameterId),
-	).filter((parameter): parameter is ModelParameterDescriptor =>
-		Boolean(parameter?.values.length),
+	const parameterIds = id === THINKING_PARAM_ID ? THINKING_PARAM_IDS : [id];
+	const candidates = parameterIds.flatMap(
+		(parameterId) =>
+			model?.parameters?.filter(
+				(entry) => entry.id === parameterId && entry.values.length > 0,
+			) ?? [],
 	);
 	return candidates.find((parameter) => !isBooleanParameter(parameter)) ?? candidates[0];
+}
+
+/** The parameter that an ACP control can change for the selected model. */
+export function getModelParameter(
+	id: ModelParameterId,
+	modelCatalog: CursorModelDescriptor[] | undefined,
+	modelId: string | undefined,
+): ModelParameterDescriptor | undefined {
+	const parameter = getOwnParameter(id, findParameterModelInCatalog(modelCatalog, modelId));
+	if (id === FAST_PARAM_ID && !parameter) {
+		return findFastSibling(modelCatalog, modelId) ? FAST_VARIANT_PARAMETER : undefined;
+	}
+	// The level of an id that is not listed is unknown unless a variant names it.
+	if (
+		id === THINKING_PARAM_ID &&
+		!findModelInCatalog(modelCatalog, modelId) &&
+		!inferModelParameterValue(id, modelCatalog, modelId)
+	) {
+		return undefined;
+	}
+	return parameter;
+}
+
+/** The parameter value that the model id itself stands for. */
+export function inferModelParameterValue(
+	id: ModelParameterId,
+	modelCatalog: CursorModelDescriptor[] | undefined,
+	modelId: string | undefined,
+): string | undefined {
+	const parameterModel = findParameterModelInCatalog(modelCatalog, modelId);
+	const parameter = getOwnParameter(id, parameterModel);
+	const variantValue =
+		parameter && variantParamValue(findVariantInModel(parameterModel, modelId), parameter.id);
+	if (variantValue && hasParameterValue(parameter, variantValue)) {
+		return variantValue;
+	}
+
+	if (id === FAST_PARAM_ID && findFastSibling(modelCatalog, modelId)) {
+		return String(isFastModelId(modelId));
+	}
+	return undefined;
+}
+
+/**
+ * The value in effect for the selected model: the configured value when the model offers it, else
+ * the value that the model id stands for, else the model default.
+ */
+export function resolveModelParameterValue(
+	id: ModelParameterId,
+	modelCatalog: CursorModelDescriptor[] | undefined,
+	modelId: string | undefined,
+	configuredValue?: string,
+): string | undefined {
+	const parameter = getModelParameter(id, modelCatalog, modelId);
+	if (!parameter) {
+		return undefined;
+	}
+
+	const candidates = [
+		configuredValue,
+		inferModelParameterValue(id, modelCatalog, modelId),
+		defaultVariantValue(findParameterModelInCatalog(modelCatalog, modelId), parameter.id),
+	];
+	return (
+		candidates.find((value) => hasParameterValue(parameter, value)) ??
+		parameter.values[0]?.value
+	);
+}
+
+/** The model id to select for a parameter value, or undefined when the model does not offer it. */
+export function applyModelParameter(
+	id: ModelParameterId,
+	modelCatalog: CursorModelDescriptor[] | undefined,
+	modelId: string | undefined,
+	value: string,
+): string | undefined {
+	const parameterModel = findParameterModelInCatalog(modelCatalog, modelId);
+	const parameter = getOwnParameter(id, parameterModel);
+	if (parameterModel && parameter) {
+		if (!hasParameterValue(parameter, value)) {
+			return undefined;
+		}
+		return parameterModel.variants?.some((variant) => variant.modelId)
+			? findVariantModelId(parameterModel, modelId, parameter.id, value)
+			: parameterModel.modelId;
+	}
+
+	const fastSibling = id === FAST_PARAM_ID && findFastSibling(modelCatalog, modelId);
+	if (!fastSibling || !hasParameterValue(FAST_VARIANT_PARAMETER, value)) {
+		return undefined;
+	}
+	return value === String(isFastModelId(modelId)) ? modelId : fastSibling.modelId;
+}
+
+export function modelParameterOptionName(
+	id: ModelParameterId,
+	option: ModelParameterOption,
+): string {
+	return (
+		option.displayName?.trim() ||
+		(id === FAST_PARAM_ID &&
+			FAST_VARIANT_PARAMETER.values.find((entry) => entry.value === option.value)
+				?.displayName) ||
+		option.value
+	);
+}
+
+function defaultVariantValue(
+	model: CursorModelDescriptor | undefined,
+	parameterId: string,
+): string | undefined {
+	return variantParamValue(
+		model?.variants?.find((variant) => variant.isDefault),
+		parameterId,
+	);
 }
 
 /**
@@ -719,293 +749,11 @@ function companionThinkingSwitchValue(
 	const switchValues = matches
 		.map((variant) => variantParamValue(variant, THINKING_PARAM_ID))
 		.filter((value): value is string => value === "true" || value === "false");
-	const defaultValue = variantParamValue(
-		model?.variants?.find((variant) => variant.isDefault),
-		THINKING_PARAM_ID,
-	);
+	const defaultValue = defaultVariantValue(model, THINKING_PARAM_ID);
 	if (defaultValue && switchValues.includes(defaultValue)) {
 		return defaultValue;
 	}
 	return switchValues.includes("true") ? "true" : switchValues[0];
-}
-
-export function getFastParameter(
-	model: CursorModelDescriptor | undefined,
-): ModelParameterDescriptor | undefined {
-	const parameter = model?.parameters?.find((entry) => entry.id === FAST_PARAM_ID);
-	return parameter && parameter.values.length > 0 ? parameter : undefined;
-}
-
-export function formatFastParameterOptionName(value: string, displayName?: string): string {
-	const trimmedDisplayName = displayName?.trim();
-	if (trimmedDisplayName) {
-		return trimmedDisplayName;
-	}
-
-	if (value === "false") {
-		return "Default";
-	}
-
-	if (value === "true") {
-		return "Fast";
-	}
-
-	return value;
-}
-
-export function resolveDefaultThinkingLevel(
-	model: CursorModelDescriptor | undefined,
-): string | undefined {
-	const thinkingParameter = getThinkingParameter(model);
-	if (!thinkingParameter || thinkingParameter.values.length === 0) {
-		return undefined;
-	}
-
-	const defaultVariant = model?.variants?.find((variant) => variant.isDefault);
-	const variantThinking = defaultVariant?.params.find(
-		(param) => param.id === thinkingParameter.id,
-	)?.value;
-	if (
-		variantThinking &&
-		thinkingParameter.values.some((value) => value.value === variantThinking)
-	) {
-		return variantThinking;
-	}
-
-	return thinkingParameter.values[0]?.value;
-}
-
-export function resolveDefaultFastValue(
-	model: CursorModelDescriptor | undefined,
-): string | undefined {
-	const fastParameter = getFastParameter(model);
-	if (!fastParameter || fastParameter.values.length === 0) {
-		return undefined;
-	}
-
-	const defaultVariant = model?.variants?.find((variant) => variant.isDefault);
-	const variantFast = defaultVariant?.params.find((param) => param.id === FAST_PARAM_ID)?.value;
-	if (variantFast && fastParameter.values.some((value) => value.value === variantFast)) {
-		return variantFast;
-	}
-
-	return fastParameter.values[0]?.value;
-}
-
-export function isValidThinkingLevel(
-	model: CursorModelDescriptor | undefined,
-	thinkingLevel: string | undefined,
-): boolean {
-	if (!thinkingLevel) {
-		return false;
-	}
-
-	return (
-		getThinkingParameter(model)?.values.some((value) => value.value === thinkingLevel) ?? false
-	);
-}
-
-export function isValidFastValue(
-	model: CursorModelDescriptor | undefined,
-	fastValue: string | undefined,
-): boolean {
-	if (!fastValue) {
-		return false;
-	}
-
-	return getFastParameter(model)?.values.some((value) => value.value === fastValue) ?? false;
-}
-
-export function resolveThinkingLevel(
-	model: CursorModelDescriptor | undefined,
-	configuredThinkingLevel: string | undefined,
-): string | undefined {
-	if (isValidThinkingLevel(model, configuredThinkingLevel)) {
-		return configuredThinkingLevel;
-	}
-
-	return resolveDefaultThinkingLevel(model);
-}
-
-export function resolveFastValue(
-	model: CursorModelDescriptor | undefined,
-	configuredFastValue: string | undefined,
-): string | undefined {
-	if (isValidFastValue(model, configuredFastValue)) {
-		return configuredFastValue;
-	}
-
-	return resolveDefaultFastValue(model);
-}
-
-function findVariantByParams(
-	modelCatalog: CursorModelDescriptor[],
-	modelId: string,
-	params: Record<string, string>,
-): string | undefined {
-	const info = parseCliVariant(modelId);
-	const catalog = allVariantInfo(modelCatalog);
-	const current = catalog.find((candidate) => candidate.modelId === modelId) ?? info;
-
-	const targetFast =
-		params[FAST_PARAM_ID] !== undefined ? params[FAST_PARAM_ID] === "true" : current.fast;
-	const targetThinking =
-		params[THINKING_PARAM_ID] !== undefined &&
-		(current.thinking !== undefined ||
-			params[THINKING_PARAM_ID] === "true" ||
-			params[THINKING_PARAM_ID] === "false")
-			? params[THINKING_PARAM_ID] === "true"
-			: current.thinking;
-	const targetLevel =
-		params[THINKING_PARAM_ID] !== undefined &&
-		params[THINKING_PARAM_ID] !== "true" &&
-		params[THINKING_PARAM_ID] !== "false"
-			? params[THINKING_PARAM_ID]
-			: current.level;
-
-	const exact = catalog.find(
-		(candidate) =>
-			candidate.groupId === current.groupId &&
-			candidate.fast === targetFast &&
-			candidate.thinking === targetThinking &&
-			candidate.level === targetLevel,
-	);
-	if (exact) {
-		return exact.modelId;
-	}
-
-	const withoutFast = catalog.find(
-		(candidate) =>
-			candidate.groupId === current.groupId &&
-			candidate.thinking === targetThinking &&
-			candidate.level === targetLevel,
-	);
-	return withoutFast?.modelId;
-}
-
-export function applyFastValue(
-	modelCatalog: CursorModelDescriptor[] | undefined,
-	modelId: string | undefined,
-	fastValue: string,
-): string | undefined {
-	if (!modelCatalog || !modelId) {
-		return undefined;
-	}
-	if (fastValue !== "true" && fastValue !== "false") {
-		return undefined;
-	}
-	const descriptorVariant = findVariantByDescriptorParams(modelCatalog, modelId, {
-		[FAST_PARAM_ID]: fastValue,
-	});
-	if (descriptorVariant) {
-		return descriptorVariant;
-	}
-
-	return findVariantByParams(withCliModelParameters(modelCatalog), modelId, {
-		[FAST_PARAM_ID]: fastValue,
-	});
-}
-
-export function applyThinkingValue(
-	modelCatalog: CursorModelDescriptor[] | undefined,
-	modelId: string | undefined,
-	thinkingValue: string,
-): string | undefined {
-	if (!modelCatalog || !modelId) {
-		return undefined;
-	}
-	const parameterModel = findParameterModelInCatalog(modelCatalog, modelId);
-	const thinkingParameter = getThinkingParameter(parameterModel);
-	if (!thinkingParameter?.values.some((value) => value.value === thinkingValue)) {
-		return undefined;
-	}
-	const descriptorVariant = findVariantByDescriptorParams(modelCatalog, modelId, {
-		[thinkingParameter.id]: thinkingValue,
-	});
-	if (descriptorVariant) {
-		return descriptorVariant;
-	}
-	if (!parameterModel?.variants?.some((variant) => variant.modelId)) {
-		return parameterModel?.modelId;
-	}
-
-	return findVariantByParams(withCliModelParameters(modelCatalog), modelId, {
-		[THINKING_PARAM_ID]: thinkingValue,
-	});
-}
-
-export function getContextParameter(
-	model: CursorModelDescriptor | undefined,
-): ModelParameterDescriptor | undefined {
-	const parameter = model?.parameters?.find((entry) => entry.id === CONTEXT_PARAM_ID);
-	return parameter && parameter.values.length > 0 ? parameter : undefined;
-}
-
-/** Context window selector metadata for a selected model, from the SDK `context` parameter. */
-export function getContextParameterForModel(
-	modelCatalog: CursorModelDescriptor[] | undefined,
-	modelId: string | undefined,
-): ModelParameterDescriptor | undefined {
-	return getContextParameter(findParameterModelInCatalog(modelCatalog, modelId));
-}
-
-export function inferContextValueFromModelId(
-	modelCatalog: CursorModelDescriptor[] | undefined,
-	modelId: string | undefined,
-): string | undefined {
-	return inferParameterValueFromModelId(modelCatalog, modelId, CONTEXT_PARAM_ID);
-}
-
-export function isValidContextValue(
-	model: CursorModelDescriptor | undefined,
-	contextValue: string | undefined,
-): boolean {
-	if (!contextValue) {
-		return false;
-	}
-
-	return (
-		getContextParameter(model)?.values.some((value) => value.value === contextValue) ?? false
-	);
-}
-
-export function resolveDefaultContextValue(
-	model: CursorModelDescriptor | undefined,
-): string | undefined {
-	const contextParameter = getContextParameter(model);
-	if (!contextParameter) {
-		return undefined;
-	}
-
-	const defaultVariant = model?.variants?.find((variant) => variant.isDefault);
-	const variantContext = variantParamValue(defaultVariant, CONTEXT_PARAM_ID);
-	if (variantContext && isValidContextValue(model, variantContext)) {
-		return variantContext;
-	}
-
-	return contextParameter.values[0]?.value;
-}
-
-export function applyContextValue(
-	modelCatalog: CursorModelDescriptor[] | undefined,
-	modelId: string | undefined,
-	contextValue: string,
-): string | undefined {
-	if (!modelCatalog || !modelId) {
-		return undefined;
-	}
-	const parameterModel = findParameterModelInCatalog(modelCatalog, modelId);
-	if (!isValidContextValue(parameterModel, contextValue)) {
-		return undefined;
-	}
-	const descriptorVariant = findVariantByDescriptorParams(modelCatalog, modelId, {
-		[CONTEXT_PARAM_ID]: contextValue,
-	});
-	if (descriptorVariant) {
-		return descriptorVariant;
-	}
-
-	return parameterModel?.modelId;
 }
 
 /** True when the catalog lists variants for the model and every one of them needs Max Mode. */

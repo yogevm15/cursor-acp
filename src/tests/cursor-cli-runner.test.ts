@@ -10,7 +10,7 @@ describe("CursorCliRunner", () => {
 		const tempRoot = await mkdtemp(path.join(os.tmpdir(), "cursor-acp-"));
 		const scriptPath = path.join(tempRoot, "fake-agent.js");
 
-		const script = `#!/usr/bin/env node\n
+		const script = `#!${process.execPath}\n
 afterResult();\n\nfunction afterResult() {\n  const event = { type: "result", subtype: "success", is_error: false };\n  process.stdout.write(JSON.stringify(event) + "\\n");\n  setTimeout(() => {}, 10000);\n}\n`;
 
 		await writeFile(scriptPath, script, "utf8");
@@ -30,7 +30,7 @@ afterResult();\n\nfunction afterResult() {\n  const event = { type: "result", su
 		const tempRoot = await mkdtemp(path.join(os.tmpdir(), "cursor-acp-"));
 		const scriptPath = path.join(tempRoot, "fake-agent-with-tool.js");
 
-		const script = `#!/usr/bin/env node\n
+		const script = `#!${process.execPath}\n
 const started = {
   type: "tool_call",
   subtype: "started",

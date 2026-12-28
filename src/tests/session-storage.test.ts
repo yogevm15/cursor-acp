@@ -8,6 +8,7 @@ import {
 	deleteSessionFile,
 	encodeProjectPath,
 	findHistoryForkPoint,
+	sanitizeSessionTitle,
 	sessionFilePath,
 	ensureSessionDir,
 	appendSessionEntry,
@@ -17,7 +18,9 @@ import {
 	recordSessionTitle,
 	readSessionMeta,
 	findSessionFile,
+	isSafeSessionId,
 	listSessions,
+	moveSessionFile,
 	replaySessionHistory,
 	SessionHistoryEntry,
 } from "../session-storage.js";
@@ -53,6 +56,34 @@ describe("session-storage", () => {
 
 		it("handles paths without leading slash", () => {
 			expect(encodeProjectPath("relative/path")).toBe("relative-path");
+		});
+	});
+
+	describe("encodeProjectPath edge cases", () => {
+		it("encodes a Windows path as one directory name", () => {
+			const encoded = encodeProjectPath("C:\\Users\\me\\proj");
+			expect(encoded).toBe("C--Users-me-proj");
+			expect(path.win32.basename(encoded)).toBe(encoded);
+		});
+
+		it("ignores trailing separators", () => {
+			expect(encodeProjectPath("/repo/")).toBe("repo");
+			expect(encodeProjectPath("C:\\repo\\")).toBe("C--repo");
+			expect(encodeProjectPath("/")).toBe("");
+		});
+
+		it.each([
+			["ASCII", `/${"a".repeat(30)}`.repeat(10)],
+			["CJK", `/${"\u6f22\u5b57".repeat(10)}`.repeat(10)],
+		])("shortens a long %s path and keeps it unique", async (_name, cwd) => {
+			const encoded = encodeProjectPath(cwd);
+			expect(Buffer.byteLength(encoded)).toBeLessThanOrEqual(200);
+			expect(encoded).not.toContain("\ufffd");
+			expect(encodeProjectPath(`${cwd}/`)).toBe(encoded);
+			expect(encodeProjectPath(`${cwd}x`)).not.toBe(encoded);
+
+			await recordUserMessage(cwd, "long", "Hello");
+			expect((await listSessions(cwd)).map((session) => session.cwd)).toEqual([cwd]);
 		});
 	});
 
@@ -313,6 +344,20 @@ describe("session-storage", () => {
 			expect(prefix).not.toContain("old old");
 		});
 
+		it("keeps the end of the newest message when it is too long itself", async () => {
+			const cwd = "/Users/test/project";
+			await recordUserMessage(cwd, "s", "hi");
+			await recordUserMessage(cwd, "s", `start${"\u{1f600}".repeat(60_000)}the end`);
+
+			const prefix = await buildHistoryPromptPrefix(sessionFilePath(cwd, "s"), "s");
+
+			expect(prefix).toContain("Only the end of the newest message is included");
+			expect(prefix).toMatch(/<earlier_conversation>\nUser:\n\u{1f600}/u);
+			expect(prefix).toContain("the end\n</earlier_conversation>");
+			expect(prefix).not.toContain("start");
+			expect(prefix?.length).toBeLessThan(100_500);
+		});
+
 		it("returns undefined when there are no messages", async () => {
 			const cwd = "/Users/test/project";
 			await recordSessionMeta(cwd, "s", { modeId: "yolo" });
@@ -494,6 +539,138 @@ describe("session-storage", () => {
 		});
 	});
 
+	describe("session store scan", () => {
+		it("skips a dangling symlink and plain files", async () => {
+			await recordUserMessage("/repo", "ok", "Hello");
+			fs.symlinkSync("/does/not/exist", path.join(tempDir, "sessions", "0-dangling"));
+			fs.writeFileSync(path.join(tempDir, "sessions", "0-file"), "");
+
+			expect((await listSessions()).map((session) => session.sessionId)).toEqual(["ok"]);
+			expect(await findSessionFile("ok", "/other")).toBe(sessionFilePath("/repo", "ok"));
+		});
+
+		it("lists and finds the sessions of the root directory", async () => {
+			await recordUserMessage("/", "root", "Hello");
+			await recordUserMessage("/repo", "other", "Hello");
+
+			expect(await listSessions()).toHaveLength(2);
+			expect((await listSessions("/")).map((session) => session.sessionId)).toEqual(["root"]);
+			expect(await findSessionFile("root", "/other")).toBe(sessionFilePath("/", "root"));
+		});
+
+		it("ignores a trailing slash in the cwd filter", async () => {
+			await recordUserMessage("/repo/", "slash", "Hello");
+			await recordUserMessage("/repo", "plain", "Hello");
+
+			expect(await listSessions("/repo")).toHaveLength(2);
+			expect(await listSessions("/repo/")).toHaveLength(2);
+		});
+
+		it("finds and lists sessions in the directories of earlier versions", async () => {
+			const longPath = `/${Array.from({ length: 8 }, () => "a".repeat(25)).join("/")}`;
+			const legacyNames = new Map([
+				["/work/project", "work-project-"],
+				[longPath, longPath.slice(1).replaceAll("/", "-")],
+				["C:\\work\\project", "C-\\work\\project"],
+			]);
+			for (const [cwd, legacyName] of legacyNames) {
+				await recordUserMessage(cwd, "s1", "hello");
+				const projectDir = path.dirname(sessionFilePath(cwd, "s1"));
+				const legacyDir = path.join(tempDir, "sessions", legacyName);
+				expect(legacyDir).not.toBe(projectDir);
+				fs.renameSync(projectDir, legacyDir);
+
+				expect(await listSessions(cwd)).toMatchObject([{ sessionId: "s1", cwd }]);
+				expect(await findSessionFile("s1", cwd)).toBe(path.join(legacyDir, "s1.jsonl"));
+				fs.rmSync(legacyDir, { recursive: true });
+			}
+		});
+
+		it("lists a session once when it is split into two files", async () => {
+			await recordUserMessage("/old", "s1", "hello");
+			await recordUserMessage("/new", "s1", "again");
+			fs.utimesSync(sessionFilePath("/old", "s1"), 1, 1);
+
+			expect(await listSessions()).toMatchObject([{ sessionId: "s1", cwd: "/new" }]);
+		});
+
+		it("uses the next title when the first user message has no text", async () => {
+			await recordUserMessage("/repo", "reply", "");
+			await recordAssistantMessage("/repo", "reply", "Reply title");
+			await recordUserMessage("/repo", "empty", " ");
+
+			const titles = Object.fromEntries(
+				(await listSessions()).map((session) => [session.sessionId, session.title]),
+			);
+			expect(titles).toEqual({ reply: "Reply title", empty: "[no title]" });
+		});
+
+		it("does not split a character when it shortens a title", () => {
+			const title = sanitizeSessionTitle("a".repeat(124) + "\u{1f600}".repeat(3));
+			expect(title).toBe(`${"a".repeat(124)}...`);
+		});
+	});
+
+	describe("writes to one session", () => {
+		const readLines = (filePath: string) =>
+			fs.readFileSync(filePath, "utf-8").trimEnd().split("\n");
+
+		it("keeps parallel large messages and metadata on separate lines", async () => {
+			const message = "x".repeat(3 * 1024 * 1024);
+			await Promise.all(
+				[1, 2, 3].flatMap(() => [
+					recordUserMessage("/repo", "s", message),
+					recordSessionMeta("/repo", "s", { modeId: "plan" }),
+					recordSessionMeta("/repo", "s", { modeId: "ask" }),
+				]),
+			);
+
+			const types = readLines(sessionFilePath("/repo", "s")).map(
+				(line) => (JSON.parse(line) as { type: string }).type,
+			);
+			const round = ["user", "session_meta", "session_meta"];
+			expect(types).toEqual([...round, ...round, ...round]);
+		});
+
+		it("continues after a failed write", async () => {
+			const blocked = path.join(tempDir, "file", "s.jsonl");
+			fs.writeFileSync(path.join(tempDir, "file"), "");
+
+			const failed = recordSessionTitle(blocked, "/repo", "s", "Title");
+			const next = recordUserMessage("/repo", "s", "Hello");
+
+			await expect(failed).rejects.toThrow();
+			await next;
+			expect(readLines(sessionFilePath("/repo", "s"))).toHaveLength(1);
+		});
+
+		it("moves a session after its pending writes", async () => {
+			const oldPath = sessionFilePath("/old", "s");
+			const write = recordUserMessage("/old", "s", "x".repeat(1024 * 1024));
+			const move = moveSessionFile(oldPath, "/new", "s");
+			const nextWrite = recordUserMessage("/new", "s", "Next");
+			await Promise.all([write, move, nextWrite]);
+
+			expect(await move).toBe(sessionFilePath("/new", "s"));
+			expect(fs.existsSync(oldPath)).toBe(false);
+			expect(readLines(sessionFilePath("/new", "s"))).toHaveLength(2);
+			expect(await listSessions()).toMatchObject([{ sessionId: "s", cwd: "/new" }]);
+		});
+
+		it("does not touch a session that is already in place", async () => {
+			await recordUserMessage("/repo", "s", "Hello");
+			const filePath = sessionFilePath("/repo", "s");
+			expect(await moveSessionFile(filePath, "/repo/", "s")).toBe(filePath);
+			expect(readLines(filePath)).toHaveLength(1);
+		});
+
+		it("rejects when the file cannot be moved", async () => {
+			await expect(
+				moveSessionFile(sessionFilePath("/old", "missing"), "/new", "missing"),
+			).rejects.toThrow(/ENOENT/);
+		});
+	});
+
 	describe("replaySessionHistory", () => {
 		it("emits notifications for user and assistant messages", async () => {
 			const cwd = "/Users/test/project";
@@ -638,6 +815,8 @@ describe("session-storage", () => {
 				/Invalid session ID/,
 			);
 			expect(await findSessionFile("../escape", "/Users/test/project")).toBeNull();
+			expect(["", ".", "..", "a\\b", "a\0b"].filter(isSafeSessionId)).toEqual([]);
+			expect(isSafeSessionId("0b7c1e.2-a")).toBe(true);
 		});
 	});
 });

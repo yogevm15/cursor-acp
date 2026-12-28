@@ -4,13 +4,16 @@ import {
 	ToolCallLocation,
 	ToolKind,
 } from "@agentclientprotocol/sdk/unstable";
-import { isObject } from "./utils.js";
+import { isObject, truncateText } from "./utils.js";
+
+/** Keeps one tool result within a size that a client shows without delay. */
+const MAX_RESULT_TEXT_CHARS = 100_000;
+const MAX_RESULT_LINES = 500;
 
 export interface CursorToolPayload {
 	toolName: string;
 	args: Record<string, unknown>;
 	result?: Record<string, unknown>;
-	rawKey: string;
 }
 
 export interface ToolInfo {
@@ -29,9 +32,10 @@ export interface ShellToolPresentation {
 /** A Markdown code block with a fence longer than any fence in `text`. */
 export function markdownEscape(text: string, language = ""): string {
 	let fence = "```";
-	for (const [m] of text.matchAll(/^```+/gm)) {
-		while (m.length >= fence.length) {
-			fence += "`";
+	// Markdown accepts up to three spaces before a fence.
+	for (const [, run] of text.matchAll(/^ {0,3}(`{3,})/gm)) {
+		if (run.length >= fence.length) {
+			fence = "`".repeat(run.length + 1);
 		}
 	}
 	return `${fence}${language}\n${text}${text.endsWith("\n") ? "" : "\n"}${fence}`;
@@ -42,25 +46,19 @@ export function extractCursorToolPayload(toolCall: unknown): CursorToolPayload |
 		return null;
 	}
 
-	const keys = Object.keys(toolCall);
-	if (keys.length === 0) {
+	const [entry] = Object.entries(toolCall);
+	if (!entry) {
 		return null;
 	}
-
-	const rawKey = keys[0];
-	const node = toolCall[rawKey];
+	const [toolName, node] = entry;
 	if (!isObject(node)) {
 		return null;
 	}
 
-	const args = isObject(node.args) ? node.args : {};
-	const result = isObject(node.result) ? node.result : undefined;
-
 	return {
-		toolName: rawKey,
-		args,
-		result,
-		rawKey,
+		toolName,
+		args: isObject(node.args) ? node.args : {},
+		result: isObject(node.result) ? node.result : undefined,
 	};
 }
 
@@ -68,7 +66,8 @@ export function baseToolName(name: string): string {
 	return name.endsWith("ToolCall") ? name.slice(0, -"ToolCall".length) : name;
 }
 
-function stringArg(value: unknown): string | undefined {
+/** A string without outer whitespace; `undefined` when empty. */
+export function stringArg(value: unknown): string | undefined {
 	return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
 }
 
@@ -79,7 +78,7 @@ function stringArrayArg(value: unknown): string[] {
 }
 
 function quoted(text: string): string {
-	return `"${text.length > 80 ? `${text.slice(0, 77)}...` : text}"`;
+	return `"${text.length > 80 ? `${truncateText(text, 77)}...` : text}"`;
 }
 
 function extractText(value: unknown): string | null {
@@ -153,6 +152,7 @@ function extractTextFromRecord(record: Record<string, unknown>): string | null {
 		"lines",
 		"fileOutput",
 		"fileOutputPath",
+		"reason",
 	];
 	for (const key of keys) {
 		const text = extractText(record[key]);
@@ -164,20 +164,19 @@ function extractTextFromRecord(record: Record<string, unknown>): string | null {
 	return null;
 }
 
+/** Cuts a tool result that is too long for a client, with a note about the omitted part. */
+export function truncateResultText(text: string): string {
+	const shown = truncateText(text, MAX_RESULT_TEXT_CHARS);
+	const omitted = text.length - shown.length;
+	return omitted > 0 ? `${shown}\n... ${omitted} more characters` : text;
+}
+
+function plainTextContent(text: string): ToolCallContent[] {
+	return [{ type: "content", content: { type: "text", text } }];
+}
+
 function textContent(text: string): ToolCallContent[] {
-	const shown =
-		text.length > MAX_RESULT_TEXT_CHARS
-			? `${text.slice(0, MAX_RESULT_TEXT_CHARS)}\n... ${text.length - MAX_RESULT_TEXT_CHARS} more characters`
-			: text;
-	return [
-		{
-			type: "content",
-			content: {
-				type: "text",
-				text: markdownEscape(shown),
-			},
-		},
-	];
+	return plainTextContent(markdownEscape(truncateResultText(text)));
 }
 
 export function extractToolResultOutputText(
@@ -211,7 +210,16 @@ export function extractToolResultOutputText(
 	return extractTextFromRecord(result);
 }
 
-// Intentionally no shell-specific formatting here; ACP UI renders the tool output.
+/** The final reply of a subagent. SDK results have it in the last assistant step. */
+export function taskReplyText(result: Record<string, unknown> | undefined): string | null {
+	const steps = isObject(result?.success) ? result.success.conversationSteps : undefined;
+	const replies = (Array.isArray(steps) ? steps : []).flatMap((step) =>
+		isObject(step) && isObject(step.assistantMessage)
+			? (stringArg(step.assistantMessage.text) ?? [])
+			: [],
+	);
+	return replies.at(-1) ?? extractToolResultOutputText(result);
+}
 
 export function shellToolPresentation(
 	args: Record<string, unknown>,
@@ -229,10 +237,7 @@ export function shellToolPresentation(
 		});
 	}
 	if (!terminalId && description) {
-		content.push({
-			type: "content",
-			content: { type: "text", text: description },
-		});
+		content.push(...plainTextContent(description));
 	}
 
 	return {
@@ -264,7 +269,7 @@ export function toolInfoFromCursorToolCall(
 				kind: "read",
 				title: path ? `Read ${path}` : "Read",
 				content: [],
-				locations: path ? [{ path, line: 0 }] : [],
+				locations: path ? [{ path }] : [],
 			};
 		}
 
@@ -443,15 +448,7 @@ export function maybeDiffContentFromMutationResult(
 		if (hunks.length > 0) {
 			return hunks;
 		}
-		return [
-			{
-				type: "content",
-				content: {
-					type: "text",
-					text: markdownEscape(diffString),
-				},
-			},
-		];
+		return textContent(diffString);
 	}
 
 	return [];
@@ -463,9 +460,11 @@ export function maybeDiffContentFromMutationResult(
  */
 export function diffContentFromUnifiedDiff(path: string, diff: string): ToolCallContent[] {
 	const lines = diff.split("\n");
-	const newFile = lines.some((line) => line === "--- /dev/null");
+	let newFile = false;
 	const blocks: ToolCallContent[] = [];
-	let hunk: { oldLines: string[]; newLines: string[] } | undefined;
+	let hunk:
+		| { oldLines: string[]; newLines: string[]; oldCount: number; newCount: number }
+		| undefined;
 	const flush = () => {
 		if (hunk) {
 			blocks.push({
@@ -480,9 +479,22 @@ export function diffContentFromUnifiedDiff(path: string, diff: string): ToolCall
 	for (const [index, line] of lines.entries()) {
 		if (line.startsWith("@@")) {
 			flush();
-			hunk = { oldLines: [], newLines: [] };
-		} else if (line.startsWith("--- ") && lines[index + 1]?.startsWith("+++ ")) {
+			const counts = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(line);
+			hunk = {
+				oldLines: [],
+				newLines: [],
+				oldCount: counts ? Number(counts[1] ?? 1) : 0,
+				newCount: counts ? Number(counts[2] ?? 1) : 0,
+			};
+		} else if (
+			line.startsWith("--- ") &&
+			lines[index + 1]?.startsWith("+++ ") &&
+			// Inside a hunk these are a removed `-- ` line and an added `++ ` line.
+			(!hunk ||
+				(hunk.oldLines.length >= hunk.oldCount && hunk.newLines.length >= hunk.newCount))
+		) {
 			flush();
+			newFile = line === "--- /dev/null";
 		} else if (hunk && line.startsWith("-")) {
 			hunk.oldLines.push(line.slice(1));
 		} else if (hunk && line.startsWith("+")) {
@@ -559,10 +571,6 @@ export function provisionalDiffContentFromFileToolArgs(
 	return [];
 }
 
-/** Keeps one tool result within a size that a client shows without delay. */
-const MAX_RESULT_TEXT_CHARS = 100_000;
-const MAX_RESULT_LINES = 500;
-
 function limitLines(lines: string[]): string {
 	return lines.length > MAX_RESULT_LINES
 		? [...lines.slice(0, MAX_RESULT_LINES), `... ${lines.length - MAX_RESULT_LINES} more`].join(
@@ -571,12 +579,13 @@ function limitLines(lines: string[]): string {
 		: lines.join("\n");
 }
 
-function grepResultText(success: Record<string, unknown>): string | undefined {
-	if (!isObject(success.workspaceResults)) {
-		return undefined;
-	}
+function grepResultText(success: Record<string, unknown>): string {
+	const entries = [
+		...(isObject(success.workspaceResults) ? Object.values(success.workspaceResults) : []),
+		success.activeEditorResult,
+	];
 	const lines: string[] = [];
-	for (const entry of Object.values(success.workspaceResults)) {
+	for (const entry of entries) {
 		const output = isObject(entry) && isObject(entry.output) ? entry.output : undefined;
 		for (const match of Array.isArray(output?.matches) ? output.matches : []) {
 			if (isObject(match) && typeof match.file === "string") {
@@ -606,7 +615,9 @@ function lsTreeLines(node: unknown, depth: number, lines: string[]): void {
 	const indent = "  ".repeat(depth);
 	for (const dir of Array.isArray(node.childrenDirs) ? node.childrenDirs : []) {
 		if (isObject(dir) && typeof dir.absPath === "string") {
-			lines.push(`${indent}${dir.absPath.split("/").filter(Boolean).pop() ?? dir.absPath}/`);
+			lines.push(
+				`${indent}${dir.absPath.split(/[\\/]/).filter(Boolean).pop() ?? dir.absPath}/`,
+			);
 			lsTreeLines(dir, depth + 1, lines);
 		}
 	}
@@ -651,16 +662,30 @@ function lintResultText(success: Record<string, unknown>): string | undefined {
 	return lines.length > 0 ? limitLines(lines) : "No lint errors";
 }
 
-function mcpResultText(success: Record<string, unknown>): string | undefined {
+/** A text block or an image for each content item of an MCP result. */
+function mcpResultContent(success: Record<string, unknown>): ToolCallContent[] | undefined {
 	if (!Array.isArray(success.content)) {
 		return undefined;
 	}
-	const texts = success.content.flatMap((item) =>
-		isObject(item) && isObject(item.text) && typeof item.text.text === "string"
-			? [item.text.text]
-			: [],
-	);
-	return texts.length > 0 ? texts.join("\n\n") : undefined;
+	const content = success.content.flatMap((item): ToolCallContent[] => {
+		if (!isObject(item)) {
+			return [];
+		}
+		if (isObject(item.text) && typeof item.text.text === "string") {
+			return textContent(item.text.text);
+		}
+		if (isObject(item.image) && typeof item.image.data === "string") {
+			const mimeType = stringArg(item.image.mimeType) ?? "image/png";
+			return [
+				{
+					type: "content",
+					content: { type: "image", data: item.image.data, mimeType },
+				},
+			];
+		}
+		return [];
+	});
+	return content.length > 0 || success.content.length === 0 ? content : undefined;
 }
 
 /** Readable text for the result of a tool that returns structured data. */
@@ -669,6 +694,11 @@ function structuredResultText(
 	success: Record<string, unknown>,
 ): string | undefined {
 	switch (toolName) {
+		case "read":
+			if (success.content !== "") {
+				return undefined;
+			}
+			return success.fileSize === 0 ? "Empty file" : "No text content";
 		case "grep":
 			return grepResultText(success);
 		case "glob": {
@@ -680,143 +710,127 @@ function structuredResultText(
 		case "readLints":
 			return lintResultText(success);
 		case "semSearch":
-			return typeof success.results === "string" ? success.results : undefined;
-		case "mcp":
-			return mcpResultText(success);
+			return typeof success.results === "string"
+				? success.results || "No results"
+				: undefined;
 		default:
 			return undefined;
 	}
 }
 
-function genericResultContent(result: Record<string, unknown> | undefined): ToolCallContent[] {
+function genericResultContent(
+	toolName: string,
+	result: Record<string, unknown> | undefined,
+): ToolCallContent[] {
 	if (!result) {
 		return [];
 	}
 
-	if (isObject(result.success)) {
-		const success = result.success;
-		const text = extractTextFromRecord(success);
-		if (text) {
-			return textContent(text);
-		}
-	}
-
-	if (isObject(result.error)) {
-		const error = result.error;
-		const text = extractTextFromRecord(error);
-		if (text) {
-			return textContent(text);
-		}
-	}
-
 	if (isObject(result.rejected)) {
-		const rejected = result.rejected;
-		const command = typeof rejected.command === "string" ? rejected.command : "tool";
+		const { rejected } = result;
+		const subject = stringArg(rejected.command) ?? stringArg(rejected.path) ?? toolName;
 		const reason = extractTextFromRecord(rejected);
-		return [
-			{
-				type: "content",
-				content: {
-					type: "text",
-					text: markdownEscape(
-						reason ? `Rejected: ${command}\n${reason}` : `Rejected: ${command}`,
-					),
-				},
-			},
-		];
+		return textContent(`Rejected: ${subject}${reason ? `\n${reason}` : ""}`);
 	}
 
-	const topLevelText = extractTextFromRecord(result);
-	if (topLevelText) {
-		return textContent(topLevelText);
+	const text = extractToolResultOutputText(result);
+	if (text) {
+		return textContent(text);
 	}
-
-	return textContent(JSON.stringify(result, null, 2));
+	// The raw output of the tool call shows a success without readable text.
+	return isObject(result.success) ? [] : textContent(JSON.stringify(result, null, 2));
 }
 
+/** Everything but shell results, which depend on the terminal support of the client. */
 export function toolUpdateFromCursorToolResult(
 	toolNameRaw: string,
 	args: Record<string, unknown>,
 	result: Record<string, unknown> | undefined,
-	terminalId?: string,
+	options: { supportsSubagents?: boolean } = {},
 ): { content?: ToolCallContent[]; locations?: ToolCallLocation[] } {
 	const toolName = baseToolName(toolNameRaw);
+	const success = isObject(result?.success) ? result.success : undefined;
 
 	switch (toolName) {
-		case "shell": {
-			if (terminalId) {
-				return {
-					content: [{ type: "terminal", terminalId }],
-				};
-			}
-			const outputText = extractToolResultOutputText(result);
-			return {
-				content: textContent(outputText ?? "Command completed with no output."),
-			};
-		}
-
 		case "edit":
 		case "write": {
-			const content = maybeDiffContentFromMutationResult(args, result);
+			const content =
+				isObject(result?.error) || isObject(result?.rejected)
+					? genericResultContent(toolName, result)
+					: maybeDiffContentFromMutationResult(args, result);
 			const path = typeof args.path === "string" ? args.path : undefined;
 			return {
-				content,
-				locations: path ? [{ path }] : undefined,
+				// An empty list would remove the diff that the client got at the start.
+				...(content.length > 0 ? { content } : {}),
+				...(path ? { locations: [{ path }] } : {}),
 			};
 		}
 
-		case "createPlan": {
-			const planText = typeof args.plan === "string" ? args.plan : undefined;
-			if (isObject(result?.success) && planText) {
-				return {
-					content: [{ type: "content", content: { type: "text", text: planText } }],
-				};
-			}
-			return { content: genericResultContent(result) };
+		case "createPlan":
+			return {
+				content:
+					success && typeof args.plan === "string" && args.plan
+						? plainTextContent(args.plan)
+						: genericResultContent(toolName, result),
+			};
+
+		case "generateImage": {
+			const path = stringArg(success?.filePath);
+			return path
+				? { content: textContent(path), locations: [{ path }] }
+				: { content: genericResultContent(toolName, result) };
 		}
 
-		case "task":
+		case "task": {
+			if (!success) {
+				return { content: genericResultContent(toolName, result) };
+			}
+			// The subagent messages show the reply to a client that supports them.
+			const reply = options.supportsSubagents ? null : taskReplyText(result);
+			return { content: reply ? plainTextContent(truncateResultText(reply)) : [] };
+		}
+
 		case "updateTodos":
 		case "readTodos":
-			// The subagent messages and the plan update show these results.
-			return { content: isObject(result?.success) ? [] : genericResultContent(result) };
+			// The plan update shows these results.
+			return { content: success ? [] : genericResultContent(toolName, result) };
+
+		case "mcp":
+			return {
+				content:
+					(success && mcpResultContent(success)) ??
+					genericResultContent(toolName, result),
+			};
 
 		default: {
-			const structured = isObject(result?.success)
-				? structuredResultText(toolName, result.success)
-				: undefined;
+			const structured = success && structuredResultText(toolName, success);
 			return {
 				content:
 					structured !== undefined
 						? textContent(structured)
-						: genericResultContent(result),
+						: genericResultContent(toolName, result),
 			};
 		}
 	}
 }
 
 export function isRejectedToolResult(result: Record<string, unknown> | undefined): boolean {
-	if (!result || !isObject(result)) {
-		return false;
-	}
-	return isObject(result.rejected);
+	return isObject(result?.rejected);
 }
 
-/** The plan from the todo list in the result, or in the arguments when the result has none. */
+/**
+ * The plan from the todo list in the result, or in the arguments when the result has none.
+ * Returns `undefined` when neither has a list.
+ */
 export function planEntriesFromCursorTodos(
 	result: Record<string, unknown> | undefined,
-	args: Record<string, unknown> = {},
-): PlanEntry[] {
-	const success = result && isObject(result.success) ? result.success : null;
-	const todos =
-		success && Array.isArray(success.todos)
-			? success.todos
-			: Array.isArray(args.todos)
-				? args.todos
-				: [];
+	args: Record<string, unknown>,
+): PlanEntry[] | undefined {
+	const resultTodos = isObject(result?.success) ? result.success.todos : undefined;
+	const todos = [resultTodos, args.todos].find((list): list is unknown[] => Array.isArray(list));
 
 	return todos
-		.filter((todo): todo is Record<string, unknown> => isObject(todo))
+		?.filter((todo): todo is Record<string, unknown> => isObject(todo))
 		.map((todo) => ({
 			content: typeof todo.content === "string" ? todo.content : "Untitled task",
 			status: mapTodoStatus(typeof todo.status === "string" ? todo.status : ""),

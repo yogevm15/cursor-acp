@@ -1,3 +1,4 @@
+import type { SessionNotification } from "@agentclientprotocol/sdk/unstable";
 import { randomUUID } from "node:crypto";
 
 interface ReplyStep {
@@ -66,4 +67,22 @@ export class AssistantReply {
 			messageIds: steps.map((step) => step.messageId),
 		};
 	}
+}
+
+/** Puts the ACP `messageId` of the current reply step on a text or thought chunk. */
+export function withReplyMessageId(
+	notification: SessionNotification,
+	reply: AssistantReply,
+): SessionNotification {
+	const update = notification.update;
+	if (update.sessionUpdate === "agent_message_chunk" && update.content.type === "text") {
+		return {
+			...notification,
+			update: { ...update, messageId: reply.text(update.content.text) },
+		};
+	}
+	if (update.sessionUpdate === "agent_thought_chunk") {
+		return { ...notification, update: { ...update, messageId: reply.thought() } };
+	}
+	return notification;
 }

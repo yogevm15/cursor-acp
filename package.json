@@ -18,28 +18,22 @@
   "files": [
     "dist/*.js",
     "dist/*.d.ts",
-    "dist/*.d.ts.map",
     "README.md",
     "LICENSE",
     "NOTICE",
     "package.json"
   ],
   "scripts": {
-    "build": "tsc",
-    "build:clean": "rm -rf dist && tsc",
+    "build": "tsc -p tsconfig.build.json",
+    "build:clean": "rm -rf dist && tsc -p tsconfig.build.json",
     "start": "node dist/index.js",
     "dev": "nub run build && node dist/index.js",
-    "lint": "oxlint src",
-    "lint:fix": "oxlint src --fix",
-    "lint:eslint": "eslint src --ext .ts",
-    "lint:eslint:fix": "eslint src --ext .ts --fix",
+    "lint": "oxlint --type-aware src",
+    "lint:fix": "oxlint --type-aware src --fix",
     "format": "oxfmt --config .oxfmtrc.json --write src",
     "format:check": "oxfmt --config .oxfmtrc.json --check src",
-    "format:prettier": "prettier --write .",
-    "format:prettier:check": "prettier --check .",
     "typecheck": "tsc --noEmit",
-    "check": "nub run lint && nub run format:check",
-    "check:legacy": "nub run lint:eslint && nub run format:prettier:check",
+    "check": "nub run lint && nub run format:check && nub run typecheck",
     "test": "vitest",
     "test:run": "vitest run",
     "test:coverage": "vitest run --coverage",
@@ -57,20 +51,15 @@
     "node": ">=22.13"
   },
   "dependencies": {
-    "@agentclientprotocol/sdk": "2.12.0",
-    "@cursor/sdk": "1.5.2"
+    "@agentclientprotocol/sdk": "2.16.1",
+    "@cursor/sdk": "1.7.0"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",
-    "@typescript-eslint/eslint-plugin": "^8.74.0",
-    "@typescript-eslint/parser": "^8.74.0",
-    "eslint": "^10.16.0",
-    "eslint-config-prettier": "^10.1.9",
-    "globals": "^17.14.0",
+    "@vitest/coverage-v8": "^5.1.2",
     "oxfmt": "^0.80.0",
     "oxlint": "^1.95.0",
     "oxlint-tsgolint": "^7.0.2009",
-    "prettier": "^3.10.1",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"
   },

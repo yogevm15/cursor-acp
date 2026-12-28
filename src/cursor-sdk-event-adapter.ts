@@ -1,12 +1,10 @@
-import type { SDKMessage, TokenUsage } from "@cursor/sdk";
-import type { CursorStreamEvent } from "./cursor-runner.js";
+import type { SDKMessage, ToolApprovalRequest as SdkApprovalRequest } from "@cursor/sdk";
+import type { CursorStreamEvent, ToolApprovalRequest } from "./cursor-runner.js";
 import { isObject } from "./utils.js";
 
-const INTERACTIVE_APPROVAL_MARKERS = [
-	"cannot request interactive approval",
-	"auto-approval boundary",
-	"approval required",
-];
+/** The SDK has no result for a shell command that the permissions configuration blocked. */
+const MISSING_SHELL_RESULT =
+	"The command did not run: Cursor returned no result. The permissions configuration may block it.";
 
 export function sdkToolNameToStreamEventKey(name: string): string {
 	const trimmed = name.trim();
@@ -16,22 +14,30 @@ export function sdkToolNameToStreamEventKey(name: string): string {
 	return trimmed.endsWith("ToolCall") ? trimmed : `${trimmed}ToolCall`;
 }
 
-function normalizeToolArgs(args: unknown): Record<string, unknown> {
-	return isObject(args) ? args : {};
+/** The SDK returns the images of MCP results as bytes, which JSON cannot carry. */
+function withBase64Images(value: unknown): unknown {
+	if (!isObject(value) || !Array.isArray(value.content)) {
+		return value;
+	}
+	return {
+		...value,
+		content: value.content.map((item: unknown) =>
+			isObject(item) && isObject(item.image) && item.image.data instanceof Uint8Array
+				? {
+						...item,
+						image: {
+							...item.image,
+							data: Buffer.from(item.image.data).toString("base64"),
+						},
+					}
+				: item,
+		),
+	};
 }
 
-function containsApprovalDenial(value: unknown): boolean {
-	if (typeof value === "string") {
-		const normalized = value.toLowerCase();
-		return INTERACTIVE_APPROVAL_MARKERS.some((marker) => normalized.includes(marker));
-	}
-	if (Array.isArray(value)) {
-		return value.some(containsApprovalDenial);
-	}
-	if (isObject(value)) {
-		return Object.values(value).some(containsApprovalDenial);
-	}
-	return false;
+/** The text of a tool result that is not an object. */
+function textOf(value: unknown): string {
+	return typeof value === "string" ? value : JSON.stringify(value);
 }
 
 /** SDK tool results are `{ status: "success", value }` or `{ status: "error", error }`. */
@@ -40,7 +46,7 @@ function unwrapSdkToolResult(result: unknown): { value: unknown; failed: boolean
 		return undefined;
 	}
 	if (result.status === "success" && "value" in result) {
-		return { value: result.value, failed: false };
+		return { value: withBase64Images(result.value), failed: false };
 	}
 	if (result.status === "error") {
 		return { value: "error" in result ? result.error : result, failed: true };
@@ -59,11 +65,8 @@ function normalizeToolResult(
 	if (value === undefined || value === null) {
 		return failed ? { error: { message: "Tool call failed" } } : undefined;
 	}
-	if (failed && containsApprovalDenial(value)) {
-		return { rejected: isObject(value) ? value : { message: String(value) } };
-	}
 	if (!isObject(value)) {
-		return { [failed ? "error" : "success"]: { message: String(value) } };
+		return { [failed ? "error" : "success"]: { message: textOf(value) } };
 	}
 	if (
 		!unwrapped &&
@@ -75,14 +78,18 @@ function normalizeToolResult(
 }
 
 function buildToolCallPayload(message: Extract<SDKMessage, { type: "tool_call" }>) {
-	const node: Record<string, unknown> = {
-		args: normalizeToolArgs(message.args),
+	const toolKey = sdkToolNameToStreamEventKey(message.name);
+	const result =
+		normalizeToolResult(message.result, message.status) ??
+		(toolKey === "shellToolCall" && message.status === "completed"
+			? { error: { message: MISSING_SHELL_RESULT } }
+			: undefined);
+	return {
+		[toolKey]: {
+			args: isObject(message.args) ? message.args : {},
+			...(result ? { result } : {}),
+		},
 	};
-	const result = normalizeToolResult(message.result, message.status);
-	if (result) {
-		node.result = result;
-	}
-	return { [sdkToolNameToStreamEventKey(message.name)]: node };
 }
 
 export function sdkMessageToCursorStreamEvent(message: SDKMessage): CursorStreamEvent[] {
@@ -121,22 +128,15 @@ export function sdkMessageToCursorStreamEvent(message: SDKMessage): CursorStream
 					...(message.fallback ? { fallback: true } : {}),
 				},
 			];
+		case "status":
+			// The SDK reports an error status through the run result as well.
+			return message.message?.trim() &&
+				(message.status === "RUNNING" || message.status === "FINISHED")
+				? [{ type: "warning", text: message.message }]
+				: [];
 		default:
 			return [];
 	}
-}
-
-export function sdkUsageToCursorUsageEvent(
-	usage: TokenUsage,
-	modelCalls: number,
-	exactContextTokens?: number,
-): CursorStreamEvent {
-	return {
-		type: "usage",
-		usage,
-		model_calls: modelCalls,
-		...(exactContextTokens !== undefined ? { exact_context_tokens: exactContextTokens } : {}),
-	};
 }
 
 export function sdkRunResultToCursorResultEvent(args: {
@@ -146,6 +146,7 @@ export function sdkRunResultToCursorResultEvent(args: {
 	errorCode?: string;
 	requestId?: string;
 	retryable?: boolean;
+	resumable?: boolean;
 }): CursorStreamEvent {
 	if (args.status === "finished") {
 		return {
@@ -166,5 +167,66 @@ export function sdkRunResultToCursorResultEvent(args: {
 		...(args.errorCode ? { error_code: args.errorCode } : {}),
 		...(args.requestId ? { request_id: args.requestId } : {}),
 		...(args.retryable !== undefined ? { retryable: args.retryable } : {}),
+		...(args.resumable ? { resumable: true } : {}),
+	};
+}
+
+/**
+ * The file change of an approval request as a unified diff. The SDK gives the whole contents
+ * of a new file. For an edit it gives the hunks without a header, with `...` between them and
+ * a space after the marker of each line.
+ */
+function approvalDiff(isNewFile: boolean, change: string): string {
+	if (isNewFile) {
+		const lines = change.split("\n").map((line) => `+${line}`);
+		return ["--- /dev/null", "+++ new", `@@ -0,0 +1,${lines.length} @@`, ...lines].join("\n");
+	}
+	return change
+		.split("\n...\n")
+		.map((hunk) => {
+			const lines = hunk.split("\n").map((line) => line.slice(0, 1) + line.slice(2));
+			const oldCount = lines.filter((line) => !line.startsWith("+")).length;
+			const newCount = lines.filter((line) => !line.startsWith("-")).length;
+			return [`@@ -1,${oldCount} +1,${newCount} @@`, ...lines].join("\n");
+		})
+		.join("\n");
+}
+
+function approvalOperation(
+	request: SdkApprovalRequest,
+): Pick<ToolApprovalRequest, "toolName" | "args" | "edit"> {
+	switch (request.kind) {
+		case "shell": {
+			const { command, workingDirectory } = request;
+			return { toolName: "shell", args: { command, workingDirectory } };
+		}
+		case "write":
+			return {
+				toolName: request.isNewFile ? "write" : "edit",
+				args: { path: request.path },
+				edit: {
+					path: request.path,
+					diff: approvalDiff(request.isNewFile, request.diff),
+				},
+			};
+		case "delete":
+		case "read":
+			return { toolName: request.kind, args: { path: request.path } };
+		case "mcp": {
+			const { serverName, toolName, args } = request;
+			return { toolName: "mcp", args: { providerIdentifier: serverName, toolName, args } };
+		}
+		default:
+			// A newer SDK can add kinds. It refuses a call when the handler throws.
+			throw new Error("The adapter does not know this kind of tool call");
+	}
+}
+
+export function toolApprovalRequestFromSdk(request: SdkApprovalRequest): ToolApprovalRequest {
+	const reason = "reason" in request ? request.reason : undefined;
+	return {
+		...approvalOperation(request),
+		...(request.toolCallId ? { callId: request.toolCallId } : {}),
+		...(reason ? { reason } : {}),
 	};
 }

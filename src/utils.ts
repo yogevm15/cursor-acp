@@ -1,5 +1,5 @@
 import { Readable, Writable } from "node:stream";
-import { WritableStream, ReadableStream } from "node:stream/web";
+import { ReadableStream, WritableStream } from "node:stream/web";
 
 export interface Logger {
 	log: (...args: unknown[]) => void;
@@ -10,6 +10,11 @@ export interface Logger {
 
 export function nodeToWebWritable(nodeStream: Writable): WritableStream<Uint8Array> {
 	return new WritableStream<Uint8Array>({
+		start(controller) {
+			// A broken pipe emits `error` on the Node stream; without a listener it would
+			// crash the process.
+			nodeStream.on("error", (error) => controller.error(error));
+		},
 		write(chunk) {
 			return new Promise<void>((resolve, reject) => {
 				nodeStream.write(Buffer.from(chunk), (err) => {
@@ -86,58 +91,37 @@ export function unreachable(value: never, logger: Logger = console): never {
 	throw new Error(`Unexpected case: ${valueAsString}`);
 }
 
+/**
+ * Terminal strings (titles, hyperlinks) up to BEL or ESC \\, then CSI sequences (colors,
+ * cursor), then short escapes. `util.stripVTControlCharacters` leaves parts of a title.
+ */
+const ANSI_SEQUENCES = new RegExp(
+	[
+		"\\u001b[\\]PX^_][^\\u0007\\u001b]*(?:\\u0007|\\u001b\\\\)",
+		"\\u001b\\[[0-?]*[ -/]*[@-~]",
+		"\\u001b(?:[ -/]*[0-~])?",
+	].join("|"),
+	"g",
+);
+
+/** Removes terminal escape sequences such as colors and hyperlinks. */
 export function stripAnsi(text: string): string {
-	let output = "";
-	let i = 0;
+	return text.replace(ANSI_SEQUENCES, "");
+}
 
-	while (i < text.length) {
-		const char = text[i];
-		if (char === "\u001b") {
-			const next = text[i + 1];
-
-			// CSI sequence (ESC [ ... letter)
-			if (next === "[") {
-				i += 2;
-				while (i < text.length) {
-					const code = text.charCodeAt(i);
-					if ((code >= 65 && code <= 90) || (code >= 97 && code <= 122)) {
-						i += 1;
-						break;
-					}
-					i += 1;
-				}
-				continue;
-			}
-
-			// OSC sequence (ESC ] ... BEL or ESC \)
-			if (next === "]") {
-				i += 2;
-				while (i < text.length) {
-					const current = text[i];
-					const following = text[i + 1];
-					if (current === "\u0007") {
-						i += 1;
-						break;
-					}
-					if (current === "\u001b" && following === "\\") {
-						i += 2;
-						break;
-					}
-					i += 1;
-				}
-				continue;
-			}
-
-			// Unknown escape sequence, skip ESC itself.
-			i += 1;
-			continue;
-		}
-
-		output += char;
-		i += 1;
+/** The first `maxLength` UTF-16 units of `text`, without half of a surrogate pair at the end. */
+export function truncateText(text: string, maxLength: number): string {
+	if (text.length <= maxLength) {
+		return text;
 	}
+	const lastUnit = text.charCodeAt(maxLength - 1);
+	const splitsPair = lastUnit >= 0xd800 && lastUnit <= 0xdbff;
+	return text.slice(0, splitsPair ? maxLength - 1 : maxLength);
+}
 
-	return output;
+/** The value of an environment variable without outer whitespace; `undefined` when empty. */
+export function readTrimmedEnv(name: string): string | undefined {
+	return process.env[name]?.trim() || undefined;
 }
 
 export function sanitizeToolCallId(raw: string): string {
@@ -146,6 +130,57 @@ export function sanitizeToolCallId(raw: string): string {
 		return "tool-call";
 	}
 	return trimmed.replace(/\s+/g, "_");
+}
+
+/** Settles like `work`, but rejects on an abort and when `work` takes too long. */
+export async function waitWithin<T>(
+	work: Promise<T>,
+	timeoutMs: number,
+	signal?: AbortSignal,
+): Promise<T> {
+	let stopWaiting!: () => void;
+	const stopped = new Promise<never>((_resolve, reject) => {
+		const onAbort = () => reject(new Error("Cancelled"));
+		const timer = setTimeout(
+			() => reject(new Error(`No answer within ${timeoutMs / 1000} s`)),
+			timeoutMs,
+		);
+		signal?.addEventListener("abort", onAbort);
+		if (signal?.aborted) {
+			onAbort();
+		}
+		stopWaiting = () => {
+			clearTimeout(timer);
+			signal?.removeEventListener("abort", onAbort);
+		};
+	});
+	try {
+		return await Promise.race([work, stopped]);
+	} finally {
+		stopWaiting();
+	}
+}
+
+/** Runs the work for each key one after the other, also after work that failed. */
+export class KeyedQueue {
+	/** Settles when the last queued work of the key has ended. */
+	private readonly last = new Map<string, Promise<void>>();
+
+	run<T>(key: string, work: () => Promise<T>): Promise<T> {
+		const result = (this.last.get(key) ?? Promise.resolve()).then(work);
+		const settled = result
+			.then(
+				() => {},
+				() => {},
+			)
+			.then(() => {
+				if (this.last.get(key) === settled) {
+					this.last.delete(key);
+				}
+			});
+		this.last.set(key, settled);
+		return result;
+	}
 }
 
 export function errorMessage(error: unknown): string {

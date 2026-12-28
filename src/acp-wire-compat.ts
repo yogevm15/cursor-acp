@@ -1,4 +1,5 @@
 import type { AnyMessage, Stream } from "@agentclientprotocol/sdk/unstable";
+import { LOOSE_SESSION_DEFAULT_KEYS } from "./session-defaults.js";
 import { isObject } from "./utils.js";
 
 /** ACP SDK 1.9 closes the whole connection when one incoming line exceeds this limit. */
@@ -12,36 +13,6 @@ export function getAcpMaxMessageBytes(): number {
 	const parsed = Number(raw);
 	return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : DEFAULT_ACP_MAX_MESSAGE_BYTES;
 }
-
-/** Top-level `LooseSessionDefaults` keys. The SDK strips unknown keys, so they move into `_meta`. */
-const LOOSE_SESSION_DEFAULT_KEYS = [
-	"modeId",
-	"mode_id",
-	"mode",
-	"defaultModeId",
-	"default_mode",
-	"modelId",
-	"model_id",
-	"model",
-	"defaultModelId",
-	"default_model",
-	"thinkingLevel",
-	"thinking_level",
-	"thinking",
-	"defaultThinkingLevel",
-	"default_thinking_level",
-	"defaultThinking",
-	"default_thinking",
-	"fast",
-	"defaultFast",
-	"default_fast",
-	"context",
-	"defaultContext",
-	"default_context",
-	"defaultConfigOptions",
-	"default_config_options",
-	"cursor",
-] as const;
 
 const SESSION_SETUP_METHODS = new Set([
 	"initialize",
@@ -77,11 +48,13 @@ function repairMcpServer(server: unknown): Record<string, unknown> | undefined {
 		return typeof server.serverId === "string" ? server : undefined;
 	}
 
-	if (typeof server.command !== "string") {
+	const { type, ...stdioServer } = server;
+	if ((type != null && type !== "stdio") || typeof server.command !== "string") {
 		return undefined;
 	}
 	return {
-		...server,
+		...stdioServer,
+		...(type === "stdio" ? { type } : {}),
 		args: Array.isArray(server.args)
 			? server.args.filter((arg): arg is string => typeof arg === "string")
 			: [],
@@ -98,6 +71,7 @@ function repairMcpServers(value: unknown): Record<string, unknown>[] {
 		.filter((server): server is Record<string, unknown> => server !== undefined);
 }
 
+/** The SDK strips unknown top-level keys, so the session defaults among them move into `_meta`. */
 function moveLooseDefaultsIntoMeta(params: Record<string, unknown>): Record<string, unknown> {
 	const moved: Record<string, unknown> = {};
 	for (const key of LOOSE_SESSION_DEFAULT_KEYS) {

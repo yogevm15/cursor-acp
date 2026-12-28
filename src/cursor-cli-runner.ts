@@ -1,5 +1,6 @@
 import { ChildProcessByStdio, spawn } from "node:child_process";
 import { Readable } from "node:stream";
+import { terminateChild } from "./child-process.js";
 import { getDefaultCursorAgentCommand } from "./cursor-agent-command.js";
 import type {
 	CursorPromptRun,
@@ -9,7 +10,8 @@ import type {
 	RunPromptResult,
 } from "./cursor-runner.js";
 import { normalizeModelId } from "./model-id.js";
-import { CursorModelDescriptor, parseModelListOutput } from "./slash-commands.js";
+import { parseModelListOutput } from "./slash-commands.js";
+import type { CursorModelDescriptor } from "./model-types.js";
 import { Logger, stripAnsi } from "./utils.js";
 
 type Environment = Record<string, string | undefined>;
@@ -37,7 +39,7 @@ async function runCommand(
 		const timeout = options?.timeoutMs
 			? setTimeout(() => {
 					timedOut = true;
-					child.kill("SIGTERM");
+					terminateChild(child);
 				}, options.timeoutMs)
 			: undefined;
 		timeout?.unref();
@@ -45,11 +47,13 @@ async function runCommand(
 		let stdout = "";
 		let stderr = "";
 
-		child.stdout.on("data", (chunk: Buffer) => {
-			stdout += chunk.toString("utf8");
+		child.stdout.setEncoding("utf8");
+		child.stdout.on("data", (chunk: string) => {
+			stdout += chunk;
 		});
-		child.stderr.on("data", (chunk: Buffer) => {
-			stderr += chunk.toString("utf8");
+		child.stderr.setEncoding("utf8");
+		child.stderr.on("data", (chunk: string) => {
+			stderr += chunk;
 		});
 
 		child.on("error", (error) => {
@@ -71,6 +75,9 @@ async function runCommand(
 	});
 }
 
+/** Time for the process to exit by itself after its result event. */
+const RESULT_EVENT_GRACE_MS = 500;
+
 export class CursorCliRunner implements CursorRunner {
 	constructor(
 		private readonly command: string = getDefaultCursorAgentCommand(),
@@ -90,18 +97,16 @@ export class CursorCliRunner implements CursorRunner {
 
 	async createChat(): Promise<string> {
 		const result = await runCommand(this.command, ["create-chat"]);
-		const output = stripAnsi(`${result.stdout}\n${result.stderr}`);
 		if (result.code !== 0) {
-			throw new Error(`Failed to create chat: ${output.trim()}`);
+			const output = stripAnsi(`${result.stdout}\n${result.stderr}`).trim();
+			throw new Error(`Failed to create chat: ${output}`);
 		}
 
-		const lines = output
-			.split(/\r?\n/)
-			.map((line) => line.trim())
-			.filter(Boolean);
-		const id = lines[lines.length - 1];
+		const id = stripAnsi(result.stdout).trim().split(/\r?\n/).at(-1)?.trim();
 		if (!id) {
-			throw new Error("Cursor create-chat returned empty session id");
+			throw new Error(
+				`Cursor create-chat returned empty session id. ${stripAnsi(result.stderr)}`.trim(),
+			);
 		}
 		return id;
 	}
@@ -132,11 +137,15 @@ export class CursorCliRunner implements CursorRunner {
 			args.push("--stream-partial-output");
 		}
 
-		args.push(options.prompt);
+		this.logger.log(
+			"[cursor-acp] spawning:",
+			this.command,
+			args.join(" "),
+			`<prompt: ${options.prompt.length} chars>`,
+		);
 
-		this.logger.log("[cursor-acp] spawning:", this.command, args.join(" "));
-
-		const child = spawn(this.command, args, {
+		// A prompt can start with a dash, which must not be read as an option.
+		const child = spawn(this.command, [...args, "--", options.prompt], {
 			env: options.env ?? process.env,
 			stdio: ["ignore", "pipe", "pipe"],
 		});
@@ -145,9 +154,7 @@ export class CursorCliRunner implements CursorRunner {
 
 		return {
 			completed,
-			cancel: () => {
-				child.kill("SIGTERM");
-			},
+			cancel: () => terminateChild(child),
 		};
 	}
 
@@ -161,14 +168,12 @@ export class CursorCliRunner implements CursorRunner {
 		let resultEvent: CursorStreamEvent | undefined;
 		let settled = false;
 		let processing: Promise<void> = Promise.resolve();
-		const RESULT_EVENT_GRACE_MS = 500;
 		let resultEventTimer: NodeJS.Timeout | null = null;
 		const pendingToolCalls = new Set<string>();
 		let anonymousPendingToolCalls = 0;
 
-		let resolveDone: ((result: RunPromptResult) => void) | null = null;
-		let rejectDone: ((err: Error) => void) | null = null;
-
+		let resolveDone!: (result: RunPromptResult) => void;
+		let rejectDone!: (error: Error) => void;
 		const donePromise = new Promise<RunPromptResult>((resolve, reject) => {
 			resolveDone = resolve;
 			rejectDone = reject;
@@ -238,21 +243,13 @@ export class CursorCliRunner implements CursorRunner {
 								stderr,
 								exitCode: child.exitCode ?? 0,
 							});
-							if (!child.killed) {
-								child.kill("SIGTERM");
-							}
-							const killTimer = setTimeout(() => {
-								if (!child.killed) {
-									child.kill("SIGKILL");
-								}
-							}, 1000);
-							killTimer.unref?.();
+							terminateChild(child);
 						})
 						.catch((error) => {
 							fail(error as Error);
 						});
 				}, RESULT_EVENT_GRACE_MS);
-				resultEventTimer.unref?.();
+				resultEventTimer.unref();
 			}
 		};
 
@@ -260,9 +257,7 @@ export class CursorCliRunner implements CursorRunner {
 			if (!settled) {
 				settled = true;
 				clearResultTimer();
-				if (rejectDone) {
-					rejectDone(error);
-				}
+				rejectDone(error);
 			}
 		};
 
@@ -270,9 +265,7 @@ export class CursorCliRunner implements CursorRunner {
 			if (!settled) {
 				settled = true;
 				clearResultTimer();
-				if (resolveDone) {
-					resolveDone(result);
-				}
+				resolveDone(result);
 			}
 		};
 
@@ -287,8 +280,9 @@ export class CursorCliRunner implements CursorRunner {
 				});
 		};
 
-		child.stdout.on("data", (chunk: Buffer) => {
-			stdoutBuffer += chunk.toString("utf8");
+		child.stdout.setEncoding("utf8");
+		child.stdout.on("data", (chunk: string) => {
+			stdoutBuffer += chunk;
 
 			const lines = stdoutBuffer.split(/\r?\n/);
 			stdoutBuffer = lines.pop() ?? "";
@@ -298,8 +292,9 @@ export class CursorCliRunner implements CursorRunner {
 			}
 		});
 
-		child.stderr.on("data", (chunk: Buffer) => {
-			stderr += chunk.toString("utf8");
+		child.stderr.setEncoding("utf8");
+		child.stderr.on("data", (chunk: string) => {
+			stderr += chunk;
 		});
 
 		child.on("error", (error) => {

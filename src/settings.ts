@@ -1,3 +1,5 @@
+import { readTrimmedEnv } from "./utils.js";
+
 export const ADAPTER_NAME = "cursor-acp";
 
 export const ADVERTISED_MODE_IDS = ["auto-review", "yolo", "ask", "plan"] as const;
@@ -12,53 +14,27 @@ export const LEGACY_MODE_ALIASES = {
 type AdvertisedModeId = (typeof ADVERTISED_MODE_IDS)[number];
 export type SessionModeId = "default" | AdvertisedModeId;
 
-export type AgentSessionModeId = Extract<SessionModeId, "default" | "auto-review" | "yolo">;
-
-export function isAgentSessionMode(modeId: SessionModeId): modeId is AgentSessionModeId {
-	return modeId === "default" || modeId === "auto-review" || modeId === "yolo";
-}
-
 export const DEFAULT_MODE_ID: SessionModeId = "auto-review";
 
 export function getEnvDefaultMode(): SessionModeId | undefined {
-	const raw = process.env.CURSOR_ACP_DEFAULT_MODE;
-	if (!raw) {
-		return undefined;
-	}
-	const normalized = normalizeModeId(raw.trim());
-	return normalized ?? undefined;
+	return normalizeModeId(readTrimmedEnv("CURSOR_ACP_DEFAULT_MODE") ?? "") ?? undefined;
 }
 
 export function getEnvDefaultModel(): string | undefined {
-	const raw = process.env.CURSOR_ACP_DEFAULT_MODEL;
-	if (!raw) {
-		return undefined;
-	}
-	const trimmed = raw.trim();
-	return trimmed.length > 0 ? trimmed : undefined;
+	return readTrimmedEnv("CURSOR_ACP_DEFAULT_MODEL");
 }
 
 export function getEnvDefaultThinking(): string | undefined {
-	const raw = process.env.CURSOR_ACP_DEFAULT_THINKING;
-	if (!raw) {
-		return undefined;
-	}
-	const trimmed = raw.trim();
-	return trimmed.length > 0 ? trimmed : undefined;
+	return readTrimmedEnv("CURSOR_ACP_DEFAULT_THINKING");
 }
 
 export function getEnvDefaultContext(): string | undefined {
-	const raw = process.env.CURSOR_ACP_DEFAULT_CONTEXT;
-	if (!raw) {
-		return undefined;
-	}
-	const trimmed = raw.trim();
-	return trimmed.length > 0 ? trimmed : undefined;
+	return readTrimmedEnv("CURSOR_ACP_DEFAULT_CONTEXT");
 }
 
 /** A prompt sent during a running turn steers that turn unless `CURSOR_ACP_STEERING` is off. */
 export function isSteeringEnabled(): boolean {
-	const raw = process.env.CURSOR_ACP_STEERING?.trim().toLowerCase();
+	const raw = readTrimmedEnv("CURSOR_ACP_STEERING")?.toLowerCase();
 	return raw !== "0" && raw !== "false" && raw !== "off";
 }
 
@@ -67,7 +43,7 @@ export function normalizeModeId(value: string): SessionModeId | null {
 		return value as AdvertisedModeId;
 	}
 
-	if (value in LEGACY_MODE_ALIASES) {
+	if (Object.hasOwn(LEGACY_MODE_ALIASES, value)) {
 		return LEGACY_MODE_ALIASES[value as keyof typeof LEGACY_MODE_ALIASES];
 	}
 
@@ -98,7 +74,7 @@ export function availableModes(currentModeId: SessionModeId) {
 				id: "auto-review",
 				name: "Auto-review",
 				description:
-					"Cursor Smart Auto Review runs approved tool calls and fails closed on the rest",
+					"Cursor Smart Auto Review runs the tool calls that it approves and asks you about the rest",
 			},
 			{
 				id: "yolo",

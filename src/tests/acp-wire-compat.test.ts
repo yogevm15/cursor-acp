@@ -28,12 +28,17 @@ describe("normalizeIncomingAgentRequestParams", () => {
 				{ type: "http", name: "web", url: "https://example.com" },
 				{ type: "http", name: "no-url" },
 				{ type: "acp", name: "acp", serverId: "id" },
+				{ type: "ws", name: "unknown", command: "x", args: [], env: [] },
+				{ type: null, name: "untyped", command: "x", args: [], env: [] },
+				{ type: "stdio", name: "typed", command: "x" },
 			],
 		});
 		expect(params.mcpServers).toEqual([
 			{ name: "stdio", command: "node", args: ["a"], env: [] },
 			{ type: "http", name: "web", url: "https://example.com", headers: [] },
 			{ type: "acp", name: "acp", serverId: "id" },
+			{ name: "untyped", command: "x", args: [], env: [] },
+			{ type: "stdio", name: "typed", command: "x", args: [], env: [] },
 		]);
 	});
 
