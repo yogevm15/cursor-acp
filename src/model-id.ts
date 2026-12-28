@@ -108,11 +108,11 @@ export function modelParametersFromId(
 	if (isDefaultModelAlias(modelId)) {
 		return {};
 	}
-	const parsed = parseLegacyModelId(modelId);
-	return {
-		...findSdkModelForCliId(parsed?.baseModelId ?? modelId, models)?.parameters,
-		...parsed?.parameters,
-	};
+	return (
+		findSdkModelForCliId(modelId, models)?.parameters ??
+		parseLegacyModelId(modelId)?.parameters ??
+		{}
+	);
 }
 
 function isDefaultModelAlias(modelId: string): boolean {
@@ -314,19 +314,22 @@ function hasSdkMetadata(model: CursorModelDescriptor): boolean {
 }
 
 /**
- * The SDK model and the parameter values that a CLI id such as `gpt-5.6-xhigh-fast` stands for.
+ * The SDK model and the parameter values that a CLI id such as `gpt-5.6-xhigh-fast` stands for,
+ * with the values in its brackets.
  * `undefined` when the id is listed itself or when no SDK model with parameters matches it.
  */
-function findSdkModelForCliId(
+export function findSdkModelForCliId(
 	modelId: string,
 	models: CursorModelDescriptor[],
 ): { modelId: string; parameters: NamedParameters } | undefined {
-	if (findModelInCatalog(models, modelId)) {
+	const parsed = parseLegacyModelId(modelId);
+	const cliId = parsed?.baseModelId ?? modelId.trim();
+	if (findModelInCatalog(models, cliId)) {
 		return undefined;
 	}
-	const { groupId, level, thinking, fast } = parseCliVariant(modelId.trim());
+	const { groupId, level, thinking, fast } = parseCliVariant(cliId);
 	// A level at the end can be a part of the listed name, as in `gpt-5.1-codex-max`.
-	const withoutFast = findModelInCatalog(models, stripFastSuffix(modelId.trim()));
+	const withoutFast = findModelInCatalog(models, stripFastSuffix(cliId));
 	const model = withoutFast ?? findModelInCatalog(models, groupId);
 	if (!model || !hasSdkMetadata(model) || parameterMetadataScore(model) === 0) {
 		return undefined;
@@ -342,6 +345,7 @@ function findSdkModelForCliId(
 				? undefined
 				: offered(THINKING_PARAM_ID, [...levels, thinking ? "true" : undefined]),
 			fastValue: fast ? offered(FAST_PARAM_ID, ["true"]) : undefined,
+			...parsed?.parameters,
 		},
 	};
 }

@@ -120,6 +120,26 @@ describe("opening a saved session with another cwd", () => {
 		});
 	});
 
+	it("does not use the earlier agent when the runner creates chats with a real ID", async () => {
+		await seedSession();
+		let chats = 0;
+		const { agent, legacyPromptCalls } = await startAdapter({
+			createChat: async () => `chat-${++chats}`,
+		});
+		const saved = { sessionId: "saved", cwd: "/tmp/project-b" };
+		await agent.loadSession(saved);
+		await agent.loadSession(saved);
+		await agent.prompt({ sessionId: "saved", prompt: [{ type: "text", text: "two" }] });
+
+		expect(legacyPromptCalls[0]).toMatchObject({
+			promptText: expect.stringContaining("reply to one"),
+			backendSessionId: "chat-2",
+		});
+		expect(await readSessionMeta(sessionFilePath(saved.cwd, "saved"))).toMatchObject({
+			backendSessionId: "chat-2",
+		});
+	});
+
 	it("treats a trailing slash as the same directory and leaves the file unchanged", async () => {
 		await seedSession();
 		const filePath = sessionFilePath("/tmp/project-a", "saved");
@@ -174,6 +194,20 @@ it("runs overlapping requests to open one session one after the other", async ()
 	expect(results.map(({ status }) => status)).toEqual(["fulfilled", "fulfilled"]);
 	expect(forkChat).toHaveBeenCalledOnce();
 	expect(getSessionState(agent, "saved").backendSessionId).toBe("agent-copy");
+});
+
+it("opens a session again after a request whose model list never came", async () => {
+	await seedSession();
+	const listModels = vi.fn(async () => [{ modelId: "gpt-5.6", name: "GPT-5.6" }]);
+	listModels.mockReturnValueOnce(new Promise(() => {}));
+	const { agent } = await startAdapter({ listModels });
+	const load = async () => await agent.loadSession({ sessionId: "saved", cwd: "/tmp/project-a" });
+
+	await withoutLongWaits(async () => {
+		const [first, second] = await Promise.all([load(), load()]);
+		expect(first.models?.availableModels).toHaveLength(1);
+		expect(second.models?.availableModels).toHaveLength(2);
+	});
 });
 
 describe("the earlier history after a first run that did not use it", () => {
@@ -308,14 +342,16 @@ describe("opening a session without a usable saved state", () => {
 
 	it("sends the history of a session whose only Cursor agent is still pending", async () => {
 		await seedSession("/tmp/project-a", "pending-1");
-		const { agent, legacyPromptCalls } = await startAdapter();
+		const { agent, legacyPromptCalls } = await startAdapter({
+			createChat: async () => "pending-2",
+		});
 
 		await agent.resumeSession({ sessionId: "saved", cwd: "/tmp/project-a" });
 		await agent.prompt({ sessionId: "saved", prompt: [{ type: "text", text: "next" }] });
 
 		expect(legacyPromptCalls[0]).toMatchObject({
 			promptText: expect.stringContaining("reply to one"),
-			backendSessionId: "pending-1",
+			backendSessionId: "pending-2",
 		});
 	});
 });

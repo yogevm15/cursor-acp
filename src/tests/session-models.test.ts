@@ -1,6 +1,7 @@
 import type { SessionConfigOption, SessionNotification } from "@agentclientprotocol/sdk/unstable";
 import { describe, expect, it, vi } from "vitest";
 import type { CursorModelDescriptor } from "../model-types.js";
+import { recordSessionMeta } from "../session-storage.js";
 import {
 	createAgentTestHarness,
 	historyLines,
@@ -278,6 +279,17 @@ describe("bracket values in the default model", () => {
 		expect(session).toMatchObject({ model: "gpt-5.6", thinking: "high", fast: "false" });
 	});
 
+	it("win over the general defaults as a CLI id", async () => {
+		const { session, options } = await open({
+			default_model: "gpt-5.6-high-fast",
+			default_thinking: "low",
+			default_fast: false,
+		});
+		const expected = { model: "gpt-5.6", thinking: "high", fast: "true" };
+		expect(session).toMatchObject(expected);
+		expect(options).toMatchObject(expected);
+	});
+
 	it("are read when only the fast value is given", async () => {
 		const { session } = await open({}, { default_model: "gpt-5.6[fast=true]" });
 		expect(session).toMatchObject({ model: "gpt-5.6", fast: "true" });
@@ -295,6 +307,27 @@ describe("bracket values in the default model", () => {
 		const { session } = await open({ default_model: "gpt-5.6[reasoning=extreme]" });
 		expect(session).toMatchObject({ model: "gpt-5.6", thinking: "low" });
 	});
+});
+
+it("reads a CLI id that an earlier version saved with the values of the model", async () => {
+	await recordSessionMeta("/tmp/project", "saved", {
+		modelId: "gpt-5.6-high-fast",
+		thinkingLevel: "low",
+		fastValue: "false",
+	});
+	const { agent } = createAgentTestHarness({ models: SDK_MODELS });
+	await agent.initialize(initRequest());
+	const saved = { sessionId: "saved", cwd: "/tmp/project" };
+	const loaded = await agent.loadSession(saved);
+	expect(currentValues(loaded.configOptions)).toMatchObject({
+		model: "gpt-5.6",
+		thinking: "high",
+		fast: "true",
+	});
+
+	await agent.setSessionConfigOption({ sessionId: "saved", configId: "fast", value: "false" });
+	const again = await agent.loadSession(saved);
+	expect(currentValues(again.configOptions)).toMatchObject({ thinking: "high", fast: "false" });
 });
 
 describe("a session that was created without a model list", () => {

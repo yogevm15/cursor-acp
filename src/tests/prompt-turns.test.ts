@@ -512,6 +512,54 @@ describe("the order of messages sent during a turn", () => {
 		]);
 		expect(log).toHaveLength(2);
 	});
+
+	describe("while the client has not taken the notice of a queued message", () => {
+		/** M1 is cancelled but not ended, and M2 is queued. */
+		async function startWithSlowNotice() {
+			const session = await startBlockedRuns();
+			const { agent, client, sessionId, prompt, log } = session;
+			const noticeTaken = deferred();
+			const first = prompt("M1");
+			await vi.waitFor(() => expect(log).toHaveLength(1));
+			await agent.cancel({ sessionId });
+			client.sessionUpdate = async ({ update }) => {
+				if (update.sessionUpdate === "notice") {
+					await noticeTaken.promise;
+				}
+			};
+			return { ...session, noticeTaken, first, second: prompt("M2") };
+		}
+
+		it.each(["cancel", "closeSession", "deleteSession"] as const)(
+			"does not run the message after %s",
+			async (request) => {
+				const { agent, sessionId, log, release, noticeTaken, first, second } =
+					await startWithSlowNotice();
+				const requested = agent[request]({ sessionId });
+				await release(0);
+				await Promise.all([first, requested]);
+				noticeTaken.resolve();
+
+				await expect(second).resolves.toEqual({ stopReason: "cancelled" });
+				expect(log).toEqual(["run: M1"]);
+			},
+		);
+
+		it("adds the message to a turn that has started meanwhile", async () => {
+			const { prompt, log, release, noticeTaken, first, second } =
+				await startWithSlowNotice();
+			await release(0);
+			await first;
+			const third = prompt("M3");
+			await vi.waitFor(() => expect(log).toHaveLength(2));
+			noticeTaken.resolve();
+			await vi.waitFor(() => expect(log).toHaveLength(3));
+			await release(1);
+
+			await Promise.all([second, third]);
+			expect(log).toEqual(["run: M1", "run: M3", "steer: M2"]);
+		});
+	});
 });
 
 describe("events of a run", () => {

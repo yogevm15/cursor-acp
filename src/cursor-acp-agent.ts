@@ -146,7 +146,7 @@ const DEFAULT_PROMPT_RETRY_DELAYS_MS = Array.from({ length: 30 }, () => 1_000);
 const DEFAULT_COST_REFRESH_DELAYS_MS = [0, 10_000, 30_000];
 /** How long a successful login check is kept, so a prompt does not wait for it each time. */
 const LOGIN_CHECK_TTL_MS = 5 * 60_000;
-/** How long a turn waits for the model list before it goes on with the known models. */
+/** How long a request waits for the model list before it goes on with the known models. */
 const MODEL_LIST_TIMEOUT_MS = 5_000;
 
 function appendDebugLog(label: string, value: unknown): void {
@@ -197,6 +197,7 @@ type SessionRequest = Pick<
 /** What a new session state takes over from the request, a saved session, or a fork source. */
 interface InitialSessionState {
 	settings?: SessionSettings;
+	requestedSettings?: SessionSettings;
 	backendSessionId?: string;
 	/** Backend chats that the session used before. */
 	costChatIds?: string[];
@@ -346,10 +347,11 @@ export class CursorAcpAgent {
 	async newSession(params: NewSessionRequest): Promise<ExtendedNewSessionResponse> {
 		validateInitialConfigOptions(params.configOptions);
 		const sessionId = randomUUID();
+		const requestedSettings = extractSessionDefaults(params);
 		const { session, response } = await this.createSession(
 			sessionId,
 			{ ...params, cwd: path.resolve(params.cwd) },
-			{ settings: extractSessionDefaults(params) },
+			{ settings: requestedSettings, requestedSettings },
 		);
 		return await this.notifier.deferUntilResponse(session, async () => ({
 			sessionId,
@@ -554,13 +556,16 @@ export class CursorAcpAgent {
 		}
 
 		const sourceCwd = meta.cwd ?? cwd;
+		const savedAgentId = isPendingAgentId(meta.backendSessionId)
+			? undefined
+			: meta.backendSessionId;
 		const backendSessionId =
 			sourceCwd === cwd
-				? meta.backendSessionId
+				? savedAgentId
 				: await this.forkBackendSession({
 						sessionId,
 						sourceCwd,
-						backendSessionId: meta.backendSessionId,
+						backendSessionId: savedAgentId,
 						cwd,
 					});
 		return {
@@ -570,10 +575,9 @@ export class CursorAcpAgent {
 			backendSessionId,
 			costChatIds: meta.backendSessionIds,
 			// Without a saved agent, the next prompt carries the visible history.
-			historyPromptPrefix:
-				!backendSessionId || isPendingAgentId(backendSessionId)
-					? await buildHistoryPromptPrefix(filePath, sessionId)
-					: undefined,
+			historyPromptPrefix: backendSessionId
+				? undefined
+				: await buildHistoryPromptPrefix(filePath, sessionId),
 			title: meta.title,
 		};
 	}
@@ -848,18 +852,18 @@ export class CursorAcpAgent {
 			"Message queued",
 			"The message runs after the current turn ends.",
 		);
-		while (session.activeTurn) {
-			await session.activeTurn.done.catch(() => undefined);
-			if (session.cancelGeneration !== generation || !this.isOpen(session)) {
-				return { stopReason: "cancelled" };
-			}
+		while (session.cancelGeneration === generation && this.isOpen(session)) {
 			// An earlier queued message can have started the next turn already.
 			const nextTurn = steerRunningTurn(session, message, this.logger);
 			if (nextTurn) {
 				return { stopReason: (await nextTurn.done).stopReason };
 			}
+			if (!session.activeTurn) {
+				return await this.runTurn(session, message);
+			}
+			await session.activeTurn.done.catch(() => undefined);
 		}
-		return await this.runTurn(session, message);
+		return { stopReason: "cancelled" };
 	}
 
 	/**
@@ -1228,6 +1232,7 @@ export class CursorAcpAgent {
 				},
 				withDefaultSettings(initial.settings ?? {}, this.defaults),
 			),
+			requestedSettings: initial.requestedSettings,
 			mcpServers,
 			backendSessionId,
 			historyPromptPrefix: initial.historyPromptPrefix,
@@ -1327,7 +1332,8 @@ export class CursorAcpAgent {
 	private async loadSessionModels(session: SessionState): Promise<void> {
 		let listed: CursorModelDescriptor[] = [];
 		try {
-			listed = await this.runner.listModels();
+			// Later requests to open the same session wait for this one.
+			listed = await waitWithin(this.runner.listModels(), MODEL_LIST_TIMEOUT_MS);
 		} catch (error) {
 			this.logger.error("[cursor-acp] Unable to list models", error);
 			await this.notifier.sendNotice(

@@ -5,7 +5,7 @@ import type {
 } from "@agentclientprotocol/sdk/unstable";
 import type { AssistantReply } from "./assistant-reply.js";
 import type { ChatCost, CursorPromptRun, RunPromptOptions } from "./cursor-runner.js";
-import { isPendingAgentId } from "./cursor-sdk-runner.js";
+import { PENDING_AGENT_PREFIX } from "./cursor-sdk-runner.js";
 import { withCliModelParameters } from "./model-id.js";
 import type { CursorModelDescriptor } from "./model-types.js";
 import type { SessionSettings } from "./session-defaults.js";
@@ -73,6 +73,8 @@ export interface SessionState {
 	configuredFastValue?: string;
 	contextValue?: string;
 	configuredContextValue?: string;
+	/** What `session/new` asked for. It wins over the values that a CLI model ID stands for. */
+	requestedSettings?: SessionSettings;
 	/** Estimated tokens in the context window after the last completed turn. */
 	contextTokensUsed?: number;
 	activeRun?: Pick<CursorPromptRun, "cancel" | "steer">;
@@ -150,14 +152,14 @@ export function isBusy(session: SessionState): boolean {
 }
 
 /**
- * The ID of the Cursor agent to save or copy. An agent that has not received the earlier
- * history is left out, so that this history is sent again after a restart and in a fork.
+ * Saved in place of an agent that has not received the earlier history, so that this history
+ * is sent again after a restart. It also replaces the ID of an earlier agent in the file.
  */
+const AGENT_WITHOUT_HISTORY_ID = `${PENDING_AGENT_PREFIX}history`;
+
+/** The ID of the Cursor agent to copy, unless the agent has not received the earlier history. */
 export function reusableAgentId(session: SessionState): string | undefined {
-	const { backendSessionId, historyPromptPrefix } = session;
-	return historyPromptPrefix && !isPendingAgentId(backendSessionId)
-		? undefined
-		: backendSessionId;
+	return session.historyPromptPrefix ? undefined : session.backendSessionId;
 }
 
 export async function persistSessionMeta(session: SessionState): Promise<void> {
@@ -165,7 +167,9 @@ export async function persistSessionMeta(session: SessionState): Promise<void> {
 		return;
 	}
 	await recordSessionMeta(session.cwd, session.sessionId, {
-		backendSessionId: reusableAgentId(session),
+		backendSessionId: session.historyPromptPrefix
+			? AGENT_WITHOUT_HISTORY_ID
+			: session.backendSessionId,
 		...sessionSettings(session),
 		...(session.title !== undefined ? { title: session.title } : {}),
 	});

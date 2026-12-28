@@ -7,6 +7,7 @@ import {
 import type { LegacySessionModels } from "./legacy-session-models.js";
 import {
 	applyModelParameter,
+	findSdkModelForCliId,
 	getModelParameter,
 	hasParameterValue,
 	inferModelParameterValue,
@@ -163,10 +164,14 @@ function modelHoverDescription(model: CursorModelDescriptor): string {
 export function updateSessionModels(session: SessionState, listed: CursorModelDescriptor[]): void {
 	const modelCatalog = withCliModelParameters(mergeModelCatalogs(listed, session.modelCatalog));
 	session.modelCatalog = modelCatalog;
-	const named = modelParametersFromId(session.configuredModelId ?? "", modelCatalog);
-	for (const id of MODEL_PARAMETER_IDS) {
-		const { value, configured } = MODEL_CONTROLS[id];
-		session[configured] ??= named[value];
+	const named = findSdkModelForCliId(session.configuredModelId ?? "", modelCatalog)?.parameters;
+	if (named) {
+		// The other values are defaults, or were saved before the ID could be read.
+		for (const id of MODEL_PARAMETER_IDS) {
+			const { value, configured } = MODEL_CONTROLS[id];
+			session[configured] =
+				session.requestedSettings?.[value] ?? named[value] ?? session[configured];
+		}
 	}
 	const configuredModelId = resolveModelId(session.configuredModelId, modelCatalog);
 	if (configuredModelId) {
@@ -229,6 +234,7 @@ export async function selectModel(session: SessionState, requestedId: unknown): 
 	const modelId = resolveModelId(requestedId, modelCatalog);
 	session.modelId = modelId;
 	session.configuredModelId = modelId;
+	session.requestedSettings = undefined;
 	const named = modelParametersFromId(requestedId, modelCatalog);
 	for (const id of MODEL_PARAMETER_IDS) {
 		const { value, configured } = MODEL_CONTROLS[id];

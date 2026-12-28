@@ -37,7 +37,7 @@ import { buildSdkModelSelection, ensureAutoModel } from "./model-id.js";
 import type { CursorModelDescriptor } from "./model-types.js";
 import { errorMessage, type Logger } from "./utils.js";
 
-const PENDING_AGENT_PREFIX = "pending-";
+export const PENDING_AGENT_PREFIX = "pending-";
 const CANCELLATION_DRAIN_TIMEOUT_MS = 15_000;
 const MODEL_LIST_TTL_MS = 30_000;
 /** The SDK checks models against this JSON instead of the list that it keeps in memory. */
