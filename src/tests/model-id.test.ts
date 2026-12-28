@@ -1,20 +1,23 @@
 import { describe, expect, it } from "vitest";
 import {
-	applyFastValue,
-	applyThinkingValue,
+	applyModelParameter,
 	buildSdkModelSelection,
 	contextWindowTokens,
-	getFastParameterForModel,
-	getThinkingParameter,
-	inferFastValueFromModelId,
+	findParameterModelInCatalog,
+	getModelParameter,
+	isKnownModelId,
 	mergeModelCatalogs,
+	modelParameterOptionName,
+	modelParametersFromId,
 	modelRequiresMaxMode,
 	normalizeModelId,
 	parameterValueRequiresMaxMode,
 	resolveModelId,
+	resolveModelParameterValue,
 	withCliModelParameters,
 	withMaxModeLabel,
 } from "../model-id.js";
+import type { CursorModelDescriptor } from "../model-types.js";
 
 describe("model id normalization", () => {
 	it("keeps current model ids unchanged", () => {
@@ -79,8 +82,12 @@ describe("model id normalization", () => {
 			{ modelId: "gpt-5.5-high-fast", name: "GPT-5.5 High Fast" },
 		]);
 
-		expect(applyFastValue(models, "gpt-5.5-medium", "true")).toBe("gpt-5.5-medium-fast");
-		expect(applyThinkingValue(models, "gpt-5.5-medium-fast", "high")).toBe("gpt-5.5-high-fast");
+		expect(applyModelParameter("fast", models, "gpt-5.5-medium", "true")).toBe(
+			"gpt-5.5-medium-fast",
+		);
+		expect(applyModelParameter("thinking", models, "gpt-5.5-medium-fast", "high")).toBe(
+			"gpt-5.5-high-fast",
+		);
 	});
 
 	it("supports legacy bracket syntax with thinking and fast values", () => {
@@ -97,10 +104,10 @@ describe("model id normalization", () => {
 	it("infers fast config when only the base model variant is listed", () => {
 		const catalog = withCliModelParameters([{ modelId: "composer-2.5", name: "Composer 2.5" }]);
 
-		expect(getFastParameterForModel(catalog, "composer-2.5-fast")).toMatchObject({
+		expect(getModelParameter("fast", catalog, "composer-2.5-fast")).toMatchObject({
 			id: "fast",
 		});
-		expect(inferFastValueFromModelId(catalog, "composer-2.5-fast")).toBe("true");
+		expect(resolveModelParameterValue("fast", catalog, "composer-2.5-fast")).toBe("true");
 	});
 
 	it("merges sibling variants from an earlier model listing", () => {
@@ -113,7 +120,7 @@ describe("model id normalization", () => {
 		);
 
 		expect(
-			getFastParameterForModel(withCliModelParameters(merged), "composer-2.5-fast"),
+			getModelParameter("fast", withCliModelParameters(merged), "composer-2.5-fast"),
 		).toMatchObject({ id: "fast" });
 	});
 
@@ -236,29 +243,25 @@ describe("thinking parameter selection", () => {
 	};
 
 	it("prefers a multi-level effort parameter over an on/off thinking parameter", () => {
-		expect(getThinkingParameter(claude)?.id).toBe("effort");
+		expect(getModelParameter("thinking", [claude], claude.modelId)?.id).toBe("effort");
 	});
 
 	it("recognizes reasoning_effort", () => {
-		expect(
-			getThinkingParameter({
-				modelId: "grok",
-				name: "Grok",
-				parameters: [
-					{ id: "reasoning_effort", values: [{ value: "low" }, { value: "high" }] },
-				],
-			})?.id,
-		).toBe("reasoning_effort");
+		const grok = {
+			modelId: "grok",
+			name: "Grok",
+			parameters: [{ id: "reasoning_effort", values: [{ value: "low" }, { value: "high" }] }],
+		};
+		expect(getModelParameter("thinking", [grok], "grok")?.id).toBe("reasoning_effort");
 	});
 
 	it("keeps an on/off thinking parameter when it is the only one", () => {
-		expect(
-			getThinkingParameter({
-				modelId: "claude-haiku-4-5",
-				name: "Haiku",
-				parameters: [{ id: "thinking", values: [{ value: "false" }, { value: "true" }] }],
-			})?.id,
-		).toBe("thinking");
+		const haiku = {
+			modelId: "claude-haiku-4-5",
+			name: "Haiku",
+			parameters: [{ id: "thinking", values: [{ value: "false" }, { value: "true" }] }],
+		};
+		expect(getModelParameter("thinking", [haiku], "claude-haiku-4-5")?.id).toBe("thinking");
 	});
 
 	it("sends the default thinking switch value with the selected effort", () => {
@@ -273,6 +276,184 @@ describe("thinking parameter selection", () => {
 			id: "thinking",
 			value: "true",
 		});
+	});
+});
+
+describe("CLI variants with a thinking switch and levels", () => {
+	const catalog = withCliModelParameters(
+		["opus-high", "opus-high-thinking", "opus-max", "opus-max-thinking"].map((modelId) => ({
+			modelId,
+			name: modelId,
+		})),
+	);
+
+	it("keeps the level when thinking is switched on", () => {
+		expect(applyModelParameter("thinking", catalog, "opus-max", "true")).toBe(
+			"opus-max-thinking",
+		);
+	});
+
+	it("changes the level of models that always think", () => {
+		const thinkingOnly = withCliModelParameters([
+			{ modelId: "opus-high-thinking", name: "High" },
+			{ modelId: "opus-high-thinking-fast", name: "High Fast" },
+			{ modelId: "opus-max-thinking", name: "Max" },
+		]);
+		expect(applyModelParameter("thinking", thinkingOnly, "opus-high-thinking", "max")).toBe(
+			"opus-max-thinking",
+		);
+		expect(
+			applyModelParameter("thinking", thinkingOnly, "opus-high-thinking-fast", "max"),
+		).toBe("opus-max-thinking");
+	});
+});
+
+describe("SDK catalogs with similar model ids", () => {
+	const reasoning = { id: "reasoning", values: [{ value: "low" }, { value: "high" }] };
+	const fast = { id: "fast", values: [{ value: "false" }, { value: "true" }] };
+	const listed: CursorModelDescriptor[] = [
+		{
+			modelId: "gpt-5.1-codex",
+			name: "Codex",
+			aliases: ["codex"],
+			parameters: [reasoning],
+			variants: [
+				{ params: [{ id: "reasoning", value: "low" }] },
+				{ params: [{ id: "reasoning", value: "high" }], isDefault: true },
+			],
+		},
+		{ modelId: "gpt-5.1-codex-max", name: "Codex Max", parameters: [reasoning, fast] },
+		{ modelId: "grok-4", name: "Grok 4" },
+		{ modelId: "grok-4-fast", name: "Grok 4 Fast" },
+	];
+	const catalog = withCliModelParameters(listed);
+
+	it("keeps the selected model and its own parameters", () => {
+		expect(buildSdkModelSelection("gpt-5.1-codex", catalog, "high", "true")).toEqual({
+			id: "gpt-5.1-codex",
+			params: [{ id: "reasoning", value: "high" }],
+		});
+		expect(getModelParameter("thinking", catalog, "gpt-5.1-codex")).toBe(reasoning);
+		expect(getModelParameter("fast", catalog, "gpt-5.1-codex")).toBeUndefined();
+		expect(applyModelParameter("thinking", catalog, "gpt-5.1-codex", "high")).toBe(
+			"gpt-5.1-codex",
+		);
+		expect(applyModelParameter("fast", catalog, "gpt-5.1-codex", "true")).toBeUndefined();
+	});
+
+	it("prefers the base model for an id that is not listed", () => {
+		expect(findParameterModelInCatalog(catalog, "gpt-5.1-codex-high")?.modelId).toBe(
+			"gpt-5.1-codex",
+		);
+		expect(findParameterModelInCatalog(catalog, "gpt-5.1-codex-max-fast")?.modelId).toBe(
+			"gpt-5.1-codex-max",
+		);
+	});
+
+	it("does not invent parameters for models that list none", () => {
+		expect(catalog.slice(1)).toEqual(listed);
+		expect(buildSdkModelSelection("grok-4-fast", catalog, undefined, "true")).toEqual({
+			id: "grok-4-fast",
+		});
+	});
+
+	it("offers a listed fast sibling as the fast control", () => {
+		expect(resolveModelParameterValue("fast", catalog, "grok-4")).toBe("false");
+		expect(resolveModelParameterValue("fast", catalog, "grok-4-fast")).toBe("true");
+		expect(applyModelParameter("fast", catalog, "grok-4", "true")).toBe("grok-4-fast");
+		expect(applyModelParameter("fast", catalog, "grok-4-fast", "false")).toBe("grok-4");
+		expect(applyModelParameter("fast", catalog, "grok-4", "max")).toBeUndefined();
+	});
+
+	it("derives the same CLI parameters again from its own output", () => {
+		const cli = withCliModelParameters([
+			{ modelId: "gpt-5.5-medium", name: "GPT-5.5" },
+			{ modelId: "gpt-5.5-high", name: "GPT-5.5 High" },
+		]);
+		const extended = withCliModelParameters([
+			...cli,
+			{ modelId: "composer-2", name: "Composer 2" },
+			{ modelId: "composer-2-fast", name: "Composer 2 Fast" },
+		]);
+
+		expect(extended.slice(0, cli.length)).toEqual(cli);
+		expect(extended.at(-1)?.parameters?.map((parameter) => parameter.id)).toEqual(["fast"]);
+	});
+
+	it("resolves the configured value, then the model default, then the first value", () => {
+		const thinkingLevel = (modelId: string, configured?: string) =>
+			resolveModelParameterValue("thinking", catalog, modelId, configured);
+		expect(thinkingLevel("gpt-5.1-codex", "low")).toBe("low");
+		expect(thinkingLevel("gpt-5.1-codex", "ultra")).toBe("high");
+		expect(thinkingLevel("gpt-5.1-codex-max")).toBe("low");
+		expect(thinkingLevel("grok-4", "low")).toBeUndefined();
+	});
+
+	it("resolves aliases", () => {
+		expect(resolveModelId("codex", catalog)).toBe("gpt-5.1-codex");
+		expect(resolveModelId("codex[reasoning=high]", catalog)).toBe("gpt-5.1-codex");
+		expect(buildSdkModelSelection("codex", catalog, "low")).toEqual({
+			id: "gpt-5.1-codex",
+			params: [{ id: "reasoning", value: "low" }],
+		});
+	});
+
+	it("prefers a listed id over an alias of another model", () => {
+		const models = [
+			{ modelId: "new", name: "New", aliases: ["old"] },
+			{ modelId: "old", name: "Old" },
+		];
+		expect(resolveModelId("old", models)).toBe("old");
+	});
+
+	it.each([
+		["gpt-5.1-codex", true],
+		["codex", true],
+		["gpt-5.1-codex[reasoning=high]", true],
+		["gpt-5.1-codex-max-fast", true],
+		["default[]", true],
+		["no-such-model", false],
+		["no-such-model[fast=true]", false],
+		["grok-4[unknown=1]", false],
+		["", false],
+		["  ", false],
+	])("reports whether %j is known", (modelId, known) => {
+		expect(isKnownModelId(modelId, catalog)).toBe(known);
+	});
+
+	it("knows the fast variant of a listed model without parameters", () => {
+		const models = withCliModelParameters([{ modelId: "composer-2.5", name: "Composer" }]);
+		expect(isKnownModelId("composer-2.5-fast", models)).toBe(true);
+	});
+
+	it("accepts every id except an empty one when only Auto is listed", () => {
+		expect(isKnownModelId("some-model", withCliModelParameters([]))).toBe(true);
+		expect(isKnownModelId("some-model", [])).toBe(true);
+		expect(isKnownModelId("", [])).toBe(false);
+	});
+});
+
+describe("bracket parameters", () => {
+	it.each([
+		["gpt-5.6[reasoning=High, fast=true]", { thinkingLevel: "high", fastValue: "true" }],
+		["gpt-5.6[fast=false]", { fastValue: "false" }],
+		["gpt-5.6[]", {}],
+		["gpt-5.6[fast=maybe]", {}],
+		["gpt-5.6", {}],
+		["default[fast=true]", {}],
+	])("reads the values of %s", (modelId, expected) => {
+		expect(modelParametersFromId(modelId)).toEqual(expected);
+	});
+});
+
+describe("parameter option names", () => {
+	it("falls back to the fast labels and then to the value", () => {
+		expect(modelParameterOptionName("fast", { value: "true" })).toBe("Fast");
+		expect(modelParameterOptionName("fast", { value: "false", displayName: " " })).toBe(
+			"Default",
+		);
+		expect(modelParameterOptionName("context", { value: "1m" })).toBe("1m");
+		expect(modelParameterOptionName("context", { value: "1m", displayName: "1M" })).toBe("1M");
 	});
 });
 
