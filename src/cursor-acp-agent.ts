@@ -126,6 +126,7 @@ import {
 	getEnvDefaultThinking,
 	isSteeringEnabled,
 	normalizeModeId,
+	type SessionModeId,
 } from "./settings.js";
 import { loadCustomSkills } from "./skills.js";
 import {
@@ -1023,8 +1024,7 @@ export class CursorAcpAgent {
 			listModels: async () => await this.listModelsForCommand(session, turn),
 			availableCommands: this.availableCommandsForSession(session),
 			onModeChanged: async (modeId) => {
-				await applySessionMode(session, modeId);
-				await this.notifier.sendMode(session);
+				await this.changeMode(session, modeId);
 			},
 			onModelChanged: async (modelId) => {
 				await selectModel(session, modelId);
@@ -1142,7 +1142,7 @@ export class CursorAcpAgent {
 			};
 		});
 		if (params.configId === "mode") {
-			await this.notifier.sendMode(session);
+			await this.reportMode(session);
 		} else {
 			await this.notifier.sendConfigOptions(session);
 		}
@@ -1176,9 +1176,25 @@ export class CursorAcpAgent {
 			throw RequestError.invalidParams(undefined, `Invalid mode: ${params.modeId}`);
 		}
 
-		await applySessionMode(session, modeId);
-		await this.notifier.sendMode(session);
+		await this.changeMode(session, modeId);
 		return {};
+	}
+
+	private async changeMode(session: SessionState, modeId: SessionModeId): Promise<void> {
+		await withConfigMutation(session, async () => await applySessionMode(session, modeId));
+		await this.reportMode(session);
+	}
+
+	private async reportMode(session: SessionState): Promise<void> {
+		await this.notifier.sendMode(session);
+		if (session.modeId !== "yolo" && session.activeRun?.reviewPolicy === "run-everything") {
+			await this.notifier.sendNotice(
+				session,
+				"warning",
+				"Yolo until the run ends",
+				"The current Cursor run started in Yolo, so it asks for no approvals until it ends. Cancel the turn to stop it now.",
+			);
+		}
 	}
 
 	async readTextFile(params: ReadTextFileRequest): Promise<ReadTextFileResponse> {

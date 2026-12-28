@@ -83,7 +83,8 @@ export interface SessionState {
 	 * does not report the calls of subagents, so these are not in the count.
 	 */
 	tokensUsed?: TokenCounts;
-	activeRun?: Pick<CursorPromptRun, "cancel" | "steer">;
+	/** The current Cursor run. It keeps its review policy when the mode changes. */
+	activeRun?: Pick<CursorPromptRun, "cancel" | "steer"> & Pick<RunPromptOptions, "reviewPolicy">;
 	/** The current `session/prompt` turn, from its first moment, including all of its runs. */
 	activeTurn?: PromptTurn;
 	/** Set by `session/delete`, so that a run that ends later does not create the file again. */

@@ -232,6 +232,19 @@ describe("toolApprovalRequestFromSdk", () => {
 		});
 	});
 
+	it("shows a removed line that looks like the header of a new file", () => {
+		const diff = ["  ctx", "- -- /dev/null", "- secret check", "+ evil"].join("\n");
+
+		expect(writeRequest(false, diff).content).toEqual([
+			{
+				type: "diff",
+				path: "/repo/q.sql",
+				oldText: "ctx\n-- /dev/null\nsecret check",
+				newText: "ctx\nevil",
+			},
+		]);
+	});
+
 	it("takes the diff of a new file as its contents", () => {
 		const contents = "-- a\n\n@@ b\n";
 		expect(writeRequest(true, contents)).toEqual({

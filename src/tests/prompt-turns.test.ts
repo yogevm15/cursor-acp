@@ -427,6 +427,44 @@ describe("approval of a tool call that Auto-review stopped", () => {
 		expect(ofSubagent?.toolCall).not.toHaveProperty("content");
 	});
 
+	it("creates the terminal of a shell call that is reported after its request", async () => {
+		const session = await startSession({}, {}, { _meta: { terminal_output: true } });
+		session.setLegacyPromptHandler(async (_prompt, { onEvent, onToolApproval }) => {
+			const args = { command: "rm a.txt", workingDirectory: "/tmp/project" };
+			await onToolApproval?.(approvalRequest({ args }), neverAborted);
+			await onEvent?.(shellToolCall("t1", "started"));
+			return successResult();
+		});
+
+		await session.prompt("clean up");
+
+		const [announced, , reported] = toolUpdates(session);
+		expect(announced).toMatchObject({
+			sessionUpdate: "tool_call",
+			_meta: { terminal_info: { terminal_id: "cursor-shell-t1", cwd: "/tmp/project" } },
+		});
+		expect(announced).not.toHaveProperty("content");
+		expect(reported).toMatchObject({
+			sessionUpdate: "tool_call_update",
+			content: [{ type: "terminal", terminalId: "cursor-shell-t1" }],
+		});
+		expect(reported?._meta).not.toHaveProperty("terminal_info");
+	});
+
+	it("shows the directory of a command only when it is not the one of the session", async () => {
+		const session = await startSession();
+		const inDirectory = (workingDirectory: string) =>
+			approvalRequest({ callId: "sub", args: { command: "rm -rf *", workingDirectory } });
+
+		await askInTurn(session, [inDirectory("/etc"), inDirectory("/tmp/project/")]);
+
+		const [elsewhere, inSession] = session.client.permissionCalls;
+		expect(elsewhere?.toolCall.content).toEqual([
+			{ type: "content", content: { type: "text", text: "Runs in /etc" } },
+		]);
+		expect(inSession?.toolCall).not.toHaveProperty("content");
+	});
+
 	it("changes to Yolo for 'Always allow' and asks no more in the same run", async () => {
 		const session = await startSession();
 		session.client.permissionOutcome = { outcome: "selected", optionId: "allow_always" };
@@ -454,6 +492,64 @@ describe("approval of a tool call that Auto-review stopped", () => {
 		expect(
 			await readSessionMeta(sessionFilePath("/tmp/project", session.sessionId)),
 		).toMatchObject({ modeId: "yolo" });
+	});
+
+	it("approves the call but stays in Auto-review when the change to Yolo fails", async () => {
+		const session = await startSession();
+		const configDir = process.env.CURSOR_ACP_CONFIG_DIR;
+		const requestPermission = vi
+			.spyOn(session.client, "requestPermission")
+			.mockImplementation(async () => {
+				process.env.CURSOR_ACP_CONFIG_DIR = "/dev/null/config";
+				return { outcome: { outcome: "selected", optionId: "allow_always" } };
+			});
+
+		const { decisions } = await askInTurn(session, [approvalRequest(), approvalRequest()]);
+		process.env.CURSOR_ACP_CONFIG_DIR = configDir;
+		requestPermission.mockResolvedValue({ outcome: { outcome: "cancelled" } });
+		await session.prompt("next");
+
+		expect(decisions.slice(0, 2)).toEqual([{ approved: true }, { approved: true }]);
+		expect(session.legacyPromptCalls.map(({ reviewPolicy }) => reviewPolicy)).toEqual([
+			"auto-review",
+			"auto-review",
+		]);
+		expect(updateKinds(session.client.updates, session.sessionId)).not.toContain(
+			"current_mode_update",
+		);
+		expect(notices(session.client.updates)).toContainEqual(
+			expect.objectContaining({ title: "Mode not changed to Yolo" }),
+		);
+	});
+
+	it("keeps the mode when the client changes it and the session cannot be saved", async () => {
+		const { agent, sessionId } = await startSession();
+		process.env.CURSOR_ACP_CONFIG_DIR = "/dev/null/config";
+
+		await expect(agent.setSessionMode({ sessionId, modeId: "yolo" })).rejects.toThrow();
+
+		expect(getSessionState(agent, sessionId).modeId).toBe("auto-review");
+	});
+
+	it.each([
+		["yolo", "auto-review", 1],
+		["auto-review", "plan", 0],
+		["yolo", "yolo", 0],
+	])("tells the user when a run goes on in Yolo: %s to %s", async (from, to, expected) => {
+		const session = await startSession({}, { modeId: from });
+		const { agent, sessionId } = session;
+		session.setLegacyPromptHandler(async () => {
+			await agent.setSessionMode({ sessionId, modeId: to });
+			return successResult();
+		});
+
+		await session.prompt("go");
+		await agent.setSessionMode({ sessionId, modeId: "ask" });
+
+		const titles = notices(session.client.updates).map(({ title }) => title);
+		expect(titles.filter((title) => title === "Yolo until the run ends")).toHaveLength(
+			expected,
+		);
 	});
 
 	it.each([

@@ -10,7 +10,7 @@ import {
 	successResult,
 	useTempConfigDir,
 } from "./agent-test-harness.js";
-import { getSessionState } from "./test-support.js";
+import { getSessionState, type LegacyPromptHandler } from "./test-support.js";
 
 useTempConfigDir();
 
@@ -208,5 +208,182 @@ describe("retry of an interrupted turn", () => {
 		await turn;
 
 		expect(session.legacyPromptCalls).toHaveLength(2);
+	});
+
+	describe("when Cursor has the answer of the last saved turn", () => {
+		const turnEnded = { type: "turn_ended" };
+
+		function answeredResult() {
+			const result = successResult();
+			return { ...result, resultEvent: { ...result.resultEvent, already_answered: true } };
+		}
+
+		it("ends the turn when nothing followed the answer", async () => {
+			const { prompt, legacyPromptCalls, setLegacyPromptHandler } = await startWithRetries();
+			setLegacyPromptHandler(async (_prompt, { onEvent }) => {
+				if (legacyPromptCalls.length > 1) {
+					return answeredResult();
+				}
+				await onEvent?.(shellToolCall("t1", "completed"));
+				return interruptedResult();
+			});
+
+			await expect(prompt("fix")).resolves.toEqual({ stopReason: "end_turn" });
+
+			expect(legacyPromptCalls).toHaveLength(2);
+		});
+
+		it("asks the model to continue when the run failed after a background subagent", async () => {
+			const { prompt, legacyPromptCalls, setLegacyPromptHandler } = await startWithRetries();
+			setLegacyPromptHandler(async (_prompt, { onEvent }) => {
+				if (legacyPromptCalls.length === 1) {
+					await onEvent?.(shellToolCall("t1", "completed"));
+					await onEvent?.(turnEnded);
+					return interruptedResult();
+				}
+				return legacyPromptCalls.length === 2 ? answeredResult() : successResult();
+			});
+
+			await expect(prompt("fix")).resolves.toEqual({ stopReason: "end_turn" });
+
+			expect(legacyPromptCalls.slice(1)).toMatchObject([
+				{ resumeTurn: true },
+				{
+					promptText: expect.stringContaining("check the current state"),
+					resumeTurn: false,
+				},
+			]);
+		});
+
+		/** Adds one message before the first turn of the run has ended and one after it. */
+		async function addMessages(laterAttempts: LegacyPromptHandler[]) {
+			const session = await startWithRetries();
+			const [firstAdded, secondAdded, firstEnded] = [deferred(), deferred(), deferred()];
+			session.setSteerHandler(async () => "complete_delivered");
+			session.setLegacyPromptHandler(async (text, options) => {
+				const attempt = session.legacyPromptCalls.length;
+				if (attempt > 1) {
+					return (await laterAttempts[attempt - 2]?.(text, options)) ?? successResult();
+				}
+				await firstAdded.promise;
+				await options.onEvent?.(turnEnded);
+				firstEnded.resolve();
+				await secondAdded.promise;
+				return interruptedResult();
+			});
+
+			const turn = session.prompt("fix");
+			await expect.poll(() => session.legacyPromptCalls.length).toBe(1);
+			await session.steer("and test");
+			firstAdded.resolve();
+			await firstEnded.promise;
+			await session.steer("and commit");
+			secondAdded.resolve();
+			await expect(turn).resolves.toEqual({ stopReason: "end_turn" });
+			return session.legacyPromptCalls.map(({ promptText }) => promptText);
+		}
+
+		it("sends only the message again that came after the answer", async () => {
+			await expect(addMessages([async () => answeredResult()])).resolves.toEqual([
+				"fix",
+				"fix",
+				"and commit",
+			]);
+		});
+
+		it("keeps a message that the resumed turn has answered", async () => {
+			const resumed: LegacyPromptHandler = async (_prompt, { onEvent }) => {
+				await onEvent?.(assistantText("Committed"));
+				return interruptedResult();
+			};
+
+			await expect(addMessages([resumed, async () => answeredResult()])).resolves.toEqual([
+				"fix",
+				"fix",
+				"fix",
+			]);
+		});
+	});
+
+	it("sends nothing again that an earlier finished attempt has", async () => {
+		const session = await startWithRetries();
+		const { agent, sessionId, legacyPromptCalls } = session;
+		getSessionState(agent, sessionId).historyPromptPrefix = "Earlier. ";
+		const steered = deferred();
+		session.setSteerHandler(async () => "complete_delivered");
+		session.setLegacyPromptHandler(async (_prompt, { onEvent }) => {
+			if (legacyPromptCalls.length === 1) {
+				await steered.promise;
+				const failed = failedResult("unavailable");
+				return {
+					...failed,
+					resultEvent: { ...failed.resultEvent, subtype: "transport_error" },
+				};
+			}
+			if (legacyPromptCalls.length === 2) {
+				return interruptedResult();
+			}
+			await onEvent?.(promptResent);
+			return successResult();
+		});
+
+		const turn = session.prompt("fix");
+		await expect.poll(() => legacyPromptCalls.length).toBe(1);
+		await session.steer("and test");
+		steered.resolve();
+		await turn;
+
+		expect(legacyPromptCalls.map(({ promptText }) => promptText)).toEqual([
+			"Earlier. fix",
+			"fix",
+			"fix",
+		]);
+	});
+
+	it.each(["fails", "is cancelled"])(
+		"sends the history with the next prompt when the turn %s with output",
+		async (end) => {
+			const { agent, sessionId, prompt, legacyPromptCalls, setLegacyPromptHandler } =
+				await startSession();
+			getSessionState(agent, sessionId).historyPromptPrefix = "Earlier. ";
+			setLegacyPromptHandler(async (_prompt, { onEvent }) => {
+				if (legacyPromptCalls.length > 1) {
+					return successResult();
+				}
+				await onEvent?.(assistantText("Looking"));
+				if (end === "is cancelled") {
+					await agent.cancel({ sessionId });
+				}
+				return interruptedResult();
+			});
+
+			await prompt("fix").catch(() => undefined);
+			await prompt("continue");
+			await prompt("next");
+
+			expect(legacyPromptCalls.map(({ promptText }) => promptText)).toEqual([
+				"Earlier. fix",
+				"Earlier. continue",
+				"next",
+			]);
+		},
+	);
+
+	it("sends no history after a turn that could be resumed", async () => {
+		const { agent, sessionId, prompt, legacyPromptCalls, setLegacyPromptHandler } =
+			await startWithRetries();
+		getSessionState(agent, sessionId).historyPromptPrefix = "Earlier. ";
+		setLegacyPromptHandler(async (_prompt, { onEvent }) => {
+			if (legacyPromptCalls.length === 1) {
+				return interruptedResult();
+			}
+			await onEvent?.(assistantText("Looking"));
+			return legacyPromptCalls.length === 2 ? failedResult("usage_limit") : successResult();
+		});
+
+		await expect(prompt("fix")).rejects.toThrow();
+		await prompt("continue");
+
+		expect(legacyPromptCalls.at(-1)?.promptText).toBe("continue");
 	});
 });

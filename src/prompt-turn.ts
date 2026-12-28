@@ -158,6 +158,18 @@ export async function settlePendingSteers(turn: PromptTurn): Promise<void> {
 	}
 }
 
+/**
+ * Gives a run of their own to the messages that Cursor took but then lost, from the index
+ * `start` on. Returns whether there were any.
+ */
+export function requeueLostSteers(turn: PromptTurn, start: number): boolean {
+	const lost = turn.steered.slice(start).filter(({ state }) => state === "delivered");
+	for (const entry of lost) {
+		entry.state = "run";
+	}
+	return lost.length > 0;
+}
+
 /** Takes the steered messages that need a run of their own, joined into one message. */
 export function takeFollowUp(turn: PromptTurn): UserMessage | undefined {
 	const entries = turn.steered.filter((entry) => entry.state === "run");

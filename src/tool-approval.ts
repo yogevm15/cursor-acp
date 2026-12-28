@@ -5,18 +5,19 @@ import type {
 	ToolCallUpdate,
 } from "@agentclientprotocol/sdk/unstable";
 import { randomUUID } from "node:crypto";
+import path from "node:path";
 import type { CursorAcpClient } from "./cursor-acp-client.js";
 import {
 	type ReportedToolCalls,
 	runningToolInfo,
+	shellTerminalMeta,
 	terminalOutputMode,
-	type ToolUseCache,
 } from "./cursor-event-mapper.js";
 import type { ToolApprovalDecision, ToolApprovalRequest } from "./cursor-runner.js";
-import { applySessionMode } from "./session-config-options.js";
+import { applySessionMode, withConfigMutation } from "./session-config-options.js";
 import type { SessionNotifier } from "./session-notifier.js";
 import type { SessionState } from "./session-state.js";
-import { diffContentFromUnifiedDiff } from "./tools.js";
+import { diffContentFromUnifiedDiff, stringArg } from "./tools.js";
 import { errorMessage, type Logger, sanitizeToolCallId } from "./utils.js";
 
 const PERMISSION_OPTIONS: PermissionOption[] = [
@@ -31,13 +32,15 @@ function textContent(text: string): ToolCallContent {
 
 /**
  * Shows a tool call that the run has not reported, because a client can only be asked about a
- * call that it knows. Returns whether that was necessary.
+ * call that it knows. `firstReportMeta` goes only to a client that does not know the call.
+ * Returns whether the call had to be shown.
  */
 export async function announceToolCall(
 	notifier: SessionNotifier,
 	session: SessionState,
 	{ toolUseCache, knownToolCalls }: ReportedToolCalls,
 	toolCall: ToolCall,
+	firstReportMeta?: ToolCall["_meta"],
 ): Promise<boolean> {
 	const { toolCallId } = toolCall;
 	if (Object.hasOwn(toolUseCache, toolCallId)) {
@@ -48,7 +51,7 @@ export async function announceToolCall(
 		session,
 		knownToolCalls.has(toolCallId)
 			? { sessionUpdate: "tool_call_update", ...pending }
-			: { sessionUpdate: "tool_call", ...pending },
+			: { sessionUpdate: "tool_call", ...pending, _meta: firstReportMeta },
 	);
 	knownToolCalls.add(toolCallId);
 	return true;
@@ -88,12 +91,23 @@ export class ToolApprover {
 			return { approved: true };
 		}
 
-		const toolCall = this.describe(calls.toolUseCache, request);
+		const toolCall = this.describe(session, calls, request);
 		let announced = false;
 		let decision: ToolApprovalDecision;
 		try {
 			signal.throwIfAborted();
-			announced = await announceToolCall(this.notifier, session, calls, toolCall);
+			announced = await announceToolCall(
+				this.notifier,
+				session,
+				calls,
+				toolCall,
+				// The run may still report the call and then send output to its terminal.
+				shellTerminalMeta(
+					toolCall.toolCallId,
+					{ toolName: request.toolName, args: request.args },
+					this.terminalOutput,
+				),
+			);
 			decision = await this.ask(session, toolCall, signal);
 			signal.throwIfAborted();
 		} catch (error) {
@@ -114,23 +128,32 @@ export class ToolApprover {
 		return decision;
 	}
 
-	private describe(reportedCalls: ToolUseCache, request: ToolApprovalRequest) {
+	private get terminalOutput() {
+		return terminalOutputMode(this.notifier.clientCapabilities?._meta);
+	}
+
+	private describe(
+		session: SessionState,
+		{ toolUseCache }: ReportedToolCalls,
+		request: ToolApprovalRequest,
+	) {
 		const toolCallId = request.callId
 			? sanitizeToolCallId(request.callId)
 			: `approval-${randomUUID()}`;
-		const reported = reportedCalls[toolCallId];
+		const reported = toolUseCache[toolCallId];
 		const rawInput = { ...reported?.payload.args, ...request.args };
-		// The client has the terminal of a shell call only after the call was reported.
-		const terminalOutput = reported
-			? terminalOutputMode(this.notifier.clientCapabilities?._meta)
-			: undefined;
 		const { title, kind, locations, content } = runningToolInfo(
 			toolCallId,
 			{ toolName: request.toolName, args: rawInput },
-			terminalOutput,
+			// The terminal of a call that the run does not report stays empty.
+			reported ? this.terminalOutput : undefined,
 		);
+		const directory = stringArg(request.args.workingDirectory);
 		const shown = [
 			...(request.reason ? [textContent(request.reason)] : []),
+			...(directory && path.relative(session.cwd, path.resolve(session.cwd, directory))
+				? [textContent(`Runs in ${directory}`)]
+				: []),
 			...(request.edit
 				? diffContentFromUnifiedDiff(request.edit.path, request.edit.diff)
 				: content),
@@ -156,12 +179,27 @@ export class ToolApprover {
 		);
 		const answer = outcome.outcome === "selected" ? outcome.optionId : undefined;
 		if (answer === "allow_always") {
-			await applySessionMode(session, "yolo");
-			await this.notifier.sendMode(session);
+			await this.changeToYolo(session);
 		}
 		return answer === "allow_once" || answer === "allow_always"
 			? { approved: true }
 			: { approved: false, reason: "The user rejected this tool call" };
+	}
+
+	/** The user has approved the call, so a failure of the change must not refuse it. */
+	private async changeToYolo(session: SessionState): Promise<void> {
+		try {
+			await withConfigMutation(session, async () => await applySessionMode(session, "yolo"));
+			await this.notifier.sendMode(session);
+		} catch (error) {
+			this.logger.error("[cursor-acp] Unable to change the session to Yolo", error);
+			await this.notifier.sendNotice(
+				session,
+				"warning",
+				"Mode not changed to Yolo",
+				"The session could not be saved. Only this tool call was approved.",
+			);
+		}
 	}
 
 	private async endAnnouncedCall(

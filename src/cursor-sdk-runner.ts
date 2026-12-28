@@ -492,12 +492,13 @@ export class CursorSdkRunner implements CursorRunner {
 			return await this.finishRun(options, managed, run, finished.value, output);
 		} catch (error) {
 			const { code, ...details } = sdkErrorDetails(error);
-			if (code === "resume_not_interrupted") {
-				// The interrupted run had saved its final answer before it failed.
-				return await this.finish(
-					output,
-					sdkRunResultToCursorResultEvent({ status: "finished" }),
-				);
+			if (managed && code === "resume_not_interrupted") {
+				// The last saved turn has its final answer, so Cursor also has the prefix.
+				this.agentsWithoutPrefix.delete(managed.agent.agentId);
+				return await this.finish(output, {
+					...sdkRunResultToCursorResultEvent({ status: "finished" }),
+					already_answered: true,
+				});
 			}
 			// The run goes on without a reader otherwise, for example when the client is gone.
 			if (run) {

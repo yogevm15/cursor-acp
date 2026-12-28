@@ -221,9 +221,19 @@ export function runningToolInfo(
 	return diff.length > 0 ? { ...info, content: diff } : info;
 }
 
-function shellTerminalInfo(toolCallId: string, args: Record<string, unknown>) {
+/** Creates the terminal of a shell call in the client. Only the first report of a call has it. */
+export function shellTerminalMeta(
+	toolCallId: string,
+	{ toolName, args }: CursorToolPayload,
+	terminalOutput: TerminalOutputMode,
+) {
+	if (baseToolName(toolName) !== "shell" || !terminalOutput) {
+		return undefined;
+	}
 	const { cwd } = shellToolPresentation(args);
-	return { terminal_id: shellTerminalId(toolCallId), ...(cwd ? { cwd } : {}) };
+	return {
+		terminal_info: { terminal_id: shellTerminalId(toolCallId), ...(cwd ? { cwd } : {}) },
+	};
 }
 
 function mapToolCallStarted(
@@ -235,8 +245,6 @@ function mapToolCallStarted(
 	const isKnown = context.knownToolCalls?.has(toolCallId) === true;
 	context.knownToolCalls?.add(toolCallId);
 
-	const createsTerminal =
-		baseToolName(payload.toolName) === "shell" && context.terminalOutput && !isKnown;
 	return {
 		notifications: [
 			{
@@ -248,9 +256,9 @@ function mapToolCallStarted(
 					rawInput: payload.args,
 					_meta: {
 						cursorCli: { toolName: payload.toolName },
-						...(createsTerminal
-							? { terminal_info: shellTerminalInfo(toolCallId, payload.args) }
-							: {}),
+						...(isKnown
+							? undefined
+							: shellTerminalMeta(toolCallId, payload, context.terminalOutput)),
 					},
 					...runningToolInfo(toolCallId, payload, context.terminalOutput),
 				},

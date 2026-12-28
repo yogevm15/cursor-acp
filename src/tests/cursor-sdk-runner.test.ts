@@ -1091,6 +1091,27 @@ describe("CursorSdkRunner", () => {
 			});
 		});
 
+		it("reports the end of each turn", async () => {
+			sdkMocks.agentCreate.mockResolvedValue({
+				...sdkAgent("agent-real"),
+				send: vi.fn(async (_message: unknown, { onDelta }: SendOptions) => {
+					await onDelta({ update: { type: "turn-ended" } });
+					await onDelta({ update: completed(call(1_000, 10)) });
+					await onDelta({ update: { type: "turn-ended", usage: call(1_000, 10) } });
+					return sdkRun();
+				}),
+			});
+			const types: string[] = [];
+
+			await new CursorSdkRunner("test-key", logger).startPrompt({
+				workspace: "/tmp/project",
+				prompt: "go",
+				onEvent: ({ type }) => void types.push(type),
+			}).completed;
+
+			expect(types).toEqual(["system", "turn_ended", "usage", "turn_ended", "result"]);
+		});
+
 		it("does not name a model that Cursor selects", async () => {
 			expect(await usageEvents([completed(call(1_000, 10))])).toEqual([
 				{ type: "usage", usage: call(1_000, 10), context_tokens: 1_010 },
@@ -1802,7 +1823,11 @@ describe("CursorSdkRunner", () => {
 
 			const result = await runner.startPrompt({ ...base, resumeTurn: true }).completed;
 
-			expect(result.resultEvent).toMatchObject({ subtype: "success", is_error: false });
+			expect(result.resultEvent).toMatchObject({
+				subtype: "success",
+				is_error: false,
+				already_answered: true,
+			});
 			expect(agent.send).not.toHaveBeenCalled();
 			expect(agent.close).not.toHaveBeenCalled();
 		});
@@ -2001,6 +2026,28 @@ describe("CursorSdkRunner", () => {
 			run.toolCallQueued.resolve();
 			run.runEnds.resolve();
 			await run.completed;
+		});
+
+		it("keeps no listeners of calls that the run never reports", async () => {
+			const warnings: Error[] = [];
+			const onWarning = (warning: Error) => warnings.push(warning);
+			process.on("warning", onWarning);
+			const run = await startRun({ onToolApproval: async () => ({ approved: true }) });
+			const { signal } = new AbortController();
+
+			await withoutLongWaits(async () => {
+				await Promise.all(
+					Array.from({ length: 12 }, async (_, index) => {
+						await run.ask({ ...shellRequest, toolCallId: `sub-${index}` }, { signal });
+					}),
+				);
+			});
+			run.toolCallQueued.resolve();
+			run.runEnds.resolve();
+			await run.completed;
+			process.off("warning", onWarning);
+
+			expect(warnings).toEqual([]);
 		});
 
 		it.each(["the SDK aborts the request", "the prompt ends"])(

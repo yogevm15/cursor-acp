@@ -8,7 +8,8 @@ export type CursorPromptImage = SDKImage;
 
 /**
  * A running `tool_call` has the subtype `started`, then `updated` when its arguments have
- * changed, and at the end `completed`.
+ * changed, and at the end `completed`. A `turn_ended` comes after the final answer; the run
+ * can then start another turn, for an added message or for a background subagent that ended.
  */
 export interface CursorStreamEvent {
 	type: string;
@@ -93,7 +94,12 @@ export interface RunPromptOptions {
 
 export interface RunPromptResult {
 	events: CursorStreamEvent[];
-	/** A failure is `resumable` when `resumeTurn` can continue the turn. */
+	/**
+	 * A failure is `resumable` when `resumeTurn` can continue the turn. The subtype
+	 * `transport_error` is for a run that finished, but with a connection error as its reply.
+	 * A success is `already_answered` when `resumeTurn` did nothing, because the last saved
+	 * turn has its final answer. The interrupted run can have started another turn after it.
+	 */
 	resultEvent?: CursorStreamEvent;
 	stderr: string;
 	exitCode: number;

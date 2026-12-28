@@ -110,6 +110,31 @@ describe("CursorAuth", () => {
 		expect(sdkMocks.login).not.toHaveBeenCalled();
 	});
 
+	it("starts a login when Cursor refuses the identity of the machine", async () => {
+		sdkMocks.me.mockRejectedValue(
+			Object.assign(new Error("Pod OIDC token mint failed (HTTP 403)"), {
+				status: 403,
+				endpoint: "/v1/tokens/oidc",
+			}),
+		);
+		sdkMocks.login.mockResolvedValue({ email: "user@example.com" });
+
+		await new CursorAuth().ensureLoggedIn();
+
+		expect(sdkMocks.login).toHaveBeenCalledOnce();
+	});
+
+	it("accepts an identity that has no access to the account data", async () => {
+		sdkMocks.me.mockRejectedValue(
+			Object.assign(new Error("Missing scope"), { status: 403, endpoint: "GET /v1/me" }),
+		);
+
+		await expect(new CursorAuth().status()).resolves.toMatchObject({
+			loggedIn: true,
+			account: "the identity of this machine",
+		});
+	});
+
 	it.each(["GROK_BUILD_API_KEY", "CURSOR_API_KEY", "CURSOR_SERVICE_ACCOUNT_KEY"])(
 		"uses the key from %s instead of the stored login",
 		async (name) => {

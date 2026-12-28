@@ -1,5 +1,5 @@
 import type { InteractionUpdate, SDKMessage } from "@cursor/sdk";
-import { EventEmitter, once } from "node:events";
+import { EventEmitter } from "node:events";
 import { isDeepStrictEqual } from "node:util";
 import { addTokenCounts, type TokenCounts, unreportedTokenCounts } from "./context-usage.js";
 import type { CursorStreamEvent, RunPromptOptions, RunPromptResult } from "./cursor-runner.js";
@@ -106,6 +106,7 @@ export class SdkRunOutput {
 				});
 				break;
 			case "turn-ended":
+				await this.send({ type: "turn_ended" });
 				await this.reportTurnTokens(update.usage);
 				break;
 			case "shell-tool-call-delta":
@@ -172,13 +173,16 @@ export class SdkRunOutput {
 	 * does not go through the message queue, so it can arrive before its tool call.
 	 */
 	async toolCallAnnounced(callId: string, signal: AbortSignal): Promise<void> {
-		if (!this.announcedToolCalls.has(callId)) {
-			await waitWithin(
-				once(this.announcements, callId),
-				TOOL_CALL_REPORT_TIMEOUT_MS,
-				signal,
-			).catch(() => undefined);
+		if (this.announcedToolCalls.has(callId)) {
+			return;
 		}
+		let resolveAnnounced!: () => void;
+		const announced = new Promise<void>((resolve) => {
+			resolveAnnounced = resolve;
+		});
+		this.announcements.once(callId, resolveAnnounced);
+		await waitWithin(announced, TOOL_CALL_REPORT_TIMEOUT_MS, signal).catch(() => undefined);
+		this.announcements.off(callId, resolveAnnounced);
 	}
 
 	/** Ends the tool calls that are still running, because the run gives no result for them. */

@@ -4,6 +4,8 @@ import { errorMessage, isObject, stripAnsi, waitWithin } from "./utils.js";
 
 /** After this time without an answer, the stored login counts as valid. */
 const KEY_CHECK_TIMEOUT_MS = 5_000;
+/** The `endpoint` in the errors of `Cursor.me()` when the SDK has a key. */
+const ACCOUNT_ENDPOINT = "GET /v1/me";
 
 export interface CommandResult {
 	code: number;
@@ -77,10 +79,13 @@ async function keyStatus(keyName: string | undefined): Promise<ParsedAuthStatus>
 				? { loggedIn: false, raw: errorMessage(error), rejectedKey: keyName }
 				: { loggedIn: false, raw: "Not logged in" };
 		}
-		if (isObject(error) && error.status === 403) {
-			return { loggedIn: true, account: name, raw };
+		if (!isObject(error) || error.status !== 403) {
+			throw error;
 		}
-		throw error;
+		// A machine whose identity Cursor refuses has no key, so it never gets to the account.
+		return keyName || error.endpoint === ACCOUNT_ENDPOINT
+			? { loggedIn: true, account: name, raw }
+			: { loggedIn: false, raw: "Not logged in" };
 	}
 }
 

@@ -386,8 +386,8 @@ export async function handleSlashCommand(
 			if (!modeId) {
 				return reply(`Unknown mode: ${target}. ${available}`);
 			}
-			context.session.modeId = modeId;
 			await context.onModeChanged?.(modeId);
+			context.session.modeId = modeId;
 			return reply(`Mode set to ${modeDisplayName(modeId)}`);
 		}
 

@@ -272,12 +272,19 @@ async function setModelParameter(
 	await persistSessionMeta(session);
 }
 
+/** The mode stays as it was when the session cannot be saved. */
 export async function applySessionMode(
 	session: SessionState,
 	modeId: SessionModeId,
 ): Promise<void> {
+	const earlierModeId = session.modeId;
 	session.modeId = modeId;
-	await persistSessionMeta(session);
+	try {
+		await persistSessionMeta(session);
+	} catch (error) {
+		session.modeId = earlierModeId;
+		throw error;
+	}
 }
 
 export async function applyConfigOption(

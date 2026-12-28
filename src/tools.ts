@@ -460,7 +460,7 @@ export function maybeDiffContentFromMutationResult(
  */
 export function diffContentFromUnifiedDiff(path: string, diff: string): ToolCallContent[] {
 	const lines = diff.split("\n");
-	const newFile = lines.some((line) => line === "--- /dev/null");
+	let newFile = false;
 	const blocks: ToolCallContent[] = [];
 	let hunk:
 		| { oldLines: string[]; newLines: string[]; oldCount: number; newCount: number }
@@ -494,6 +494,7 @@ export function diffContentFromUnifiedDiff(path: string, diff: string): ToolCall
 				(hunk.oldLines.length >= hunk.oldCount && hunk.newLines.length >= hunk.newCount))
 		) {
 			flush();
+			newFile = line === "--- /dev/null";
 		} else if (hunk && line.startsWith("-")) {
 			hunk.oldLines.push(line.slice(1));
 		} else if (hunk && line.startsWith("+")) {

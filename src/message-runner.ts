@@ -25,7 +25,7 @@ import type {
 import { environmentKeyName } from "./cursor-sdk-config.js";
 import { McpElicitor } from "./mcp-elicitation.js";
 import { findParameterModelInCatalog } from "./model-id.js";
-import { settlePendingSteers } from "./prompt-turn.js";
+import { requeueLostSteers, settlePendingSteers } from "./prompt-turn.js";
 import type { SessionNotifier } from "./session-notifier.js";
 import {
 	modeToRunnerOptions,
@@ -44,12 +44,14 @@ import type { Logger } from "./utils.js";
 interface MessageProgress extends ReportedToolCalls {
 	toolsRan: boolean;
 	streamedShellOutput: Set<string>;
-	/** The earlier history that the first attempt had to send with the message. */
-	historyPrefix?: string;
-	/** Messages that were sent into the turn before this one started. */
-	earlierSteers: number;
+	/** How many messages were sent into the turn before the last new prompt. */
+	steersBeforePrompt: number;
+	/** The same at the last end of a turn in the last run, which can go on with another turn. */
+	steersBeforeTurnEnd?: number;
 	/** Set when the last attempt stopped in a turn that the backend may continue. */
 	interrupted?: { modeId: RunPromptOptions["modeId"] };
+	/** Set from the request to resume a turn until it gives output or the prompt is sent again. */
+	resuming: boolean;
 }
 
 type StopReason = PromptResponse["stopReason"];
@@ -86,8 +88,8 @@ export class MessageRunner {
 			toolUseCache: {},
 			knownToolCalls: new Set(),
 			streamedShellOutput: new Set(),
-			historyPrefix: session.historyPromptPrefix,
-			earlierSteers: turn.steered.length,
+			steersBeforePrompt: turn.steered.length,
+			resuming: false,
 		};
 		for (let retries = 0; ; retries++) {
 			try {
@@ -201,15 +203,18 @@ export class MessageRunner {
 		const resumeTurn =
 			progress.interrupted !== undefined && progress.interrupted.modeId === modeId;
 		progress.interrupted = undefined;
-		// The runner sends the prompt of a resumed turn only when Cursor has nothing of the turn.
-		const historyPrefix = resumeTurn ? progress.historyPrefix : session.historyPromptPrefix;
+		progress.resuming = resumeTurn;
+		if (!resumeTurn) {
+			progress.steersBeforePrompt = turn.steered.length;
+			progress.steersBeforeTurnEnd = undefined;
+		}
 		const promptText = progress.toolsRan ? continuationPrompt(message.text) : message.text;
 
 		turn.reply.endStep();
 		const run = this.runner.startPrompt({
 			...runnerSessionOptions(session),
 			backendSessionId: session.backendSessionId,
-			prompt: (historyPrefix ?? "") + promptText,
+			prompt: (session.historyPromptPrefix ?? "") + promptText,
 			resumeTurn,
 			newChatPromptPrefix: nestedWorkspaceSkillsPrompt(session.customSkills, session.cwd),
 			images: message.images,
@@ -241,7 +246,7 @@ export class MessageRunner {
 				: {}),
 		});
 
-		session.activeRun = run;
+		session.activeRun = { ...run, reviewPolicy };
 
 		let completed: RunPromptResult;
 		try {
@@ -267,7 +272,20 @@ export class MessageRunner {
 		const isError = resultEvent.is_error === true;
 		if (subtype === "success" && !isError) {
 			await this.markHistoryReceived(session);
+			const { steersBeforeTurnEnd } = progress;
+			if (resultEvent.already_answered === true && steersBeforeTurnEnd !== undefined) {
+				// The failed run had started another turn after the answer, and Cursor lost it.
+				// It was for an added message, which now gets a run of its own, or for a
+				// background subagent that ended.
+				const isForMessage = requeueLostSteers(turn, steersBeforeTurnEnd);
+				if (!isForMessage && progress.toolsRan) {
+					return await this.runOnce(session, turn, message, progress);
+				}
+			}
 			return "end_turn";
+		}
+		if (subtype === "transport_error") {
+			await this.markHistoryReceived(session);
 		}
 
 		const failure = failureFromResultEvent(resultEvent);
@@ -301,27 +319,13 @@ export class MessageRunner {
 		}
 	}
 
-	/** From now on the Cursor agent has the earlier history, so its ID can be saved. */
+	/**
+	 * From now on the Cursor agent has the earlier history, so its ID can be saved. Output of
+	 * the model does not show this, because Cursor can lose a turn that was interrupted.
+	 */
 	private async markHistoryReceived(session: SessionState): Promise<void> {
 		if (session.historyPromptPrefix) {
 			session.historyPromptPrefix = undefined;
-			await persistSessionMeta(session);
-		}
-	}
-
-	/** Cursor saved nothing of the interrupted run, so it must get everything again. */
-	private async handlePromptResent(
-		session: SessionState,
-		turn: PromptTurn,
-		progress: MessageProgress,
-	): Promise<void> {
-		for (const entry of turn.steered.slice(progress.earlierSteers)) {
-			if (entry.state === "delivered") {
-				entry.state = "run";
-			}
-		}
-		if (session.historyPromptPrefix !== progress.historyPrefix) {
-			session.historyPromptPrefix = progress.historyPrefix;
 			await persistSessionMeta(session);
 		}
 	}
@@ -357,13 +361,20 @@ export class MessageRunner {
 		}
 
 		if (event.type === "system" && event.subtype === "prompt_resent") {
-			await this.handlePromptResent(session, turn, progress);
+			progress.resuming = false;
+			progress.steersBeforeTurnEnd = undefined;
+			requeueLostSteers(turn, progress.steersBeforePrompt);
 			return;
 		}
 
-		// Any model output means the model received the history; a retry must not resend it.
-		if (event.type !== "system" && event.type !== "result") {
+		if (progress.resuming && event.type !== "system" && event.type !== "result") {
+			progress.resuming = false;
+			progress.steersBeforeTurnEnd = undefined;
 			await this.markHistoryReceived(session);
+		}
+		if (event.type === "turn_ended") {
+			progress.steersBeforeTurnEnd = turn.steered.length;
+			return;
 		}
 		if (event.type === "tool_call" && event.subtype !== "updated") {
 			progress.toolsRan = true;
