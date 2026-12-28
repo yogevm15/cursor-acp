@@ -5,16 +5,11 @@ import type {
 	PromptResponse,
 	RequestPermissionRequest,
 	SessionNotification,
-	SetSessionModeResponse,
 } from "@agentclientprotocol/sdk/unstable";
 import type {
 	ExtendedInitializeRequest,
 	ExtendedNewSessionRequest,
 } from "../acp-request-extensions.js";
-import type {
-	ExtendedLoadSessionResponse,
-	ExtendedNewSessionResponse,
-} from "../legacy-session-models.js";
 import type { CursorAcpClient } from "../cursor-acp-client.js";
 import type { CursorAcpAgent, SessionState } from "../cursor-acp-agent.js";
 import type {
@@ -56,26 +51,11 @@ export function newSessionRequest(
 
 export interface CursorAcpAgentTestAccess {
 	sessions: Record<string, SessionState>;
-	ensureBackend(session: SessionState): Promise<void>;
-	applyNativeSessionModelsAndModes(
-		session: SessionState,
-		loaded: ExtendedLoadSessionResponse,
-	): Promise<void>;
 	buildConfigOptions(session: SessionState): NewSessionResponse["configOptions"];
-	restartBackend(session: SessionState): Promise<void>;
 }
 
 export function agentTestAccess(agent: CursorAcpAgent): CursorAcpAgentTestAccess {
 	return agent as unknown as CursorAcpAgentTestAccess;
-}
-
-export async function ensureNativeBackend(agent: CursorAcpAgent, sessionId: string): Promise<void> {
-	const access = agentTestAccess(agent);
-	const session = access.sessions[sessionId];
-	if (!session) {
-		throw new Error(`Unknown session: ${sessionId}`);
-	}
-	await access.ensureBackend(session);
 }
 
 export function getSessionState(agent: CursorAcpAgent, sessionId: string): SessionState {
@@ -84,10 +64,6 @@ export function getSessionState(agent: CursorAcpAgent, sessionId: string): Sessi
 		throw new Error(`Unknown session: ${sessionId}`);
 	}
 	return session;
-}
-
-export async function awaitNativeWarmup(agent: CursorAcpAgent, sessionId: string): Promise<void> {
-	await agentTestAccess(agent).sessions[sessionId]?.nativeStartPromise;
 }
 
 export type TestAuthClient = CursorAuthClient;
@@ -99,11 +75,7 @@ export type TestCursorAcpClient = CursorAcpClient & {
 	permissionCalls: RequestPermissionRequest[];
 };
 
-export type TestNativeSessionResult = ExtendedNewSessionResponse | ExtendedLoadSessionResponse;
-
 export type TestPromptResponse = PromptResponse;
-
-export type TestSetNativeModeResponse = SetSessionModeResponse | Record<string, never>;
 
 export type LegacyPromptHandler = (
 	promptText: string,

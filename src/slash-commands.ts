@@ -106,40 +106,6 @@ const BUILTIN_SLASH_COMMANDS: AvailableCommand[] = [
 	},
 ];
 
-const NATIVE_PASSTHROUGH_SLASH_COMMANDS: AvailableCommand[] = [
-	{
-		name: "copy-request-id",
-		description: "Copy the last request ID to clipboard",
-		input: null,
-	},
-	{
-		name: "simplify",
-		description:
-			"Find low-info comments, one-off helpers, perf issues, and reuse opportunities",
-		input: null,
-	},
-	{
-		name: "worktree",
-		description: "Create a detached-head git worktree",
-		input: { hint: "[branch=<name>]" },
-	},
-	{
-		name: "apply-worktree",
-		description: "Apply detached worktree changes back into the main worktree",
-		input: null,
-	},
-	{
-		name: "delete-worktree",
-		description: "Delete a detached-head git worktree",
-		input: null,
-	},
-	{
-		name: "best-of-n",
-		description: "Fan out one task across multiple models and compare results",
-		input: { hint: "<models> <task>" },
-	},
-];
-
 export function normalizeSlashCommandName(commandName: string): string {
 	const trimmed = commandName.trim().replace(/^\/+/, "");
 	const withoutMcpSuffix = trimmed.replace(/\s+\(MCP\)$/i, "");
@@ -152,20 +118,11 @@ export function isBuiltInSlashCommand(commandName: string): boolean {
 	return BUILTIN_SLASH_COMMANDS.some((command) => command.name === normalized);
 }
 
-export function availableSlashCommands(extraCommands: AvailableCommand[] = []): AvailableCommand[] {
-	return mergeAvailableSlashCommands(extraCommands);
-}
-
 export function mergeAvailableSlashCommands(
-	extraCommands: AvailableCommand[] = [],
 	customCommands: CustomSlashCommand[] = [],
 	skills: CustomSkill[] = [],
 ): AvailableCommand[] {
 	const deduped = new Map<string, AvailableCommand>();
-	for (const command of extraCommands) {
-		deduped.set(normalizeSlashCommandName(command.name).toLowerCase(), command);
-	}
-
 	for (const command of customCommands) {
 		const key = normalizeSlashCommandName(command.name).toLowerCase();
 		if (!deduped.has(key)) {
@@ -185,13 +142,6 @@ export function mergeAvailableSlashCommands(
 				description: `${skill.description} (${skill.origin} skill)`,
 				input: null,
 			});
-		}
-	}
-
-	for (const command of NATIVE_PASSTHROUGH_SLASH_COMMANDS) {
-		const key = normalizeSlashCommandName(command.name).toLowerCase();
-		if (!deduped.has(key)) {
-			deduped.set(key, command);
 		}
 	}
 

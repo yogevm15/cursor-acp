@@ -25,8 +25,6 @@ import {
 	ReadTextFileRequest,
 	ReadTextFileResponse,
 	RequestError,
-	RequestPermissionRequest,
-	RequestPermissionResponse,
 	ResumeSessionRequest,
 	ResumeSessionResponse,
 	SessionConfigOption,
@@ -41,7 +39,6 @@ import {
 	SetSessionModeResponse,
 	SetSessionTitleRequest,
 	SetSessionTitleResponse,
-	ToolCallContent,
 	Usage,
 	WriteTextFileRequest,
 	WriteTextFileResponse,
@@ -69,13 +66,6 @@ import {
 	RejectedToolCall,
 	terminalOutputMode,
 } from "./cursor-event-mapper.js";
-import {
-	CreateNativeSessionOptions,
-	CursorNativeAcpClient,
-	NativeModeId,
-	NativeSessionBackend,
-	NativeSessionCallbacks,
-} from "./cursor-native-acp-client.js";
 import type {
 	ChatCost,
 	CursorPromptRun,
@@ -134,7 +124,6 @@ import {
 	isBuiltInSlashCommand,
 	loadCustomSlashCommands,
 	mergeAvailableSlashCommands,
-	normalizeSlashCommandName,
 	resolveCustomSlashCommandPrompt,
 	resolveSkillSlashCommandPrompt,
 } from "./slash-commands.js";
@@ -143,14 +132,12 @@ import { adapterVersion } from "./version.js";
 import { resolveWorkspaceRoots } from "./workspace-roots.js";
 import { SubagentTracker } from "./subagents.js";
 import {
-	AgentSessionModeId,
 	availableModes,
 	DEFAULT_MODE_ID,
 	getEnvDefaultContext,
 	getEnvDefaultMode,
 	getEnvDefaultModel,
 	getEnvDefaultThinking,
-	isAgentSessionMode,
 	isSteeringEnabled,
 	normalizeModeId,
 	SessionModeId,
@@ -172,11 +159,6 @@ import {
 	sanitizeSessionTitle,
 	sessionFilePath,
 } from "./session-storage.js";
-import {
-	appendAssistantTextFromNativeChunk,
-	recordTurnArtifactsFromNativeSessionUpdate,
-	type TurnArtifact,
-} from "./native-assistant-stream.js";
 import { errorMessage, isObject, Logger, unreachable } from "./utils.js";
 import {
 	continuationPrompt,
@@ -199,145 +181,6 @@ const LOGIN_CHECK_TTL_MS = 5 * 60_000;
 const STEER_SETTLE_TIMEOUT_MS = 5_000;
 /** How long the adapter waits for cancelled runs to end before the process exits. */
 const SHUTDOWN_TIMEOUT_MS = 3_000;
-
-function markdownEscape(text: string): string {
-	let fence = "```";
-	for (const [m] of text.matchAll(/^```+/gm)) {
-		while (m.length >= fence.length) {
-			fence += "`";
-		}
-	}
-	return `${fence}\n${text}${text.endsWith("\n") ? "" : "\n"}${fence}`;
-}
-
-function plainTextContent(text: string): ToolCallContent[] {
-	return [
-		{
-			type: "content",
-			content: {
-				type: "text",
-				text,
-			},
-		},
-	];
-}
-
-type ToolSessionUpdate = Extract<
-	SessionNotification["update"],
-	{ sessionUpdate: "tool_call" } | { sessionUpdate: "tool_call_update" }
->;
-
-type ExecuteToolUpdate = ToolSessionUpdate & {
-	rawInput?: { command?: string; description?: string };
-	rawOutput?: string;
-	_meta?: {
-		terminal_info?: { cwd?: string };
-		terminal_output?: unknown;
-		terminal_exit?: unknown;
-		[key: string]: unknown;
-	};
-};
-
-function summarizeExecuteToolCall(update: ExecuteToolUpdate): ToolCallContent[] | undefined {
-	const rawInput = update.rawInput;
-	if (!rawInput || typeof rawInput !== "object") {
-		return undefined;
-	}
-	const command = typeof rawInput.command === "string" ? rawInput.command : "";
-	if (!command) {
-		return undefined;
-	}
-	const description = typeof rawInput.description === "string" ? rawInput.description : "";
-	const cwd = update._meta?.terminal_info?.cwd;
-	const lines: string[] = [];
-	if (description) {
-		lines.push(description, "");
-	}
-	lines.push("```sh", command, "```");
-	if (typeof cwd === "string" && cwd.length > 0) {
-		lines.push("", `Current directory:`, cwd);
-	}
-	return plainTextContent(lines.join("\n"));
-}
-
-function summarizeExecuteToolResult(update: ExecuteToolUpdate): ToolCallContent[] | undefined {
-	const rawOutput = update.rawOutput;
-	if (typeof rawOutput === "string") {
-		return plainTextContent(markdownEscape(rawOutput || "Command completed with no output."));
-	}
-	return undefined;
-}
-
-function normalizeNativeToolUpdateForClient(
-	update: SessionNotification["update"],
-	clientCapabilities?: ClientCapabilities,
-): SessionNotification["update"] {
-	const supportsTerminalOutput = clientCapabilities?._meta?.["terminal_output"] === true;
-	if (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update") {
-		return update;
-	}
-	const toolUpdate = update as ExecuteToolUpdate;
-	const rawInput = toolUpdate.rawInput;
-	const command =
-		rawInput && typeof rawInput === "object" && typeof rawInput.command === "string"
-			? rawInput.command
-			: "";
-	const hasTerminalMeta = Boolean(
-		toolUpdate._meta?.terminal_info ||
-		toolUpdate._meta?.terminal_output ||
-		toolUpdate._meta?.terminal_exit,
-	);
-	const looksLikeShellTool =
-		command.length > 0 ||
-		hasTerminalMeta ||
-		(update.kind === "execute" && !supportsTerminalOutput);
-	if (!looksLikeShellTool) {
-		return update;
-	}
-
-	const next: ExecuteToolUpdate = { ...toolUpdate };
-	if (update.sessionUpdate === "tool_call") {
-		const content = summarizeExecuteToolCall(next);
-		if (content) {
-			next.content = content;
-		}
-		const command = typeof next.rawInput?.command === "string" ? next.rawInput.command : "";
-		if (command) {
-			next.title = command;
-		}
-	} else {
-		const hasOnlyTerminalContent =
-			Array.isArray(next.content) &&
-			next.content.length > 0 &&
-			next.content.every((item) => item.type === "terminal");
-		if (hasOnlyTerminalContent || !Array.isArray(next.content) || next.content.length === 0) {
-			const content = summarizeExecuteToolResult(next);
-			if (content) {
-				next.content = content;
-			}
-		}
-	}
-
-	if (next._meta && typeof next._meta === "object") {
-		const meta = { ...next._meta };
-		delete meta.terminal_info;
-		delete meta.terminal_output;
-		delete meta.terminal_exit;
-		next._meta = meta;
-	}
-
-	return next as SessionNotification["update"];
-}
-
-function normalizePermissionToolCallTitle(
-	toolCall: RequestPermissionRequest["toolCall"],
-): RequestPermissionRequest["toolCall"] {
-	const rawInput = toolCall.rawInput;
-	const command =
-		isObject(rawInput) && typeof rawInput.command === "string" ? rawInput.command : "";
-
-	return command ? { ...toolCall, title: command } : toolCall;
-}
 
 function appendDebugLog(label: string, value: unknown): void {
 	if (process.env.CURSOR_ACP_DEBUG_LOG !== "1") {
@@ -584,7 +427,7 @@ function withReplyMessageId(
 
 /** True while a turn runs, also between its Cursor runs. */
 function isBusy(session: SessionState): boolean {
-	return Boolean(session.activeTurn || session.activePrompt || session.activeRun);
+	return Boolean(session.activeTurn || session.activeRun);
 }
 
 /** The running turn, when a message sent now can still join it. */
@@ -604,11 +447,6 @@ function promptResponse(
 	usage: Usage | undefined,
 ): PromptResponse {
 	return usage ? { stopReason, usage } : { stopReason };
-}
-
-interface ActivePromptState {
-	assistantTextChunks: string[];
-	turnArtifacts: TurnArtifact[];
 }
 
 interface ActiveRunState {
@@ -672,10 +510,8 @@ export interface SessionState {
 	configuredContextValue?: string;
 	/** Estimated tokens in the context window after the last completed turn. */
 	contextTokensUsed?: number;
-	lastAgentModeId: AgentSessionModeId;
 	/** Set by `session/cancel` for the current turn; a new turn clears it. */
 	cancelled: boolean;
-	activePrompt?: ActivePromptState;
 	activeRun?: ActiveRunState;
 	/** The current `session/prompt` turn, from its first moment, including all of its runs. */
 	activeTurn?: PromptTurn;
@@ -704,21 +540,11 @@ export interface SessionState {
 	activeCompactionId?: string;
 	/** Explicit title set via `session/set_title`. */
 	title?: string;
-	/** Populated from native `session/new` or `session/load` when available. */
-	nativeSessionModels?: LegacySessionModels;
-	/** Populated from the active runner's model catalog. */
-	fallbackSessionModels?: LegacySessionModels;
-	/** Set when `createBackend` attempted native `session/load`: `true` if load worked, `false` if we fell back to `session/new`. */
-	nativeLoadSucceeded?: boolean;
-	nativeAvailableCommands: AvailableCommand[];
+	/** The model picker built from the runner's catalog, for older ACP clients. */
+	models?: LegacySessionModels;
 	customSlashCommands: CustomSlashCommand[];
 	customSkills: CustomSkill[];
-	nativeClient?: NativeSessionBackend;
-	nativeModelId?: string;
-	pendingNativeSessionId?: string;
-	nativeStartPromise?: Promise<void>;
 	configMutationPromise?: Promise<void>;
-	appliedNativeModeId?: NativeModeId;
 	notificationsReady: boolean;
 	pendingNotifications: SessionNotification[];
 	modelCatalog?: CursorModelDescriptor[];
@@ -728,11 +554,6 @@ export interface CursorAcpAgentOptions {
 	runner?: CursorRunner;
 	auth?: CursorAuthClient;
 	logger?: Logger;
-	createNativeClient?: (
-		options: CreateNativeSessionOptions,
-		callbacks: NativeSessionCallbacks,
-	) => NativeSessionBackend;
-	nativeCommand?: string;
 	/** Backoff before each automatic retry of a failed Cursor run; its length caps the retries. */
 	promptRetryDelaysMs?: readonly number[];
 	/** Delays after a turn at which the session cost is read. */
@@ -751,11 +572,6 @@ export class CursorAcpAgent {
 	private readonly runner: CursorRunner;
 	private readonly auth: CursorAuthClient;
 	private readonly logger: Logger;
-	private readonly createNativeClient: (
-		options: CreateNativeSessionOptions,
-		callbacks: NativeSessionCallbacks,
-	) => NativeSessionBackend;
-	private readonly nativeCommand?: string;
 	private readonly promptRetryDelaysMs: readonly number[];
 	private readonly costRefreshDelaysMs: readonly number[];
 	/** Time until which the last successful login check is valid. */
@@ -768,12 +584,8 @@ export class CursorAcpAgent {
 		this.logger = options.logger ?? console;
 		this.runner = options.runner ?? new CursorSdkRunner(undefined, this.logger);
 		this.auth = options.auth ?? new CursorAuth();
-		this.nativeCommand = options.nativeCommand;
 		this.promptRetryDelaysMs = options.promptRetryDelaysMs ?? DEFAULT_PROMPT_RETRY_DELAYS_MS;
 		this.costRefreshDelaysMs = options.costRefreshDelaysMs ?? DEFAULT_COST_REFRESH_DELAYS_MS;
-		this.createNativeClient =
-			options.createNativeClient ??
-			((nativeOptions, callbacks) => new CursorNativeAcpClient(nativeOptions, callbacks));
 	}
 
 	async initialize(request: InitializeRequest): Promise<InitializeResponse> {
@@ -1113,11 +925,8 @@ export class CursorAcpAgent {
 			await this.replayStoredSessionHistory(session, filePath);
 			return {
 				modes: availableModes(session.modeId),
-				models: session.nativeSessionModels ?? response.models,
-				configOptions: this.buildConfigOptions(
-					session,
-					session.nativeSessionModels ?? response.models,
-				),
+				models: response.models,
+				configOptions: this.buildConfigOptions(session, response.models),
 			};
 		});
 	}
@@ -1283,10 +1092,8 @@ export class CursorAcpAgent {
 			configuredThinkingLevel,
 			configuredFastValue,
 			configuredContextValue,
-			lastAgentModeId: isAgentSessionMode(modeId) ? modeId : "auto-review",
 			cancelled: false,
 			cancelGeneration: 0,
-			nativeAvailableCommands: [],
 			customSlashCommands: [],
 			customSkills: [],
 			notificationsReady: false,
@@ -1439,7 +1246,7 @@ export class CursorAcpAgent {
 	 */
 	private steerableMessage(session: SessionState, message: UserMessage): UserMessage | undefined {
 		const slash = parseLeadingSlashCommand(message.text);
-		if (!slash.hasSlash || this.hasNativeSlashCommand(session, slash.command)) {
+		if (!slash.hasSlash) {
 			return message;
 		}
 		if (isBuiltInSlashCommand(slash.command)) {
@@ -1618,7 +1425,7 @@ export class CursorAcpAgent {
 		message: UserMessage,
 	): Promise<UserMessage | undefined> {
 		const slash = parseLeadingSlashCommand(message.text);
-		if (!slash.hasSlash || this.hasNativeSlashCommand(session, slash.command)) {
+		if (!slash.hasSlash) {
 			return message;
 		}
 
@@ -1648,7 +1455,6 @@ export class CursorAcpAgent {
 				session.modelId = modelId;
 				session.configuredModelId = modelId;
 				this.syncModelParameters(session);
-				await this.applyNativeModelIfConnected(session);
 				await this.persistSessionMeta(session);
 				await this.emitOrQueueNotification(session, {
 					sessionId: session.sessionId,
@@ -1791,7 +1597,6 @@ export class CursorAcpAgent {
 		session.cancelGeneration += 1;
 		session.retryWait?.abort();
 		session.activeRun?.cancel();
-		await session.nativeClient?.cancel();
 	}
 
 	/** Cancels the turn of a session and waits a short time for it to end. */
@@ -1817,7 +1622,6 @@ export class CursorAcpAgent {
 		session.costRefreshAbort?.abort();
 		session.costRefreshAbort = undefined;
 		await this.stopSession(session);
-		await session.nativeClient?.close();
 		if (session.backendSessionId) {
 			try {
 				await this.runner.closeChat?.(session.backendSessionId);
@@ -1836,7 +1640,6 @@ export class CursorAcpAgent {
 			session.costRefreshAbort = undefined;
 		}
 		await Promise.all(sessions.map(async (session) => await this.stopSession(session)));
-		await Promise.all(sessions.map(async (session) => await session.nativeClient?.close()));
 		await this.runner.dispose?.();
 	}
 
@@ -1855,7 +1658,6 @@ export class CursorAcpAgent {
 			session.modelId = normalizeModelId(params.modelId);
 			session.configuredModelId = session.modelId;
 			this.syncModelParameters(session);
-			await this.applyNativeModelIfConnected(session);
 			await this.persistSessionMeta(session);
 			return {};
 		});
@@ -2013,7 +1815,6 @@ export class CursorAcpAgent {
 			session.modelId = normalizeModelId(value);
 			session.configuredModelId = session.modelId;
 			this.syncModelParameters(session);
-			await this.applyNativeModelIfConnected(session);
 			await this.persistSessionMeta(session);
 			return { configOptions: this.buildConfigOptions(session) };
 		}
@@ -2047,7 +1848,6 @@ export class CursorAcpAgent {
 			session.fastValue = value;
 			session.configuredFastValue = value;
 			this.syncModelParameters(session);
-			await this.applyNativeModelIfConnected(session);
 			await this.persistSessionMeta(session);
 			return { configOptions: this.buildConfigOptions(session) };
 		}
@@ -2084,7 +1884,6 @@ export class CursorAcpAgent {
 			session.thinkingLevel = value;
 			session.configuredThinkingLevel = value;
 			this.syncModelParameters(session);
-			await this.applyNativeModelIfConnected(session);
 			await this.persistSessionMeta(session);
 			return { configOptions: this.buildConfigOptions(session) };
 		}
@@ -2121,7 +1920,6 @@ export class CursorAcpAgent {
 			session.contextValue = value;
 			session.configuredContextValue = value;
 			this.syncModelParameters(session);
-			await this.applyNativeModelIfConnected(session);
 			await this.persistSessionMeta(session);
 			return { configOptions: this.buildConfigOptions(session) };
 		}
@@ -2147,32 +1945,6 @@ export class CursorAcpAgent {
 			if (session.configMutationPromise === drain) {
 				session.configMutationPromise = undefined;
 			}
-		}
-	}
-
-	private async applyNativeModelIfConnected(session: SessionState): Promise<void> {
-		if (!session.nativeClient?.alive || !session.backendSessionId || !session.modelId) {
-			return;
-		}
-		if (session.nativeModelId === session.modelId) {
-			return;
-		}
-
-		try {
-			await session.nativeClient.setNativeModel(session.modelId);
-			session.nativeModelId = session.modelId;
-			if (session.nativeSessionModels) {
-				session.nativeSessionModels.currentModelId = session.modelId;
-			}
-			if (session.fallbackSessionModels) {
-				session.fallbackSessionModels.currentModelId = session.modelId;
-			}
-		} catch (error) {
-			session.nativeModelId = undefined;
-			this.logger.warn?.(
-				"[cursor-acp] Native ACP did not accept model update; will apply on next prompt",
-				error,
-			);
 		}
 	}
 
@@ -2230,7 +2002,6 @@ export class CursorAcpAgent {
 		/** Backend chats the session used before; defaults to the preferred backend chat. */
 		costChatIds?: string[];
 		title?: string;
-		warmNativeBackend?: boolean;
 	}): Promise<ExtendedNewSessionResponse> {
 		const previous = this.sessions[params.sessionId];
 		if (previous) {
@@ -2256,16 +2027,13 @@ export class CursorAcpAgent {
 			configuredThinkingLevel,
 			configuredFastValue,
 			configuredContextValue,
-			lastAgentModeId: isAgentSessionMode(modeId) ? modeId : "auto-review",
 			cancelled: false,
 			cancelGeneration: 0,
-			nativeAvailableCommands: [],
 			customSlashCommands: [],
 			customSkills: [],
 			notificationsReady: false,
 			pendingNotifications: [],
 			backendSessionId: params.preferredBackendSessionId,
-			pendingNativeSessionId: params.preferredBackendSessionId,
 			historyPromptPrefix: params.historyPromptPrefix,
 			costChatIds: new Set(
 				params.costChatIds ??
@@ -2278,12 +2046,12 @@ export class CursorAcpAgent {
 		this.sessions[session.sessionId] = session;
 
 		await this.loadSessionSlashExtensions(session);
-		const fallbackModels = await this.getAvailableModels(session);
-		session.fallbackSessionModels = fallbackModels;
+		const models = await this.getAvailableModels(session);
+		session.models = models;
 		if (params.initialConfigOptions?.length) {
 			await this.applyInitialConfigOptions(session, params.initialConfigOptions);
 			if (session.modelId) {
-				fallbackModels.currentModelId = session.modelId;
+				models.currentModelId = session.modelId;
 			}
 		}
 		await this.emitOrQueueNotification(session, {
@@ -2293,9 +2061,6 @@ export class CursorAcpAgent {
 				availableCommands: this.availableCommandsForSession(session),
 			},
 		});
-		if (params.warmNativeBackend) {
-			this.startNativeBackendWarmup(session);
-		}
 		session.notificationsReady = true;
 		setTimeout(() => {
 			void this.flushPendingNotifications(session).catch((error: unknown) => {
@@ -2305,12 +2070,9 @@ export class CursorAcpAgent {
 
 		return {
 			sessionId: session.sessionId,
-			models: session.nativeSessionModels ?? fallbackModels,
+			models: models,
 			modes: availableModes(session.modeId),
-			configOptions: this.buildConfigOptions(
-				session,
-				session.nativeSessionModels ?? fallbackModels,
-			),
+			configOptions: this.buildConfigOptions(session, models),
 		};
 	}
 
@@ -2426,42 +2188,6 @@ export class CursorAcpAgent {
 		}
 	}
 
-	private startNativeBackendWarmup(session: SessionState): void {
-		if (session.nativeClient?.alive || session.nativeStartPromise) {
-			return;
-		}
-
-		session.nativeStartPromise = this.maybeWarmNativeBackendOnSessionCreate(session).finally(
-			() => {
-				session.nativeStartPromise = undefined;
-			},
-		);
-	}
-
-	private async maybeWarmNativeBackendOnSessionCreate(session: SessionState): Promise<void> {
-		try {
-			const status = await this.auth.status();
-			if (!status.loggedIn) {
-				return;
-			}
-		} catch (error) {
-			this.logger.warn?.(
-				"[cursor-acp] Unable to determine auth status during session creation",
-				error,
-			);
-			return;
-		}
-
-		try {
-			await this.createBackend(session);
-		} catch (error) {
-			this.logger.warn?.(
-				"[cursor-acp] Unable to warm native ACP backend during session creation",
-				error,
-			);
-		}
-	}
-
 	private extractRequestedInitialMode(params: NewSessionRequest): SessionModeId | undefined {
 		return pickNormalizedModeId(...modeCandidatesFrom(looseSessionDefaults(params)));
 	}
@@ -2515,252 +2241,11 @@ export class CursorAcpAgent {
 		};
 	}
 
-	private async createBackend(
-		session: SessionState,
-		options?: { loadNativeSessionId?: string },
-	): Promise<void> {
-		const requestedModelId = session.modelId;
-		const nativeClient = this.createNativeClient(
-			{
-				clientCapabilities: this.clientCapabilities,
-				command: this.nativeCommand,
-				cwd: session.cwd,
-				logger: this.logger,
-				mcpServers: session.mcpServers,
-				modelId: session.modelId,
-			},
-			{
-				onSessionUpdate: async (notification) => {
-					await this.handleNativeSessionUpdate(session, notification);
-				},
-				onRequestPermission: async (request) => {
-					return await this.handleNativePermissionRequest(session, request);
-				},
-				onExtMethod: async (method, params) => {
-					return await this.client.extMethod(
-						method,
-						this.rewriteNativeExtensionParams(session, params),
-					);
-				},
-				onExtNotification: async (method, params) => {
-					await this.client.extNotification(
-						method,
-						this.rewriteNativeExtensionParams(session, params),
-					);
-				},
-				onReadTextFile: async (request) => await this.client.readTextFile(request),
-				onWriteTextFile: async (request) => await this.client.writeTextFile(request),
-				onUnexpectedClose: (error) => {
-					if (session.nativeClient === nativeClient) {
-						session.nativeClient = undefined;
-						session.backendSessionId = undefined;
-						session.nativeModelId = undefined;
-					}
-					this.logger.error("[cursor-acp] native ACP backend closed", error);
-					void this.emitNotice(
-						session,
-						"warning",
-						"Cursor backend stopped unexpectedly",
-						`${error.message}. The adapter starts a new backend on the next request.`,
-					);
-				},
-			},
-		);
-
-		session.nativeClient = nativeClient;
-
-		const loadId = options?.loadNativeSessionId ?? session.pendingNativeSessionId;
-
-		if (loadId) {
-			try {
-				const loaded = await nativeClient.loadSessionBackend(loadId);
-				if (!this.isCurrentNativeClient(session, nativeClient)) {
-					await nativeClient.close();
-					return;
-				}
-				session.backendSessionId = loadId;
-				session.pendingNativeSessionId = undefined;
-				session.nativeModelId = requestedModelId;
-				await this.applyNativeSessionModelsAndModes(session, loaded);
-				session.nativeLoadSucceeded = true;
-			} catch (error) {
-				if (!this.isCurrentNativeClient(session, nativeClient)) {
-					return;
-				}
-				this.logger.warn?.(
-					"[cursor-acp] Native session/load failed; starting a new native session",
-					error,
-				);
-				await this.emitNotice(
-					session,
-					"warning",
-					"Cursor session not restored",
-					`${errorMessage(error)}. The adapter started a new Cursor session, so earlier context can be missing.`,
-				);
-				session.nativeLoadSucceeded = false;
-				const response = await nativeClient.createSessionBackend();
-				if (!this.isCurrentNativeClient(session, nativeClient)) {
-					await nativeClient.close();
-					return;
-				}
-				session.backendSessionId = response.sessionId;
-				session.pendingNativeSessionId = undefined;
-				session.nativeModelId = requestedModelId;
-				await this.applyNativeSessionModelsAndModes(session, response);
-			}
-		} else {
-			const response = await nativeClient.createSessionBackend();
-			if (!this.isCurrentNativeClient(session, nativeClient)) {
-				await nativeClient.close();
-				return;
-			}
-			session.backendSessionId = response.sessionId;
-			session.pendingNativeSessionId = undefined;
-			session.nativeModelId = requestedModelId;
-			await this.applyNativeSessionModelsAndModes(session, response);
-		}
-
-		try {
-			await this.persistSessionMeta(session);
-		} catch (error) {
-			this.logger.error("[cursor-acp] Failed to record session meta", error);
-		}
-
-		await this.applyNativeModeAfterConnect(session, nativeClient);
-	}
-
-	private isCurrentNativeClient(
-		session: SessionState,
-		nativeClient: NativeSessionBackend,
-	): boolean {
-		return session.nativeClient === nativeClient && nativeClient.alive;
-	}
-
-	private async applyNativeSessionModelsAndModes(
-		session: SessionState,
-		loaded: {
-			models?: LegacySessionModels;
-			modes?: NewSessionResponse["modes"];
-		},
-	): Promise<void> {
-		if (loaded.models) {
-			let listedModels: CursorModelDescriptor[] = [];
-			try {
-				listedModels = await this.runner.listModels();
-			} catch (error) {
-				this.logger.warn?.("[cursor-acp] Unable to refresh the full model list", error);
-			}
-
-			const modelCatalog = withCliModelParameters(
-				mergeModelCatalogs(
-					listedModels.length > 0
-						? listedModels
-						: loaded.models.availableModels.map((model) => ({
-								modelId: normalizeModelId(model.modelId),
-								name: model.name,
-								current: loaded.models?.currentModelId === model.modelId,
-							})),
-					session.modelCatalog,
-				),
-			);
-			session.modelCatalog = modelCatalog;
-
-			const availableModels =
-				modelCatalog.length > 0
-					? modelCatalog.map((model) => ({
-							modelId: model.modelId,
-							name: this.modelDisplayName(model.modelId, model.name),
-							description: this.modelHoverDescription(model.modelId, model.name),
-						}))
-					: [
-							...new Map(
-								(loaded.models.availableModels ?? []).map((model) => {
-									const normalizedModelId = normalizeModelId(model.modelId);
-									return [
-										normalizedModelId,
-										{
-											modelId: normalizedModelId,
-											name: this.modelDisplayName(
-												normalizedModelId,
-												model.name,
-											),
-											description: this.modelHoverDescription(
-												normalizedModelId,
-												model.description ?? model.name,
-											),
-										},
-									];
-								}),
-							).values(),
-						];
-
-			const resolvedConfiguredModelId = resolveModelId(
-				session.configuredModelId,
-				modelCatalog,
-			);
-			if (resolvedConfiguredModelId) {
-				session.configuredModelId = resolvedConfiguredModelId;
-			}
-			const resolvedSessionModelId = resolveModelId(session.modelId, modelCatalog);
-			const resolvedNativeCurrentModelId = resolveModelId(
-				loaded.models.currentModelId,
-				modelCatalog,
-			);
-
-			const currentModelId =
-				resolvedConfiguredModelId ??
-				resolvedNativeCurrentModelId ??
-				modelCatalog.find((model) => model.current)?.modelId ??
-				resolvedSessionModelId ??
-				availableModels[0]?.modelId;
-
-			session.nativeSessionModels = {
-				...loaded.models,
-				currentModelId,
-				availableModels,
-			};
-			if (currentModelId) {
-				session.modelId = currentModelId;
-			}
-			this.syncModelParameters(session);
-			if (session.nativeSessionModels && session.modelId) {
-				session.nativeSessionModels.currentModelId = session.modelId;
-			}
-		}
-
-		if (loaded.modes?.currentModeId) {
-			if (
-				loaded.modes.currentModeId !== "agent" ||
-				(session.modeId !== "ask" && session.modeId !== "plan")
-			) {
-				const translated = this.translateNativeMode(session, loaded.modes.currentModeId);
-				session.modeId = translated;
-				if (isAgentSessionMode(translated)) {
-					session.lastAgentModeId = translated;
-				}
-			}
-		}
-	}
-
-	private async applyNativeModeAfterConnect(
-		session: SessionState,
-		nativeClient: NativeSessionBackend,
-	): Promise<void> {
-		if (session.modeId === "ask" || session.modeId === "plan") {
-			const nativeMode = this.modeToNativeMode(session.modeId);
-			if (session.appliedNativeModeId === nativeMode) {
-				return;
-			}
-			await nativeClient.setNativeMode(nativeMode);
-			session.appliedNativeModeId = nativeMode;
-		}
-	}
-
 	private buildResumeResponse(
 		session: SessionState,
 		fallback: ExtendedNewSessionResponse,
 	): ExtendedResumeSessionResponse {
-		const models = session.nativeSessionModels ?? fallback.models;
+		const models = fallback.models;
 		return {
 			models,
 			modes: availableModes(session.modeId),
@@ -2801,46 +2286,6 @@ export class CursorAcpAgent {
 				});
 			}, 0);
 		}
-	}
-
-	private async ensureBackend(session: SessionState): Promise<void> {
-		if (session.nativeStartPromise) {
-			await session.nativeStartPromise;
-			if (session.nativeClient?.alive) {
-				if (!session.modelId || session.nativeModelId === session.modelId) {
-					return;
-				}
-				await this.applyNativeModelIfConnected(session);
-				return;
-			}
-		}
-
-		if (session.nativeClient?.alive) {
-			if (session.modelId && session.nativeModelId !== session.modelId) {
-				await this.applyNativeModelIfConnected(session);
-			}
-			return;
-		}
-
-		await this.createBackend(session, {
-			loadNativeSessionId: session.pendingNativeSessionId,
-		});
-	}
-
-	private async restartBackend(session: SessionState): Promise<void> {
-		if (session.activePrompt) {
-			throw RequestError.invalidParams(
-				undefined,
-				"Cannot restart backend during an active prompt",
-			);
-		}
-
-		session.nativeStartPromise = undefined;
-		await session.nativeClient?.close();
-		session.nativeClient = undefined;
-		session.backendSessionId = undefined;
-		session.nativeModelId = undefined;
-		await this.createBackend(session);
 	}
 
 	private async getAvailableModels(session: SessionState) {
@@ -2891,8 +2336,7 @@ export class CursorAcpAgent {
 
 	private buildConfigOptions(
 		session: SessionState,
-		models: LegacySessionModels | undefined = session.nativeSessionModels ??
-			session.fallbackSessionModels,
+		models: LegacySessionModels | undefined = session.models,
 	): SessionConfigOption[] {
 		const modeState = availableModes(session.modeId);
 		const configOptions: SessionConfigOption[] = [
@@ -3147,10 +2591,6 @@ export class CursorAcpAgent {
 
 	private modelHoverDescription(modelId: string, baseDescription: string): string {
 		return `${baseDescription} (id: ${modelId})`;
-	}
-
-	private modelDisplayName(_modelId: string, name: string): string {
-		return name;
 	}
 
 	private async summarizeSession(session: SessionState): Promise<string> {
@@ -3703,54 +3143,6 @@ export class CursorAcpAgent {
 		}
 	}
 
-	private async handleNativeSessionUpdate(
-		session: SessionState,
-		notification: SessionNotification,
-	): Promise<void> {
-		appendDebugLog("native.update.raw", notification.update);
-		const update = normalizeNativeToolUpdateForClient(
-			notification.update,
-			this.clientCapabilities,
-		);
-		appendDebugLog("native.update.normalized", update);
-
-		if (session.activePrompt) {
-			appendAssistantTextFromNativeChunk(update, session.activePrompt.assistantTextChunks);
-			recordTurnArtifactsFromNativeSessionUpdate(session.activePrompt.turnArtifacts, update);
-		}
-
-		if (update.sessionUpdate === "current_mode_update") {
-			const translatedMode = this.translateNativeMode(session, update.currentModeId);
-			this.setSessionModeState(session, translatedMode);
-			await this.persistSessionMeta(session);
-			await this.emitOrQueueNotification(session, {
-				sessionId: session.sessionId,
-				update: {
-					sessionUpdate: "current_mode_update",
-					currentModeId: translatedMode,
-				},
-			});
-			return;
-		}
-
-		if (update.sessionUpdate === "available_commands_update") {
-			session.nativeAvailableCommands = update.availableCommands ?? [];
-			await this.emitOrQueueNotification(session, {
-				sessionId: session.sessionId,
-				update: {
-					sessionUpdate: "available_commands_update",
-					availableCommands: this.availableCommandsForSession(session),
-				},
-			});
-			return;
-		}
-
-		await this.emitOrQueueNotification(session, {
-			sessionId: session.sessionId,
-			update,
-		});
-	}
-
 	private async emitOrQueueNotification(
 		session: SessionState,
 		notification: SessionNotification,
@@ -3806,148 +3198,17 @@ export class CursorAcpAgent {
 		}
 	}
 
-	private hasNativeSlashCommand(session: SessionState, commandName: string): boolean {
-		const normalized = normalizeSlashCommandName(commandName).toLowerCase();
-		return session.nativeAvailableCommands.some(
-			(command) => normalizeSlashCommandName(command.name).toLowerCase() === normalized,
-		);
-	}
-
 	private availableCommandsForSession(session: SessionState): AvailableCommand[] {
-		return mergeAvailableSlashCommands(
-			session.nativeAvailableCommands,
-			session.customSlashCommands,
-			session.customSkills,
-		);
-	}
-
-	/**
-	 * Native `cursor-agent acp` uses the backend session id in payloads; the outer ACP client
-	 * only knows the wrapper session id. Rewrite when the id is missing or matches the backend.
-	 */
-	private rewriteNativeExtensionParams(
-		session: SessionState,
-		params: Record<string, unknown>,
-	): Record<string, unknown> {
-		const sid = params.sessionId;
-		const backendId = session.backendSessionId;
-		if (
-			sid === undefined ||
-			(typeof sid === "string" && backendId !== undefined && sid === backendId)
-		) {
-			return { ...params, sessionId: session.sessionId };
-		}
-
-		return { ...params };
-	}
-
-	private async handleNativePermissionRequest(
-		session: SessionState,
-		request: RequestPermissionRequest,
-	): Promise<RequestPermissionResponse> {
-		if (session.cancelled) {
-			return { outcome: { outcome: "cancelled" } };
-		}
-
-		if (session.modeId === "yolo") {
-			return this.approvePermissionRequest(request);
-		}
-
-		return await this.client.requestPermission({
-			...request,
-			sessionId: session.sessionId,
-			toolCall: normalizePermissionToolCallTitle(request.toolCall),
-		});
-	}
-
-	private approvePermissionRequest(request: RequestPermissionRequest): RequestPermissionResponse {
-		const normalizedKinds = request.options.map((option) => ({
-			optionId: option.optionId,
-			kind: option.kind.replace(/-/g, "_"),
-		}));
-
-		const allowAlways = normalizedKinds.find((option) => option.kind === "allow_always");
-		if (allowAlways) {
-			return {
-				outcome: {
-					outcome: "selected",
-					optionId: allowAlways.optionId,
-				},
-			};
-		}
-
-		const allowOnce = normalizedKinds.find((option) => option.kind === "allow_once");
-		if (allowOnce) {
-			return {
-				outcome: {
-					outcome: "selected",
-					optionId: allowOnce.optionId,
-				},
-			};
-		}
-
-		const fallback = request.options.find((option) => option.kind.startsWith("allow"));
-		if (!fallback) {
-			throw RequestError.internalError(
-				undefined,
-				"Native ACP permission request did not expose an allow option",
-			);
-		}
-
-		return {
-			outcome: {
-				outcome: "selected",
-				optionId: fallback.optionId,
-			},
-		};
-	}
-
-	private modeToNativeMode(modeId: SessionModeId): NativeModeId {
-		switch (modeId) {
-			case "default":
-			case "auto-review":
-			case "yolo":
-				return "agent";
-			case "ask":
-				return "ask";
-			case "plan":
-				return "plan";
-		}
-	}
-
-	private translateNativeMode(session: SessionState, nativeModeId: string): SessionModeId {
-		switch (nativeModeId) {
-			case "agent":
-				return session.lastAgentModeId;
-			case "ask":
-				return "ask";
-			case "plan":
-				return "plan";
-			default:
-				return session.modeId;
-		}
+		return mergeAvailableSlashCommands(session.customSlashCommands, session.customSkills);
 	}
 
 	private async applySessionMode(session: SessionState, modeId: SessionModeId): Promise<void> {
-		const canSetNativeMode =
-			session.nativeClient?.alive &&
-			!(session.nativeStartPromise && !session.backendSessionId);
-
-		if (canSetNativeMode) {
-			const nativeMode = this.modeToNativeMode(modeId);
-			await session.nativeClient!.setNativeMode(nativeMode);
-			session.appliedNativeModeId = nativeMode;
-		}
-
 		this.setSessionModeState(session, modeId);
 		await this.persistSessionMeta(session);
 	}
 
 	private setSessionModeState(session: SessionState, modeId: SessionModeId): void {
 		session.modeId = modeId;
-		if (isAgentSessionMode(modeId)) {
-			session.lastAgentModeId = modeId;
-		}
 	}
 
 	private async persistSessionMeta(session: SessionState): Promise<void> {
@@ -3970,11 +3231,4 @@ export class CursorAcpAgent {
 
 		return session;
 	}
-}
-
-export function maybeEmitSessionUpdate(
-	client: CursorAcpClient,
-	notification: SessionNotification,
-): Promise<void> {
-	return client.sessionUpdate(notification);
 }

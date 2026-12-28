@@ -12,12 +12,6 @@ export const LEGACY_MODE_ALIASES = {
 type AdvertisedModeId = (typeof ADVERTISED_MODE_IDS)[number];
 export type SessionModeId = "default" | AdvertisedModeId;
 
-export type AgentSessionModeId = Extract<SessionModeId, "default" | "auto-review" | "yolo">;
-
-export function isAgentSessionMode(modeId: SessionModeId): modeId is AgentSessionModeId {
-	return modeId === "default" || modeId === "auto-review" || modeId === "yolo";
-}
-
 export const DEFAULT_MODE_ID: SessionModeId = "auto-review";
 
 export function getEnvDefaultMode(): SessionModeId | undefined {
