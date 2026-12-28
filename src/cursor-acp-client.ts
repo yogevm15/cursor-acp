@@ -11,7 +11,11 @@ import type {
 /** Client surface used by {@link CursorAcpAgent}. */
 export type CursorAcpClient = {
 	sessionUpdate(params: SessionNotification): Promise<void>;
-	requestPermission(params: RequestPermissionRequest): Promise<RequestPermissionResponse>;
+	/** An abort of `signal` withdraws the request and rejects at once. */
+	requestPermission(
+		params: RequestPermissionRequest,
+		signal?: AbortSignal,
+	): Promise<RequestPermissionResponse>;
 	readTextFile(params: ReadTextFileRequest): Promise<ReadTextFileResponse>;
 	writeTextFile(params: WriteTextFileRequest): Promise<WriteTextFileResponse>;
 	extMethod(method: string, params: Record<string, unknown>): Promise<Record<string, unknown>>;

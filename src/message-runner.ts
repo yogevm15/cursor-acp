@@ -253,7 +253,7 @@ export class MessageRunner {
 		const subtype = typeof resultEvent.subtype === "string" ? resultEvent.subtype : "";
 		const isError = resultEvent.is_error === true;
 		if (subtype === "success" && !isError) {
-			session.historyPromptPrefix = undefined;
+			await this.markHistoryReceived(session);
 			return result("end_turn");
 		}
 
@@ -289,6 +289,14 @@ export class MessageRunner {
 		}
 	}
 
+	/** From now on the Cursor agent has the earlier history, so its ID can be saved. */
+	private async markHistoryReceived(session: SessionState): Promise<void> {
+		if (session.historyPromptPrefix) {
+			session.historyPromptPrefix = undefined;
+			await persistSessionMeta(session);
+		}
+	}
+
 	private async handleRunEvent(
 		session: SessionState,
 		turn: PromptTurn,
@@ -321,7 +329,7 @@ export class MessageRunner {
 
 		// Any model output means the model received the history; a retry must not resend it.
 		if (event.type !== "system" && event.type !== "result") {
-			session.historyPromptPrefix = undefined;
+			await this.markHistoryReceived(session);
 		}
 		if (event.type === "tool_call" && event.subtype !== "updated") {
 			progress.toolsRan = true;

@@ -105,6 +105,6 @@ export function withDefaultSettings(
 		modelId,
 		thinkingLevel: settings.thinkingLevel ?? named.thinkingLevel ?? defaults.thinkingLevel,
 		fastValue: settings.fastValue ?? named.fastValue ?? defaults.fastValue,
-		contextValue: settings.contextValue ?? defaults.contextValue,
+		contextValue: settings.contextValue ?? named.contextValue ?? defaults.contextValue,
 	};
 }

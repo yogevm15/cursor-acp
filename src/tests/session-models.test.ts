@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { CursorModelDescriptor } from "../model-types.js";
 import {
 	createAgentTestHarness,
+	historyLines,
 	isAgentText,
 	startSession,
 	useTempConfigDir,
@@ -151,6 +152,18 @@ describe("picking a model", () => {
 		});
 	});
 
+	it("reads the values of a CLI id that the SDK does not list", async () => {
+		const { agent, client, prompt, sessionId } = await startSession({ models: SDK_MODELS });
+		await prompt("/model gpt-5.6-high-fast");
+
+		expect(client.updates.some(isAgentText("Model set to gpt-5.6"))).toBe(true);
+		expect(getSessionState(agent, sessionId)).toMatchObject({
+			modelId: "gpt-5.6",
+			thinkingLevel: "high",
+			fastValue: "true",
+		});
+	});
+
 	it("answers /model with the model that is selected", async () => {
 		const { client, prompt } = await startSession({ models: SDK_MODELS });
 		await prompt("/model gpt-5.6-fast");
@@ -245,6 +258,24 @@ describe("bracket values in the default model", () => {
 		const expected = { model: "gpt-5.6", thinking: "high", fast: "true", context: "200k" };
 		expect(session).toMatchObject(expected);
 		expect(options).toMatchObject(expected);
+	});
+
+	it("can name the context window", async () => {
+		const { session, options } = await open({
+			default_model: "gpt-5.6[context=1m,reasoning=high]",
+			default_context: "200k",
+		});
+		const expected = { model: "gpt-5.6", thinking: "high", context: "1m" };
+		expect(session).toMatchObject(expected);
+		expect(options).toMatchObject(expected);
+	});
+
+	it("can come from a CLI id, and lose against an explicit value", async () => {
+		const { session } = await open(
+			{ default_model: "gpt-5.6-high-fast" },
+			{ default_config_options: { fast: false } },
+		);
+		expect(session).toMatchObject({ model: "gpt-5.6", thinking: "high", fast: "false" });
 	});
 
 	it("are read when only the fast value is given", async () => {
@@ -419,8 +450,21 @@ describe("/model while the models cannot be listed", () => {
 		expect(getSessionState(agent, sessionId).modelId).toBe("gpt-5.6");
 	});
 
-	it("fails when the session knows no models", async () => {
-		const { prompt } = await startSession(unreliableModelList(SDK_MODELS));
-		await expect(prompt("/model gpt-5.6")).rejects.toThrow("offline");
-	});
+	it.each(["/model", "/model gpt-5.6"])(
+		"answers %s with the reason when the session knows no models",
+		async (command) => {
+			const { client, prompt, sessionId } = await startSession(
+				unreliableModelList(SDK_MODELS),
+			);
+			await expect(prompt(command)).resolves.toEqual({ stopReason: "end_turn" });
+
+			const reply =
+				"Current model: auto\nUnable to list models: offline\nIf you are not logged in, run /login.";
+			expect(client.updates.some(isAgentText(reply))).toBe(true);
+			expect(await historyLines("/tmp/project", sessionId)).toEqual([
+				`user: ${command}`,
+				`assistant: ${reply}`,
+			]);
+		},
+	);
 });

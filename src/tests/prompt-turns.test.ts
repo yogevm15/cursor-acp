@@ -1,9 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 import type { CursorStreamEvent, SummarizeChatOptions } from "../cursor-runner.js";
+import type { CursorModelDescriptor } from "../model-types.js";
 import { findSessionFile, readSessionMeta, sessionFilePath } from "../session-storage.js";
 import {
 	assistantText,
 	chunkMessageIds,
+	deferred,
 	failedResult,
 	historyLines,
 	isAgentText,
@@ -15,20 +17,14 @@ import {
 	updateKinds,
 	usage,
 	useTempConfigDir,
+	waitForScheduledUpdates,
+	withoutLongWaits,
 } from "./agent-test-harness.js";
 import { getSessionState } from "./test-support.js";
 
 useTempConfigDir();
 
 type Session = Awaited<ReturnType<typeof startSession>>;
-
-function deferred() {
-	let resolve!: () => void;
-	const promise = new Promise<void>((settle) => {
-		resolve = settle;
-	});
-	return { promise, resolve };
-}
 
 /** Resolves when the signal is aborted, like an SDK call that supports cancellation. */
 async function rejectOnAbort(signal: AbortSignal | undefined): Promise<never> {
@@ -74,6 +70,66 @@ describe("cancellation before the Cursor run starts", () => {
 		await expect(session.prompt("clean up")).resolves.toEqual({ stopReason: "cancelled" });
 
 		expect(legacyPromptCalls).toHaveLength(1);
+	});
+});
+
+describe("a model list that does not answer during a turn", () => {
+	/** The first list fails, so that the session knows only Auto. The later ones never answer. */
+	async function startWithSilentModelList(auth: Parameters<typeof startSession>[0] = {}) {
+		const listModels = vi.fn<() => Promise<CursorModelDescriptor[]>>();
+		listModels.mockRejectedValueOnce(new Error("offline"));
+		let answer!: (models: CursorModelDescriptor[]) => void;
+		listModels.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+		const session = await startSession({ ...auth, listModels });
+		return { ...session, listModels, answer };
+	}
+
+	it.each(["hello", "/login", "/model"])("does not delay a cancellation of %s", async (text) => {
+		let loggedIn = text !== "/login";
+		const { agent, sessionId, prompt, listModels, legacyPromptCalls } =
+			await startWithSilentModelList({
+				auth: {
+					status: async () =>
+						loggedIn
+							? { loggedIn, account: "u@e", raw: "" }
+							: { loggedIn: false, raw: "" },
+					login: async () => {
+						loggedIn = true;
+						return { code: 0, stdout: "", stderr: "" };
+					},
+				},
+			});
+
+		const turn = prompt(text);
+		await vi.waitFor(() => expect(listModels).toHaveBeenCalledTimes(2));
+		await agent.cancel({ sessionId });
+
+		await expect(turn).resolves.toEqual({ stopReason: "cancelled" });
+		expect(legacyPromptCalls).toHaveLength(0);
+	});
+
+	it("starts the run after a short wait and uses a late list only after the turn", async () => {
+		const session = await startWithSilentModelList();
+		const { agent, sessionId, answer, legacyPromptCalls } = session;
+		const release = deferred();
+		session.setLegacyPromptHandler(async () => {
+			await release.promise;
+			return successResult();
+		});
+
+		let turn!: ReturnType<typeof session.prompt>;
+		await withoutLongWaits(async () => {
+			turn = session.prompt("hello");
+			await vi.waitFor(() => expect(legacyPromptCalls).toHaveLength(1));
+		});
+		answer([{ modelId: "gpt-5.6", name: "GPT-5.6" }]);
+		await waitForScheduledUpdates();
+		expect(getSessionState(agent, sessionId).modelCatalog).toHaveLength(1);
+
+		release.resolve();
+		await expect(turn).resolves.toEqual({ stopReason: "end_turn" });
+		await session.prompt("again");
+		expect(legacyPromptCalls[1]?.modelCatalog).toHaveLength(2);
 	});
 });
 
@@ -367,6 +423,94 @@ describe("messages added to a running turn", () => {
 		steered.resolve();
 
 		await expect(turn).rejects.toThrow(/Tool calls and edits made before the error were kept/);
+	});
+});
+
+describe("the order of messages sent during a turn", () => {
+	/** Each run blocks until `release`; `log` has the runs and the steered messages in order. */
+	async function startBlockedRuns() {
+		const session = await startSession();
+		const log: string[] = [];
+		const runs: Array<() => void> = [];
+		session.setSteerHandler(async (text) => {
+			log.push(`steer: ${text}`);
+			return "complete_delivered";
+		});
+		session.setLegacyPromptHandler(async (text) => {
+			const { promise, resolve } = deferred();
+			log.push(`run: ${text}`);
+			runs.push(resolve);
+			await promise;
+			return successResult();
+		});
+		const release = async (index: number) => {
+			await vi.waitFor(() => expect(runs.length).toBeGreaterThan(index));
+			runs[index]!();
+		};
+		return { ...session, log, release };
+	}
+
+	it("keeps messages that were queued behind a cancelled turn in order", async () => {
+		const { agent, sessionId, prompt, log, release } = await startBlockedRuns();
+		const first = prompt("M1");
+		await vi.waitFor(() => expect(log).toHaveLength(1));
+		await agent.cancel({ sessionId });
+		const queued = [prompt("M2"), prompt("M3")];
+		await release(0);
+		await expect(first).resolves.toEqual({ stopReason: "cancelled" });
+		await vi.waitFor(() => expect(log).toHaveLength(2));
+		queued.push(prompt("M4"));
+		await release(1);
+		await release(2);
+
+		await expect(Promise.all(queued)).resolves.toEqual(
+			queued.map(() => ({ stopReason: "end_turn" })),
+		);
+		expect(log).toEqual(["run: M1", "run: M2", "run: M3\n\nM4"]);
+		expect(await historyLines("/tmp/project", sessionId)).toEqual([
+			"user: M1",
+			"user: M2",
+			"user: M3",
+			"user: M4",
+		]);
+	});
+
+	it("keeps a text message behind an image message that waits for its run", async () => {
+		const { agent, sessionId, prompt, log, release } = await startBlockedRuns();
+		const first = prompt("M1");
+		await vi.waitFor(() => expect(log).toHaveLength(1));
+		const image = agent.prompt({
+			sessionId,
+			prompt: [
+				{ type: "text", text: "M2" },
+				{ type: "image", data: "aGk=", mimeType: "image/png" },
+			],
+		});
+		const text = prompt("M3");
+		await release(0);
+		await release(1);
+
+		await Promise.all([first, image, text]);
+		expect(log).toEqual(["run: M1", expect.stringMatching(/^run: M2[^]*M3$/)]);
+	});
+
+	it("cancels a queued message that has joined the next turn", async () => {
+		const { agent, sessionId, prompt, log, release } = await startBlockedRuns();
+		const first = prompt("M1");
+		await vi.waitFor(() => expect(log).toHaveLength(1));
+		await agent.cancel({ sessionId });
+		const queued = [prompt("M2"), prompt("M3")];
+		await release(0);
+		await first;
+		await vi.waitFor(() => expect(log).toHaveLength(2));
+		await agent.cancel({ sessionId });
+		await release(1);
+
+		await expect(Promise.all(queued)).resolves.toEqual([
+			{ stopReason: "cancelled" },
+			{ stopReason: "cancelled" },
+		]);
+		expect(log).toHaveLength(2);
 	});
 });
 

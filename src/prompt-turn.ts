@@ -12,7 +12,7 @@ import {
 	resolveCustomSlashCommandPrompt,
 	resolveSkillSlashCommandPrompt,
 } from "./slash-commands.js";
-import type { Logger } from "./utils.js";
+import { type Logger, waitWithin } from "./utils.js";
 
 /** The SDK settles steer calls when its run ends; this only limits a wait that does not end. */
 const STEER_SETTLE_TIMEOUT_MS = 5_000;
@@ -103,7 +103,9 @@ export function steerRunningTurn(
 	}
 
 	const replyPart = turn.reply.take();
-	const steer = message.images?.length ? undefined : session.activeRun?.steer;
+	// A message must not overtake an earlier one that waits for a run of its own.
+	const mustWait = message.images?.length || turn.steered.some(({ state }) => state === "run");
+	const steer = mustWait ? undefined : session.activeRun?.steer;
 	const entry: SteeredMessage = { message, state: steer ? "pending" : "run" };
 	turn.steered.push(entry);
 	if (steer) {
@@ -145,10 +147,10 @@ export async function settlePendingSteers(turn: PromptTurn): Promise<void> {
 	if (pending.length === 0) {
 		return;
 	}
-	await settleWithin(
+	await waitWithin(
 		Promise.all(pending.map(async (entry) => await entry.settled)),
 		STEER_SETTLE_TIMEOUT_MS,
-	);
+	).catch(() => undefined);
 	for (const entry of pending) {
 		if (entry.state === "pending") {
 			entry.state = "run";
@@ -209,15 +211,5 @@ export async function stopTurn(session: SessionState): Promise<void> {
 		return;
 	}
 	cancelTurn(session);
-	await settleWithin(turn.done, SHUTDOWN_TIMEOUT_MS);
-}
-
-/** Waits until the promise settles, but not longer than the timeout. */
-async function settleWithin(promise: Promise<unknown>, timeoutMs: number): Promise<void> {
-	let timer: ReturnType<typeof setTimeout> | undefined;
-	const timeout = new Promise<void>((resolve) => {
-		timer = setTimeout(resolve, timeoutMs);
-	});
-	await Promise.race([promise.catch(() => undefined), timeout]);
-	clearTimeout(timer);
+	await waitWithin(turn.done, SHUTDOWN_TIMEOUT_MS).catch(() => undefined);
 }

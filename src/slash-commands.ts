@@ -276,7 +276,7 @@ async function loginStatusText(auth: CursorAuthClient): Promise<string> {
 
 async function login({ auth, signal, onLoginChanged }: SlashCommandContext): Promise<string> {
 	try {
-		const before = await auth.status();
+		const before = await auth.status({ verify: true, signal });
 		if (before.loggedIn) {
 			return `Already logged in as ${before.account}`;
 		}
@@ -328,7 +328,18 @@ export async function handleSlashCommand(
 		}
 
 		case "model": {
-			const models = await context.listModels();
+			let models: CursorModelDescriptor[];
+			try {
+				models = await context.listModels();
+			} catch (error) {
+				return reply(
+					[
+						`Current model: ${context.session.modelId ?? "auto"}`,
+						`Unable to list models: ${errorMessage(error)}`,
+						"If you are not logged in, run /login.",
+					].join("\n"),
+				);
+			}
 			const available = `Available: ${models.map((model) => model.modelId).join(", ")}`;
 			if (!target) {
 				const current =

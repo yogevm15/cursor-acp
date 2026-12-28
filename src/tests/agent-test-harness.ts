@@ -198,6 +198,7 @@ export function createAgentTestHarness(
 	return {
 		agent,
 		client,
+		runner,
 		legacyPromptCalls,
 		cancelRun,
 		setLegacyPromptHandler(handler: LegacyPromptHandler) {
@@ -235,6 +236,29 @@ export async function startSession(
 
 export async function waitForScheduledUpdates(): Promise<void> {
 	await new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+/** Runs `work` while waits of a second or more end at once. */
+export async function withoutLongWaits<T>(work: () => Promise<T>): Promise<T> {
+	const { setTimeout } = globalThis;
+	const timers = vi
+		.spyOn(globalThis, "setTimeout")
+		.mockImplementation(((run: () => void, delayMs = 0) =>
+			setTimeout(run, delayMs < 1_000 ? delayMs : 0)) as typeof setTimeout);
+	try {
+		return await work();
+	} finally {
+		timers.mockRestore();
+	}
+}
+
+/** A promise that the test settles. */
+export function deferred() {
+	let resolve!: () => void;
+	const promise = new Promise<void>((settle) => {
+		resolve = settle;
+	});
+	return { promise, resolve };
 }
 
 export function assistantText(text: string): CursorStreamEvent {

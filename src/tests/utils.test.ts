@@ -3,7 +3,13 @@ import { once } from "node:events";
 import { Writable } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { terminateChild } from "../child-process.js";
-import { nodeToWebWritable, readTrimmedEnv, stripAnsi, truncateText } from "../utils.js";
+import {
+	KeyedQueue,
+	nodeToWebWritable,
+	readTrimmedEnv,
+	stripAnsi,
+	truncateText,
+} from "../utils.js";
 
 afterEach(() => {
 	vi.unstubAllEnvs();
@@ -19,6 +25,28 @@ describe("stripAnsi", () => {
 	it("removes whole titles and hyperlinks", () => {
 		expect(stripAnsi("\u001b]0;Cursor Agent; a b\u0007chat-1")).toBe("chat-1");
 		expect(stripAnsi("\u001b]8;;https://a.b/c d\u001b\\link\u001b]8;;\u001b\\")).toBe("link");
+	});
+});
+
+describe("KeyedQueue", () => {
+	it("runs the work of one key in order, also after a failure", async () => {
+		const queue = new KeyedQueue();
+		const log: string[] = [];
+		let failFirst!: (error: Error) => void;
+		const first = queue.run(
+			"a",
+			async () =>
+				await new Promise((_resolve, reject) => {
+					failFirst = reject;
+				}),
+		);
+		const second = queue.run("a", async () => log.push("a"));
+		await queue.run("b", async () => log.push("b"));
+		failFirst(new Error("failed"));
+
+		await expect(first).rejects.toThrow("failed");
+		await second;
+		expect(log).toEqual(["b", "a"]);
 	});
 });
 

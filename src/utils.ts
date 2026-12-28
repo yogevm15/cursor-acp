@@ -132,6 +132,57 @@ export function sanitizeToolCallId(raw: string): string {
 	return trimmed.replace(/\s+/g, "_");
 }
 
+/** Settles like `work`, but rejects on an abort and when `work` takes too long. */
+export async function waitWithin<T>(
+	work: Promise<T>,
+	timeoutMs: number,
+	signal?: AbortSignal,
+): Promise<T> {
+	let stopWaiting!: () => void;
+	const stopped = new Promise<never>((_resolve, reject) => {
+		const onAbort = () => reject(new Error("Cancelled"));
+		const timer = setTimeout(
+			() => reject(new Error(`No answer within ${timeoutMs / 1000} s`)),
+			timeoutMs,
+		);
+		signal?.addEventListener("abort", onAbort);
+		if (signal?.aborted) {
+			onAbort();
+		}
+		stopWaiting = () => {
+			clearTimeout(timer);
+			signal?.removeEventListener("abort", onAbort);
+		};
+	});
+	try {
+		return await Promise.race([work, stopped]);
+	} finally {
+		stopWaiting();
+	}
+}
+
+/** Runs the work for each key one after the other, also after work that failed. */
+export class KeyedQueue {
+	/** Settles when the last queued work of the key has ended. */
+	private readonly last = new Map<string, Promise<void>>();
+
+	run<T>(key: string, work: () => Promise<T>): Promise<T> {
+		const result = (this.last.get(key) ?? Promise.resolve()).then(work);
+		const settled = result
+			.then(
+				() => {},
+				() => {},
+			)
+			.then(() => {
+				if (this.last.get(key) === settled) {
+					this.last.delete(key);
+				}
+			});
+		this.last.set(key, settled);
+		return result;
+	}
+}
+
 export function errorMessage(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }

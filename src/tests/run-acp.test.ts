@@ -1,9 +1,14 @@
 import { client as createClientApp, methods } from "@agentclientprotocol/sdk/unstable";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { CursorAuthClient } from "../auth.js";
 import { CursorAcpAgent } from "../cursor-acp-agent.js";
+import type { CursorRunner } from "../cursor-runner.js";
 import { createCursorAcpApp, runAcp } from "../run-acp.js";
+import { rejectedToolCall, successResult, useTempConfigDir } from "./agent-test-harness.js";
 import { noopLogger } from "./test-support.js";
+
+useTempConfigDir();
 
 describe("createCursorAcpApp", () => {
 	it("rejects a second connection and keeps the first one", async () => {
@@ -19,6 +24,53 @@ describe("createCursorAcpApp", () => {
 		});
 		expect(onAgentCreated).toHaveBeenCalledOnce();
 	});
+});
+
+it("ends the prompt when the session closes while a permission request is open", async () => {
+	const runner: CursorRunner = {
+		listModels: async () => [],
+		createChat: async () => "pending-1",
+		startPrompt: ({ onEvent }) => ({
+			completed: (async () => {
+				await onEvent?.(rejectedToolCall("t1"));
+				return successResult();
+			})(),
+			cancel: () => {},
+		}),
+	};
+	const auth = {
+		status: async () => ({ loggedIn: true as const, account: "u@e", raw: "" }),
+	} as CursorAuthClient;
+	let withdrawn: AbortSignal | undefined;
+	const client = createClientApp()
+		.onNotification(methods.client.session.update, () => {})
+		.onRequest(methods.client.session.requestPermission, async ({ signal }) => {
+			withdrawn = signal;
+			return await new Promise<never>(() => {});
+		});
+
+	await client.connectWith(
+		createCursorAcpApp({ runner, auth, logger: noopLogger }),
+		async (peer) => {
+			await peer.request(methods.agent.initialize, {
+				protocolVersion: 1,
+				clientCapabilities: {},
+			});
+			const { sessionId } = await peer.request(methods.agent.session.new, {
+				cwd: "/tmp/project",
+				mcpServers: [],
+			});
+			const turn = peer.request(methods.agent.session.prompt, {
+				sessionId,
+				prompt: [{ type: "text", text: "clean up" }],
+			});
+			await vi.waitFor(() => expect(withdrawn).toBeDefined());
+
+			await peer.request(methods.agent.session.close, { sessionId });
+			await expect(turn).resolves.toEqual({ stopReason: "cancelled" });
+			await vi.waitFor(() => expect(withdrawn?.aborted).toBe(true));
+		},
+	);
 });
 
 describe("runAcp", () => {

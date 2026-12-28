@@ -13,6 +13,8 @@ import {
 import {
 	assistantText,
 	createAgentTestHarness,
+	deferred,
+	failedResult,
 	historyLines,
 	notices,
 	startSession,
@@ -20,6 +22,7 @@ import {
 	updateKinds,
 	useTempConfigDir,
 	waitForScheduledUpdates,
+	withoutLongWaits,
 } from "./agent-test-harness.js";
 import { getSessionState, initRequest, newSessionRequest } from "./test-support.js";
 
@@ -157,6 +160,85 @@ describe("opening a saved session with another cwd", () => {
 			"assistant: half",
 		]);
 		expect(await listSessions("/tmp/project")).toEqual([]);
+	});
+});
+
+it("runs overlapping requests to open one session one after the other", async () => {
+	await seedSession();
+	const forkChat = vi.fn(async () => "agent-copy");
+	const { agent } = await startAdapter({ forkChat });
+	const load = async () => await agent.loadSession({ sessionId: "saved", cwd: "/tmp/project-b" });
+
+	const results = await Promise.allSettled([load(), load()]);
+
+	expect(results.map(({ status }) => status)).toEqual(["fulfilled", "fulfilled"]);
+	expect(forkChat).toHaveBeenCalledOnce();
+	expect(getSessionState(agent, "saved").backendSessionId).toBe("agent-copy");
+});
+
+describe("the earlier history after a first run that did not use it", () => {
+	const saved = { sessionId: "saved", cwd: "/tmp/project-b" };
+
+	/** Opens a session whose agent is not copied, and ends its first run without any output. */
+	async function openAfterFirstRun(end: "error" | "cancel") {
+		await seedSession();
+		const createChat = async () => "pending-1";
+		const first = await startAdapter({ createChat });
+		await first.agent.loadSession(saved);
+		const cancelled = deferred();
+		first.cancelRun.mockImplementation(cancelled.resolve);
+		first.setLegacyPromptHandler(async (_prompt, { onEvent }) => {
+			await onEvent?.({ type: "system", subtype: "init", session_id: "agent-empty" });
+			if (end === "error") {
+				return failedResult("something_else");
+			}
+			void first.agent.cancel({ sessionId: "saved" });
+			await cancelled.promise;
+			return successResult();
+		});
+		await Promise.allSettled([
+			first.agent.prompt({ sessionId: "saved", prompt: [{ type: "text", text: "two" }] }),
+		]);
+		expect(getSessionState(first.agent, "saved").backendSessionId).toBe("agent-empty");
+		return { first, createChat };
+	}
+
+	it.each(["error", "cancel"] as const)("goes out after a reload (%s)", async (end) => {
+		const { createChat } = await openAfterFirstRun(end);
+
+		const second = await startAdapter({ createChat });
+		await second.agent.loadSession(saved);
+		second.setLegacyPromptHandler(async (_prompt, { onEvent }) => {
+			await onEvent?.({ type: "system", subtype: "init", session_id: "agent-2" });
+			await onEvent?.(assistantText("reply"));
+			return successResult();
+		});
+		await second.agent.prompt({
+			sessionId: "saved",
+			prompt: [{ type: "text", text: "three" }],
+		});
+
+		expect(second.legacyPromptCalls[0]).toMatchObject({
+			promptText: expect.stringContaining("reply to one"),
+			backendSessionId: "pending-1",
+		});
+		expect(await readSessionMeta(sessionFilePath(saved.cwd, "saved"))).toMatchObject({
+			backendSessionId: "agent-2",
+		});
+	});
+
+	it("goes out in a fork", async () => {
+		const forkChat = vi.fn(async () => "agent-copy");
+		const { first } = await openAfterFirstRun("error");
+		Object.assign(first.runner, { forkChat });
+
+		const fork = await first.agent.unstable_forkSession(saved);
+		await first.agent
+			.prompt({ sessionId: fork.sessionId, prompt: [{ type: "text", text: "three" }] })
+			.catch(() => undefined);
+
+		expect(forkChat).not.toHaveBeenCalled();
+		expect(first.legacyPromptCalls.at(-1)?.promptText).toContain("reply to one");
 	});
 });
 
@@ -323,18 +405,76 @@ describe("session/delete", () => {
 		const turn = prompt("one");
 		await vi.waitFor(() => expect(legacyPromptCalls).toHaveLength(1));
 
-		// Do not wait the full time that the session gives a cancelled run.
-		const { setTimeout } = globalThis;
-		const timers = vi
-			.spyOn(globalThis, "setTimeout")
-			.mockImplementation(((run: () => void) => setTimeout(run, 0)) as typeof setTimeout);
-		await agent.deleteSession({ sessionId });
-		timers.mockRestore();
+		await withoutLongWaits(async () => await agent.deleteSession({ sessionId }));
 		expect(await findSessionFile(sessionId, "/tmp/project")).toBeNull();
 
 		finish();
 		await turn;
 		expect(await findSessionFile(sessionId, "/tmp/project")).toBeNull();
+	});
+});
+
+describe("a session/close whose turn has not ended", () => {
+	/** A turn with a partial reply that ends when `finish` is called, also after a cancel. */
+	async function startUnfinishedTurn() {
+		const session = await startSession();
+		const { promise, resolve: finish } = deferred();
+		session.setLegacyPromptHandler(async (_prompt, { onEvent }) => {
+			await onEvent?.(assistantText("partial"));
+			await promise;
+			return successResult();
+		});
+		const turn = session.prompt("one");
+		await vi.waitFor(() => expect(replayedTexts(session)).toEqual(["partial"]));
+		/** Ends the turn after a request that has nothing to wait for is done. */
+		const finishLater = async () => {
+			await session.agent.loadSession({ sessionId: "other", cwd: "/tmp/project" });
+			finish();
+		};
+		return { ...session, finish, finishLater, turn };
+	}
+
+	it("does not bring a session back that is deleted at the same time", async () => {
+		const { agent, sessionId, turn, finishLater } = await startUnfinishedTurn();
+
+		const closed = agent.closeSession({ sessionId });
+		const deleted = agent.deleteSession({ sessionId });
+		await finishLater();
+		await Promise.all([closed, deleted, turn]);
+
+		expect(await findSessionFile(sessionId, "/tmp/project")).toBeNull();
+	});
+
+	it("does not bring a session back that is deleted after the answer", async () => {
+		const { agent, sessionId, turn, finish } = await startUnfinishedTurn();
+
+		await withoutLongWaits(async () => await agent.closeSession({ sessionId }));
+		await agent.deleteSession({ sessionId });
+		finish();
+		await turn;
+
+		expect(await findSessionFile(sessionId, "/tmp/project")).toBeNull();
+	});
+
+	it("lets session/load wait for the reply", async () => {
+		const { agent, client, sessionId, turn, finishLater } = await startUnfinishedTurn();
+		client.updates.length = 0;
+
+		const closed = agent.closeSession({ sessionId });
+		const loaded = agent.loadSession({ sessionId, cwd: "/tmp/project" });
+		await finishLater();
+		await Promise.all([closed, loaded, turn]);
+
+		expect(
+			client.updates.flatMap(({ update }) =>
+				"content" in update && update.sessionUpdate.endsWith("_message_chunk")
+					? [update.content]
+					: [],
+			),
+		).toEqual([
+			{ type: "text", text: "one" },
+			{ type: "text", text: "partial" },
+		]);
 	});
 });
 
@@ -473,6 +613,25 @@ describe("login", () => {
 		expect(credentialsChanged).toHaveBeenCalledTimes(3);
 		await prompt("/logout");
 		expect(credentialsChanged).toHaveBeenCalledTimes(4);
+	});
+
+	it("starts a login when Cursor no longer accepts the stored key", async () => {
+		const status = vi.fn(async (options?: { verify?: boolean }) =>
+			options?.verify
+				? { loggedIn: false as const, raw: "" }
+				: { loggedIn: true as const, account: "u@e", raw: "" },
+		);
+		const ensureLoggedIn = vi.fn(async () => await status());
+		const credentialsChanged = vi.fn();
+		const { agent } = await startSession({
+			auth: { status, ensureLoggedIn },
+			credentialsChanged,
+		});
+
+		await agent.authenticate({ methodId: "cursor_login" });
+
+		expect(ensureLoggedIn).toHaveBeenCalledOnce();
+		expect(credentialsChanged).toHaveBeenCalledOnce();
 	});
 
 	it("runs the prompt when the login cannot be checked", async () => {

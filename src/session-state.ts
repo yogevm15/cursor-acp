@@ -5,6 +5,7 @@ import type {
 } from "@agentclientprotocol/sdk/unstable";
 import type { AssistantReply } from "./assistant-reply.js";
 import type { ChatCost, CursorPromptRun, RunPromptOptions } from "./cursor-runner.js";
+import { isPendingAgentId } from "./cursor-sdk-runner.js";
 import { withCliModelParameters } from "./model-id.js";
 import type { CursorModelDescriptor } from "./model-types.js";
 import type { SessionSettings } from "./session-defaults.js";
@@ -148,12 +149,23 @@ export function isBusy(session: SessionState): boolean {
 	return Boolean(session.activeTurn || session.activeRun);
 }
 
+/**
+ * The ID of the Cursor agent to save or copy. An agent that has not received the earlier
+ * history is left out, so that this history is sent again after a restart and in a fork.
+ */
+export function reusableAgentId(session: SessionState): string | undefined {
+	const { backendSessionId, historyPromptPrefix } = session;
+	return historyPromptPrefix && !isPendingAgentId(backendSessionId)
+		? undefined
+		: backendSessionId;
+}
+
 export async function persistSessionMeta(session: SessionState): Promise<void> {
 	if (session.deleted) {
 		return;
 	}
 	await recordSessionMeta(session.cwd, session.sessionId, {
-		backendSessionId: session.backendSessionId,
+		backendSessionId: reusableAgentId(session),
 		...sessionSettings(session),
 		...(session.title !== undefined ? { title: session.title } : {}),
 	});

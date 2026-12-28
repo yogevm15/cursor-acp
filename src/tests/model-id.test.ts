@@ -461,11 +461,59 @@ describe("bracket parameters", () => {
 		["gpt-5.6[reasoning=High, fast=true]", { thinkingLevel: "high", fastValue: "true" }],
 		["gpt-5.6[fast=false]", { fastValue: "false" }],
 		["gpt-5.6[]", {}],
+		["gpt-5.6[context=1m,reasoning=high]", { contextValue: "1m", thinkingLevel: "high" }],
+		["gpt-5.6[context=1m]", { contextValue: "1m" }],
 		["gpt-5.6[fast=maybe]", {}],
 		["gpt-5.6", {}],
 		["default[fast=true]", {}],
 	])("reads the values of %s", (modelId, expected) => {
 		expect(modelParametersFromId(modelId)).toEqual(expected);
+	});
+});
+
+describe("CLI ids in an SDK catalog", () => {
+	const model = (modelId: string, reasoning: string[], fast = false): CursorModelDescriptor => ({
+		modelId,
+		name: modelId,
+		parameters: [
+			{ id: "reasoning", values: reasoning.map((value) => ({ value })) },
+			...(fast ? [{ id: "fast", values: [{ value: "false" }, { value: "true" }] }] : []),
+		],
+	});
+	const catalog = [
+		model("gpt-5.6", ["high", "extra-high"], true),
+		model("gpt-5.1-codex", ["low", "high"]),
+		model("gpt-5.1-codex-max", ["low", "high"], true),
+		{
+			modelId: "haiku",
+			name: "Haiku",
+			parameters: [{ id: "thinking", values: [{ value: "false" }, { value: "true" }] }],
+		},
+		{ modelId: "grok-4", name: "Grok 4" },
+	];
+
+	it.each([
+		["gpt-5.6-xhigh-fast", "gpt-5.6", { thinkingLevel: "extra-high", fastValue: "true" }],
+		["gpt-5.6-high", "gpt-5.6", { thinkingLevel: "high" }],
+		["gpt-5.6-fast", "gpt-5.6", { fastValue: "true" }],
+		["gpt-5.6-high-fast[fast=false]", "gpt-5.6", { thinkingLevel: "high", fastValue: "false" }],
+		["haiku-thinking", "haiku", { thinkingLevel: "true" }],
+		["gpt-5.6-low", "gpt-5.6", {}],
+		["gpt-5.1-codex-max", "gpt-5.1-codex-max", {}],
+		["gpt-5.1-codex-max-fast", "gpt-5.1-codex-max", { fastValue: "true" }],
+		["grok-4-high", "grok-4-high", {}],
+	])("reads %s as %s with its values", (modelId, resolved, parameters) => {
+		expect(resolveModelId(modelId, catalog)).toBe(resolved);
+		expect(modelParametersFromId(modelId, catalog)).toEqual(parameters);
+	});
+
+	it("leaves the ids of a CLI catalog unchanged", () => {
+		const cli = withCliModelParameters([
+			{ modelId: "gpt-5.5", name: "GPT-5.5" },
+			{ modelId: "gpt-5.5-fast", name: "GPT-5.5 Fast" },
+		]);
+		expect(resolveModelId("gpt-5.5-high", cli)).toBe("gpt-5.5-high");
+		expect(modelParametersFromId("gpt-5.5-high-fast", cli)).toEqual({});
 	});
 });
 

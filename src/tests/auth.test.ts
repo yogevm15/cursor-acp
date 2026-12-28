@@ -102,4 +102,45 @@ describe("CursorAuth", () => {
 		await expect(new CursorAuth().ensureLoggedIn()).rejects.toThrow("Network request failed");
 		expect(sdkMocks.login).not.toHaveBeenCalled();
 	});
+
+	describe("with a stored login", () => {
+		const rejected = Object.assign(new Error("Invalid key"), { status: 401 });
+
+		beforeEach(() => {
+			sdkMocks.status.mockResolvedValue({ status: "logged-in", email: "user@example.com" });
+			sdkMocks.login.mockResolvedValue({ email: "user@example.com" });
+		});
+
+		it("starts a login when Cursor rejects the key", async () => {
+			sdkMocks.me.mockRejectedValue(rejected);
+
+			await expect(new CursorAuth().ensureLoggedIn()).resolves.toMatchObject({
+				loggedIn: true,
+			});
+			expect(sdkMocks.login).toHaveBeenCalledOnce();
+		});
+
+		it("does not take an outage for a rejected key", async () => {
+			sdkMocks.me.mockRejectedValue(Object.assign(new Error("Unavailable"), { status: 503 }));
+
+			await expect(new CursorAuth().status({ verify: true })).resolves.toMatchObject({
+				loggedIn: true,
+			});
+			await new CursorAuth().ensureLoggedIn();
+			expect(sdkMocks.login).not.toHaveBeenCalled();
+		});
+
+		it("stops the check with the signal", async () => {
+			sdkMocks.me.mockReturnValue(new Promise(() => {}));
+
+			await expect(
+				new CursorAuth().status({ verify: true, signal: AbortSignal.abort() }),
+			).resolves.toMatchObject({ loggedIn: true });
+		});
+
+		it("asks Cursor only when the caller wants to verify the key", async () => {
+			await new CursorAuth().status();
+			expect(sdkMocks.me).not.toHaveBeenCalled();
+		});
+	});
 });

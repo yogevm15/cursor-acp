@@ -434,6 +434,21 @@ describe("slash commands", () => {
 			expect(responseText).toBe("Login cancelled");
 		});
 
+		it("logs in again when Cursor rejects the stored login", async () => {
+			let rejected = true;
+			const { responseText, onLoginChanged } = await run("login", {
+				status: async (options?: { verify?: boolean }) =>
+					options?.verify && rejected
+						? await loggedOut()
+						: { loggedIn: true, account: "u@e", raw: "" },
+				login: async () => {
+					rejected = false;
+				},
+			});
+			expect(responseText).toBe("Logged in as u@e");
+			expect(onLoginChanged).toHaveBeenCalledOnce();
+		});
+
 		it("logs in without options when there is no signal", async () => {
 			const login = vi.fn(mockAuth.login);
 			const { responseText, onLoginChanged } = await run("login", {

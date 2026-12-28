@@ -22,6 +22,8 @@ import {
 	ReadTextFileRequest,
 	ReadTextFileResponse,
 	RequestError,
+	RequestPermissionRequest,
+	RequestPermissionResponse,
 	ResumeSessionRequest,
 	ResumeSessionResponse,
 	SessionOptionsRequest,
@@ -97,6 +99,7 @@ import {
 	modeToRunnerOptions,
 	persistSessionMeta,
 	type PromptTurn,
+	reusableAgentId,
 	runnerSessionOptions,
 	sessionSettings,
 	type SessionState,
@@ -133,7 +136,7 @@ import {
 	loadCustomSlashCommands,
 	mergeAvailableSlashCommands,
 } from "./slash-commands.js";
-import { errorMessage, isObject, Logger } from "./utils.js";
+import { errorMessage, isObject, KeyedQueue, Logger, waitWithin } from "./utils.js";
 import { adapterVersion } from "./version.js";
 import { resolveWorkspaceRoots } from "./workspace-roots.js";
 
@@ -143,6 +146,8 @@ const DEFAULT_PROMPT_RETRY_DELAYS_MS = Array.from({ length: 30 }, () => 1_000);
 const DEFAULT_COST_REFRESH_DELAYS_MS = [0, 10_000, 30_000];
 /** How long a successful login check is kept, so a prompt does not wait for it each time. */
 const LOGIN_CHECK_TTL_MS = 5 * 60_000;
+/** How long a turn waits for the model list before it goes on with the known models. */
+const MODEL_LIST_TIMEOUT_MS = 5_000;
 
 function appendDebugLog(label: string, value: unknown): void {
 	if (process.env.CURSOR_ACP_DEBUG_LOG !== "1") {
@@ -205,6 +210,13 @@ interface SavedSession extends InitialSessionState {
 	moved: boolean;
 }
 
+/** A closed session whose turn can still save its reply. */
+interface ClosingSession {
+	session: SessionState;
+	/** Settles when `session/close` can answer, which can be before the turn has ended. */
+	stopped: Promise<void>;
+}
+
 export interface CursorAcpAgentOptions {
 	runner?: CursorRunner;
 	auth?: CursorAuthClient;
@@ -218,6 +230,10 @@ export interface CursorAcpAgentOptions {
 export class CursorAcpAgent {
 	/** Without a prototype, because clients choose the keys. */
 	private readonly sessions = Object.create(null) as Record<string, SessionState>;
+	/** Closed sessions, until their turn has ended. */
+	private readonly closing = new Set<ClosingSession>();
+	/** Requests to open the same saved session run one after the other. */
+	private readonly opening = new KeyedQueue();
 	/** From `initialize`, or else from the environment. */
 	private defaults: SessionSettings = {};
 
@@ -378,7 +394,7 @@ export class CursorAcpAgent {
 				: await this.forkBackendSession({
 						sessionId: params.sessionId,
 						sourceCwd: source?.cwd ?? meta.cwd ?? cwd,
-						backendSessionId: source ? source.backendSessionId : meta.backendSessionId,
+						backendSessionId: source ? reusableAgentId(source) : meta.backendSessionId,
 						cwd,
 					});
 		let historyPromptPrefix: string | undefined;
@@ -453,19 +469,30 @@ export class CursorAcpAgent {
 
 	/** Unlike `session/load`, `session/resume` does not replay the history. */
 	async resumeSession(params: ResumeSessionRequest): Promise<ResumeSessionResponse> {
-		return await this.openSavedSession(params, { replay: false });
+		return await this.openSavedSession(params, false);
 	}
 
-	/** Without a saved session, a new and empty session gets the requested ID. */
 	private async openSavedSession(
 		params: ResumeSessionRequest,
-		{ replay }: { replay: boolean },
+		replay: boolean,
 	): Promise<ExtendedResumeSessionResponse> {
 		const { sessionId } = params;
 		if (!isSafeSessionId(sessionId)) {
 			throw RequestError.invalidParams({ sessionId }, `Invalid session ID: ${sessionId}`);
 		}
 		validateInitialConfigOptions(params.configOptions);
+		return await this.opening.run(
+			sessionId,
+			async () => await this.restoreSession(params, replay),
+		);
+	}
+
+	/** Without a saved session, a new and empty session gets the requested ID. */
+	private async restoreSession(
+		params: ResumeSessionRequest,
+		replay: boolean,
+	): Promise<ExtendedResumeSessionResponse> {
+		const { sessionId } = params;
 		const cwd = path.resolve(params.cwd);
 		// First, because a running turn still writes to the file.
 		await this.closeSession({ sessionId });
@@ -600,7 +627,7 @@ export class CursorAcpAgent {
 	 * notices follow the response, so they do not interleave with the history.
 	 */
 	async loadSession(params: ResumeSessionRequest): Promise<ExtendedLoadSessionResponse> {
-		return await this.openSavedSession(params, { replay: true });
+		return await this.openSavedSession(params, true);
 	}
 
 	async authenticate(params: AuthenticateRequest): Promise<void> {
@@ -612,7 +639,7 @@ export class CursorAcpAgent {
 		}
 
 		this.loggedInUntil = 0;
-		const current = await this.auth.status();
+		const current = await this.auth.status({ verify: true });
 		if (!current.loggedIn) {
 			const status = await this.auth.ensureLoggedIn();
 			if (!status.loggedIn) {
@@ -659,11 +686,15 @@ export class CursorAcpAgent {
 	}
 
 	async deleteSession(params: DeleteSessionRequest): Promise<DeleteSessionResponse> {
-		const active = this.sessions[params.sessionId];
-		if (active) {
-			active.deleted = true;
-			await this.closeSession({ sessionId: params.sessionId });
+		const closed = this.closeSession({ sessionId: params.sessionId });
+		// A turn that ends later must not create the file again, also of a session that the
+		// client closed earlier.
+		const closing = this.closingSessions(params.sessionId);
+		for (const { session } of closing) {
+			session.deleted = true;
 		}
+		await closed;
+		const active = closing.at(-1)?.session;
 		const filePath = await findSessionFile(params.sessionId, active?.cwd ?? process.cwd());
 		if (!active && !filePath) {
 			throw RequestError.sessionNotFound(params.sessionId);
@@ -819,9 +850,14 @@ export class CursorAcpAgent {
 		);
 		while (session.activeTurn) {
 			await session.activeTurn.done.catch(() => undefined);
-		}
-		if (session.cancelGeneration !== generation || !this.isOpen(session)) {
-			return { stopReason: "cancelled" };
+			if (session.cancelGeneration !== generation || !this.isOpen(session)) {
+				return { stopReason: "cancelled" };
+			}
+			// An earlier queued message can have started the next turn already.
+			const nextTurn = steerRunningTurn(session, message, this.logger);
+			if (nextTurn) {
+				return { stopReason: (await nextTurn.done).stopReason };
+			}
 		}
 		return await this.runTurn(session, message);
 	}
@@ -894,7 +930,7 @@ export class CursorAcpAgent {
 				await recordUserText(session, message);
 				turn.startHistory();
 				if (!hasListedModels(session.modelCatalog)) {
-					await this.refreshModels(session);
+					await this.refreshModelsInTurn(session, turn);
 				}
 				({ stopReason, usage } = await this.runWithApproval(session, turn, cursorMessage));
 			}
@@ -956,7 +992,7 @@ export class CursorAcpAgent {
 			session,
 			auth: this.auth,
 			signal: turn.signal,
-			listModels: async () => await this.listModelsForCommand(session),
+			listModels: async () => await this.listModelsForCommand(session, turn),
 			availableCommands: this.availableCommandsForSession(session),
 			onModeChanged: async (modeId) => {
 				await applySessionMode(session, modeId);
@@ -970,7 +1006,7 @@ export class CursorAcpAgent {
 			onLoginChanged: async (change) => {
 				this.credentialsChanged();
 				if (change === "login") {
-					await this.refreshModels(session);
+					await this.refreshModelsInTurn(session, turn);
 				}
 			},
 			onSummarize: this.runner.summarizeChat
@@ -1022,7 +1058,7 @@ export class CursorAcpAgent {
 			"Auto-review stopped a tool call",
 			rejected.title,
 		);
-		const approved = await this.requestPermissionToRetry(session.sessionId, rejected);
+		const approved = await this.requestPermissionToRetry(session, turn, rejected);
 		if (turn.signal.aborted) {
 			return { stopReason: "cancelled", usage: first.usage };
 		}
@@ -1048,11 +1084,27 @@ export class CursorAcpAgent {
 	/** Stops the session and frees its Cursor agent. A later resume or load restores it. */
 	async closeSession(params: CloseSessionRequest): Promise<CloseSessionResponse> {
 		const session = this.sessions[params.sessionId];
-		if (!session) {
-			return {};
+		if (session) {
+			delete this.sessions[params.sessionId];
+			this.costs.stop(session);
+			const turnEnded = session.activeTurn?.done;
+			const closing: ClosingSession = { session, stopped: this.stopSession(session) };
+			this.closing.add(closing);
+			void Promise.allSettled([closing.stopped, turnEnded]).then(() =>
+				this.closing.delete(closing),
+			);
 		}
-		delete this.sessions[params.sessionId];
-		this.costs.stop(session);
+		await Promise.all(this.closingSessions(params.sessionId).map(({ stopped }) => stopped));
+		return {};
+	}
+
+	/** The oldest first. */
+	private closingSessions(sessionId: string): ClosingSession[] {
+		return [...this.closing].filter(({ session }) => session.sessionId === sessionId);
+	}
+
+	/** Cancels the running turn, waits a short time for its end, and frees the Cursor agent. */
+	private async stopSession(session: SessionState): Promise<void> {
 		await stopTurn(session);
 		if (session.backendSessionId) {
 			try {
@@ -1061,7 +1113,6 @@ export class CursorAcpAgent {
 				this.logger.warn?.("[cursor-acp] Unable to close the Cursor agent", error);
 			}
 		}
-		return {};
 	}
 
 	/** Cancels every running turn, so that saved agents do not keep a run that never ends. */
@@ -1291,13 +1342,13 @@ export class CursorAcpAgent {
 
 	/**
 	 * Lists the models again, for example after a login, and tells the client. Sessions with a
-	 * running turn are left out, except the given one, whose turn waits for this.
+	 * running turn are left out, except those whose turn still waits for this.
 	 */
-	private async refreshModels(waiting?: SessionState): Promise<void> {
+	private async refreshModels(waiting: ReadonlySet<SessionState> = new Set()): Promise<void> {
 		try {
 			const listed = await this.runner.listModels();
 			for (const session of Object.values(this.sessions)) {
-				if (session === waiting || !isBusy(session)) {
+				if (waiting.has(session) || !isBusy(session)) {
 					updateSessionModels(session, listed);
 					await this.notifier.sendConfigOptions(session);
 				}
@@ -1307,10 +1358,33 @@ export class CursorAcpAgent {
 		}
 	}
 
-	/** The models for `/model`. Without a connection, these are the ones already known. */
-	private async listModelsForCommand(session: SessionState): Promise<CursorModelDescriptor[]> {
+	/** Refreshes the models for a running turn, which goes on when the answer takes too long. */
+	private async refreshModelsInTurn(
+		session: SessionState,
+		{ signal }: PromptTurn,
+	): Promise<void> {
+		const waiting = new Set([session]);
 		try {
-			updateSessionModels(session, await this.runner.listModels());
+			await waitWithin(this.refreshModels(waiting), MODEL_LIST_TIMEOUT_MS, signal);
+		} catch (error) {
+			this.logger.warn?.("[cursor-acp] Unable to refresh the models in the turn", error);
+		} finally {
+			waiting.delete(session);
+		}
+	}
+
+	/** The models for `/model`. Without a connection, these are the ones already known. */
+	private async listModelsForCommand(
+		session: SessionState,
+		{ signal }: PromptTurn,
+	): Promise<CursorModelDescriptor[]> {
+		try {
+			const listed = await waitWithin(
+				this.runner.listModels(),
+				MODEL_LIST_TIMEOUT_MS,
+				signal,
+			);
+			updateSessionModels(session, listed);
 			await this.notifier.sendConfigOptions(session);
 		} catch (error) {
 			if (!hasListedModels(session.modelCatalog)) {
@@ -1358,10 +1432,11 @@ export class CursorAcpAgent {
 	}
 
 	private async requestPermissionToRetry(
-		sessionId: string,
+		{ sessionId }: SessionState,
+		{ signal }: PromptTurn,
 		rejectedToolCall: RejectedToolCall,
 	): Promise<"allow_once" | "allow_always" | "reject"> {
-		const response = await this.client.requestPermission({
+		const request: RequestPermissionRequest = {
 			options: [
 				{
 					kind: "allow_once",
@@ -1385,7 +1460,16 @@ export class CursorAcpAgent {
 				rawInput: rejectedToolCall.rawInput,
 				title: rejectedToolCall.title,
 			},
-		});
+		};
+		let response: RequestPermissionResponse;
+		try {
+			response = await this.client.requestPermission(request, signal);
+		} catch (error) {
+			if (signal.aborted) {
+				return "reject";
+			}
+			throw error;
+		}
 
 		if (response.outcome?.outcome !== "selected") {
 			return "reject";

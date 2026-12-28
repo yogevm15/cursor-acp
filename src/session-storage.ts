@@ -4,7 +4,7 @@ import * as path from "node:path";
 import * as os from "node:os";
 import { SessionInfo, SessionNotification } from "@agentclientprotocol/sdk/unstable";
 import { normalizeModeId, SessionModeId } from "./settings.js";
-import { isObject, truncateText } from "./utils.js";
+import { isObject, KeyedQueue, truncateText } from "./utils.js";
 
 const NO_TITLE_PLACEHOLDER = "[no title]";
 const MAX_TITLE_LENGTH = 128;
@@ -114,26 +114,15 @@ export async function ensureSessionDir(cwd: string): Promise<string> {
 	return dir;
 }
 
-/** The last queued change of each session, by file name. */
-const pendingChanges = new Map<string, Promise<void>>();
-
 /**
  * Runs the changes of one session one after the other. Node writes a large line in several
  * chunks, so a parallel write could end up in the middle of it. The key is the file name
  * without the directory, so a move is also in order with writes to its old and new path.
  */
+const pendingChanges = new KeyedQueue();
+
 function enqueueChange(filePath: string, change: () => Promise<void>): Promise<void> {
-	const key = path.basename(filePath);
-	const result = (pendingChanges.get(key) ?? Promise.resolve()).then(change);
-	const settled = result
-		.catch(() => {})
-		.then(() => {
-			if (pendingChanges.get(key) === settled) {
-				pendingChanges.delete(key);
-			}
-		});
-	pendingChanges.set(key, settled);
-	return result;
+	return pendingChanges.run(path.basename(filePath), change);
 }
 
 async function appendEntry(

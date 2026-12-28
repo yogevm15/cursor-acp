@@ -47,9 +47,11 @@ const FAST_VARIANT_PARAMETER: ModelParameterDescriptor = {
 	],
 };
 
-interface BracketParameters {
+/** The parameter values that a model ID names. */
+interface NamedParameters {
 	thinkingLevel?: string;
 	fastValue?: string;
+	contextValue?: string;
 }
 
 interface CliVariantInfo {
@@ -62,14 +64,14 @@ interface CliVariantInfo {
 
 function parseLegacyModelId(
 	modelId: string,
-): { baseModelId: string; parameters: BracketParameters } | null {
+): { baseModelId: string; parameters: NamedParameters } | null {
 	const match = modelId.trim().match(/^([^[\]]+)\[([^[\]]*)\]$/);
 	if (!match) {
 		return null;
 	}
 
 	const [, baseModelId = "", rawOptions = ""] = match;
-	const parameters: BracketParameters = {};
+	const parameters: NamedParameters = {};
 	if (rawOptions.trim()) {
 		for (const rawEntry of rawOptions.split(",")) {
 			const [rawKey, rawValue] = rawEntry.split("=", 2);
@@ -83,6 +85,8 @@ function parseLegacyModelId(
 				parameters.fastValue = value;
 			} else if (THINKING_PARAM_IDS.includes(key)) {
 				parameters.thinkingLevel = value;
+			} else if (key === CONTEXT_PARAM_ID) {
+				parameters.contextValue = value;
 			} else {
 				return null;
 			}
@@ -93,11 +97,22 @@ function parseLegacyModelId(
 }
 
 /**
- * The parameter values in a bracket id such as `gpt-5.6[reasoning=high,fast=true]`. SDK models
- * have no model id per value, so `resolveModelId` cannot express these values for them.
+ * The parameter values in a bracket id such as `gpt-5.6[reasoning=high,fast=true]`, and, for a
+ * model that the catalog describes, in a CLI id such as `gpt-5.6-high-fast`. SDK models have no
+ * model id per value, so `resolveModelId` cannot express these values for them.
  */
-export function modelParametersFromId(modelId: string): BracketParameters {
-	return isDefaultModelAlias(modelId) ? {} : (parseLegacyModelId(modelId)?.parameters ?? {});
+export function modelParametersFromId(
+	modelId: string,
+	models: CursorModelDescriptor[] = [],
+): NamedParameters {
+	if (isDefaultModelAlias(modelId)) {
+		return {};
+	}
+	const parsed = parseLegacyModelId(modelId);
+	return {
+		...findSdkModelForCliId(parsed?.baseModelId ?? modelId, models)?.parameters,
+		...parsed?.parameters,
+	};
 }
 
 function isDefaultModelAlias(modelId: string): boolean {
@@ -213,7 +228,11 @@ export function resolveModelId(
 	const parsed = parseLegacyModelId(modelId);
 	const { thinkingLevel, fastValue } = parsed?.parameters ?? {};
 	if (!parsed || (!thinkingLevel && !fastValue)) {
-		return findModelInCatalog(models, normalized)?.modelId ?? normalized;
+		return (
+			findModelInCatalog(models, normalized)?.modelId ??
+			findSdkModelForCliId(normalized, models)?.modelId ??
+			normalized
+		);
 	}
 
 	const catalog = withCliModelParameters(models);
@@ -292,6 +311,39 @@ function hasSdkMetadata(model: CursorModelDescriptor): boolean {
 	return model.variants?.length
 		? model.variants.some((variant) => !variant.modelId)
 		: Boolean(model.parameters?.length);
+}
+
+/**
+ * The SDK model and the parameter values that a CLI id such as `gpt-5.6-xhigh-fast` stands for.
+ * `undefined` when the id is listed itself or when no SDK model with parameters matches it.
+ */
+function findSdkModelForCliId(
+	modelId: string,
+	models: CursorModelDescriptor[],
+): { modelId: string; parameters: NamedParameters } | undefined {
+	if (findModelInCatalog(models, modelId)) {
+		return undefined;
+	}
+	const { groupId, level, thinking, fast } = parseCliVariant(modelId.trim());
+	// A level at the end can be a part of the listed name, as in `gpt-5.1-codex-max`.
+	const withoutFast = findModelInCatalog(models, stripFastSuffix(modelId.trim()));
+	const model = withoutFast ?? findModelInCatalog(models, groupId);
+	if (!model || !hasSdkMetadata(model) || parameterMetadataScore(model) === 0) {
+		return undefined;
+	}
+
+	const offered = (id: ModelParameterId, values: Array<string | undefined>) =>
+		values.find((value) => hasParameterValue(getOwnParameter(id, model), value));
+	const levels = level === "xhigh" || level === "extra-high" ? ["xhigh", "extra-high"] : [level];
+	return {
+		modelId: model.modelId,
+		parameters: {
+			thinkingLevel: withoutFast
+				? undefined
+				: offered(THINKING_PARAM_ID, [...levels, thinking ? "true" : undefined]),
+			fastValue: fast ? offered(FAST_PARAM_ID, ["true"]) : undefined,
+		},
+	};
 }
 
 /**

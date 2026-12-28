@@ -25,7 +25,6 @@ import {
 	withMaxModeLabel,
 } from "./model-id.js";
 import type { CursorModelDescriptor } from "./model-types.js";
-import type { SessionSettings } from "./session-defaults.js";
 import { isBusy, persistSessionMeta, type SessionState } from "./session-state.js";
 import { availableModes, normalizeModeId, type SessionModeId } from "./settings.js";
 
@@ -164,6 +163,11 @@ function modelHoverDescription(model: CursorModelDescriptor): string {
 export function updateSessionModels(session: SessionState, listed: CursorModelDescriptor[]): void {
 	const modelCatalog = withCliModelParameters(mergeModelCatalogs(listed, session.modelCatalog));
 	session.modelCatalog = modelCatalog;
+	const named = modelParametersFromId(session.configuredModelId ?? "", modelCatalog);
+	for (const id of MODEL_PARAMETER_IDS) {
+		const { value, configured } = MODEL_CONTROLS[id];
+		session[configured] ??= named[value];
+	}
 	const configuredModelId = resolveModelId(session.configuredModelId, modelCatalog);
 	if (configuredModelId) {
 		session.configuredModelId = configuredModelId;
@@ -225,7 +229,7 @@ export async function selectModel(session: SessionState, requestedId: unknown): 
 	const modelId = resolveModelId(requestedId, modelCatalog);
 	session.modelId = modelId;
 	session.configuredModelId = modelId;
-	const named: SessionSettings = modelParametersFromId(requestedId);
+	const named = modelParametersFromId(requestedId, modelCatalog);
 	for (const id of MODEL_PARAMETER_IDS) {
 		const { value, configured } = MODEL_CONTROLS[id];
 		session[configured] =
