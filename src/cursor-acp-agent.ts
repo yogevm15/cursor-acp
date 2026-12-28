@@ -1326,7 +1326,7 @@ export class CursorAcpAgent {
 		}
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		await Promise.race([
-			Promise.all(pending.map((entry) => entry.settled)),
+			Promise.all(pending.map(async (entry) => await entry.settled)),
 			new Promise<void>((resolve) => {
 				timer = setTimeout(resolve, STEER_SETTLE_TIMEOUT_MS);
 			}),

@@ -34,6 +34,11 @@ function containsApprovalDenial(value: unknown): boolean {
 	return false;
 }
 
+/** The text of a tool result that is not an object. */
+function textOf(value: unknown): string {
+	return typeof value === "string" ? value : JSON.stringify(value);
+}
+
 /** SDK tool results are `{ status: "success", value }` or `{ status: "error", error }`. */
 function unwrapSdkToolResult(result: unknown): { value: unknown; failed: boolean } | undefined {
 	if (!isObject(result) || typeof result.status !== "string") {
@@ -60,10 +65,10 @@ function normalizeToolResult(
 		return failed ? { error: { message: "Tool call failed" } } : undefined;
 	}
 	if (failed && containsApprovalDenial(value)) {
-		return { rejected: isObject(value) ? value : { message: String(value) } };
+		return { rejected: isObject(value) ? value : { message: textOf(value) } };
 	}
 	if (!isObject(value)) {
-		return { [failed ? "error" : "success"]: { message: String(value) } };
+		return { [failed ? "error" : "success"]: { message: textOf(value) } };
 	}
 	if (
 		!unwrapped &&

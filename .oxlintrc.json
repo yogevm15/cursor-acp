@@ -11,5 +11,16 @@
   "rules": {},
   "env": {
     "builtin": true
-  }
+  },
+  "overrides": [
+    {
+      "files": [
+        "src/tests/**"
+      ],
+      "rules": {
+        "typescript/unbound-method": "off",
+        "typescript/no-misused-spread": "off"
+      }
+    }
+  ]
 }

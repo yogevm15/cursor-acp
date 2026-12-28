@@ -285,7 +285,7 @@ nub run lint          # Check with Oxlint
 nub run lint:fix      # Apply safe Oxlint fixes
 nub run format        # Format with Oxfmt
 nub run format:check  # Verify formatting without writing files
-nub run check         # Run lint and format checks
+nub run check         # Run lint, format check, and typecheck
 ```
 
 Oxlint and Oxfmt use their repository-level configurations. Source indentation uses tabs rendered at a width of four spaces, as configured in `.oxfmtrc.json` and `.editorconfig`.
