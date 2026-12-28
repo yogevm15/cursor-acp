@@ -1,13 +1,13 @@
 import type {
 	InitializeRequest,
 	NewSessionRequest,
-	NewSessionResponse,
 	PromptResponse,
 	RequestPermissionRequest,
 	SessionNotification,
 } from "@agentclientprotocol/sdk/unstable";
 import type { CursorAcpClient } from "../cursor-acp-client.js";
-import type { CursorAcpAgent, SessionState } from "../cursor-acp-agent.js";
+import type { CursorAcpAgent } from "../cursor-acp-agent.js";
+import type { SessionState } from "../session-state.js";
 import type {
 	CursorCliRunnerLike,
 	CursorStreamEvent,
@@ -46,7 +46,6 @@ export function newSessionRequest(
 
 export interface CursorAcpAgentTestAccess {
 	sessions: Record<string, SessionState>;
-	buildConfigOptions(session: SessionState): NewSessionResponse["configOptions"];
 }
 
 export function agentTestAccess(agent: CursorAcpAgent): CursorAcpAgentTestAccess {

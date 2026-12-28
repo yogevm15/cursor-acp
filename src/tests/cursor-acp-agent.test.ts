@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import type { ClientCapabilities, SessionNotification } from "@agentclientprotocol/sdk/unstable";
 import { CursorAcpAgent } from "../cursor-acp-agent.js";
+import { buildConfigOptions } from "../session-config-options.js";
 import type { SteerOutcome } from "../cursor-runner.js";
 import type { CursorModelDescriptor } from "../model-types.js";
 import {
@@ -934,9 +935,7 @@ describe("CursorAcpAgent", () => {
 
 		const internalSession = agentTestAccess(agent).sessions[session.sessionId]!;
 		expect(internalSession.modelId).toBe("composer-2.5-fast");
-		expect(agentTestAccess(agent).buildConfigOptions(internalSession)).toEqual(
-			response.configOptions,
-		);
+		expect(buildConfigOptions(internalSession, {})).toEqual(response.configOptions);
 	});
 
 	it("keeps all config options when mode changes before the first prompt", async () => {

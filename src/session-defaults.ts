@@ -1,3 +1,4 @@
+import { modelParametersFromId } from "./model-id.js";
 import { normalizeModeId } from "./settings.js";
 import type { SessionMeta } from "./session-storage.js";
 import { isObject } from "./utils.js";
@@ -86,5 +87,24 @@ export function extractSessionDefaults(...sources: unknown[]): SessionSettings {
 		thinkingLevel: first("thinking", readParameterValue),
 		fastValue: first("fast", readParameterValue),
 		contextValue: first("context", readParameterValue),
+	};
+}
+
+/**
+ * Fills the settings that are missing from the defaults. Values that the model ID names, as
+ * in `gpt-5.6[reasoning=high]`, win over the defaults.
+ */
+export function withDefaultSettings(
+	settings: SessionSettings,
+	defaults: SessionSettings,
+): SessionSettings {
+	const modelId = settings.modelId ?? defaults.modelId;
+	const named = modelParametersFromId(modelId ?? "");
+	return {
+		modeId: settings.modeId ?? defaults.modeId,
+		modelId,
+		thinkingLevel: settings.thinkingLevel ?? named.thinkingLevel ?? defaults.thinkingLevel,
+		fastValue: settings.fastValue ?? named.fastValue ?? defaults.fastValue,
+		contextValue: settings.contextValue ?? defaults.contextValue,
 	};
 }
