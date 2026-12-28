@@ -210,6 +210,25 @@ it("opens a session again after a request whose model list never came", async ()
 	});
 });
 
+it("adds the models to an open session when their list comes late", async () => {
+	const listing = deferred();
+	const models = [{ modelId: "gpt-5.6", name: "GPT-5.6" }];
+	const listModels = vi.fn(async () => models);
+	listModels.mockReturnValueOnce(listing.promise.then(() => models));
+	const { agent, client } = await startAdapter({ listModels });
+
+	const { sessionId } = await withoutLongWaits(
+		async () => await agent.newSession({ cwd: "/tmp/project", mcpServers: [] }),
+	);
+	expect(getSessionState(agent, sessionId).modelCatalog).toHaveLength(1);
+	listing.resolve();
+
+	await vi.waitFor(() =>
+		expect(updateKinds(client.updates, sessionId)).toContain("config_option_update"),
+	);
+	expect(getSessionState(agent, sessionId).modelCatalog).toHaveLength(2);
+});
+
 describe("the earlier history after a first run that did not use it", () => {
 	const saved = { sessionId: "saved", cwd: "/tmp/project-b" };
 

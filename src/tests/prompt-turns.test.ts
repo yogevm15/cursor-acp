@@ -243,6 +243,20 @@ describe("/summarize", () => {
 		).toBe(true);
 	});
 
+	it("reports one compaction when Cursor repeats that it is running", async () => {
+		const { client } = await summarizeWith(async ({ onEvent }) => {
+			await onEvent?.({ type: "summary", status: "running" });
+			await onEvent?.({ type: "summary", status: "running" });
+			await onEvent?.({ type: "summary", status: "completed" });
+			return {};
+		});
+
+		const statuses = client.updates.flatMap(({ update }) =>
+			update.sessionUpdate === "compaction_update" ? [update.status] : [],
+		);
+		expect(statuses).toEqual(["in_progress", "completed"]);
+	});
+
 	it("does not show the transcript that the SDK returns as a fallback", async () => {
 		const { client, sessionId } = await summarizeWith(async () => ({
 			summary: "User: hello",

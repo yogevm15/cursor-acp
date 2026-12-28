@@ -1330,11 +1330,17 @@ export class CursorAcpAgent {
 	}
 
 	private async loadSessionModels(session: SessionState): Promise<void> {
+		const listing = this.runner.listModels();
 		let listed: CursorModelDescriptor[] = [];
 		try {
 			// Later requests to open the same session wait for this one.
-			listed = await waitWithin(this.runner.listModels(), MODEL_LIST_TIMEOUT_MS);
+			listed = await waitWithin(listing, MODEL_LIST_TIMEOUT_MS);
 		} catch (error) {
+			// Only a late answer gets here; a failed listing has nothing to add.
+			void listing.then(
+				() => this.refreshModels(),
+				() => undefined,
+			);
 			this.logger.error("[cursor-acp] Unable to list models", error);
 			await this.notifier.sendNotice(
 				session,

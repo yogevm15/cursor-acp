@@ -38,6 +38,9 @@ export async function reportCompactionEvent(
 	}
 
 	if (event.status === "running") {
+		if (session.activeCompactionId) {
+			return;
+		}
 		const compactionId = randomUUID();
 		session.activeCompactionId = compactionId;
 		if (supported) {
