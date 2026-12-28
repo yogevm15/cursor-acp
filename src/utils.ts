@@ -1,5 +1,6 @@
 import { Readable, Writable } from "node:stream";
-import { WritableStream, ReadableStream } from "node:stream/web";
+import { ReadableStream, WritableStream } from "node:stream/web";
+import { stripVTControlCharacters } from "node:util";
 
 export interface Logger {
 	log: (...args: unknown[]) => void;
@@ -10,6 +11,11 @@ export interface Logger {
 
 export function nodeToWebWritable(nodeStream: Writable): WritableStream<Uint8Array> {
 	return new WritableStream<Uint8Array>({
+		start(controller) {
+			// A broken pipe emits `error` on the Node stream; without a listener it would
+			// crash the process.
+			nodeStream.on("error", (error) => controller.error(error));
+		},
 		write(chunk) {
 			return new Promise<void>((resolve, reject) => {
 				nodeStream.write(Buffer.from(chunk), (err) => {
@@ -86,58 +92,24 @@ export function unreachable(value: never, logger: Logger = console): never {
 	throw new Error(`Unexpected case: ${valueAsString}`);
 }
 
+/** Removes terminal escape sequences such as colors and hyperlinks. */
 export function stripAnsi(text: string): string {
-	let output = "";
-	let i = 0;
+	return stripVTControlCharacters(text);
+}
 
-	while (i < text.length) {
-		const char = text[i];
-		if (char === "\u001b") {
-			const next = text[i + 1];
-
-			// CSI sequence (ESC [ ... letter)
-			if (next === "[") {
-				i += 2;
-				while (i < text.length) {
-					const code = text.charCodeAt(i);
-					if ((code >= 65 && code <= 90) || (code >= 97 && code <= 122)) {
-						i += 1;
-						break;
-					}
-					i += 1;
-				}
-				continue;
-			}
-
-			// OSC sequence (ESC ] ... BEL or ESC \)
-			if (next === "]") {
-				i += 2;
-				while (i < text.length) {
-					const current = text[i];
-					const following = text[i + 1];
-					if (current === "\u0007") {
-						i += 1;
-						break;
-					}
-					if (current === "\u001b" && following === "\\") {
-						i += 2;
-						break;
-					}
-					i += 1;
-				}
-				continue;
-			}
-
-			// Unknown escape sequence, skip ESC itself.
-			i += 1;
-			continue;
-		}
-
-		output += char;
-		i += 1;
+/** The first `maxLength` UTF-16 units of `text`, without half of a surrogate pair at the end. */
+export function truncateText(text: string, maxLength: number): string {
+	if (text.length <= maxLength) {
+		return text;
 	}
+	const lastUnit = text.charCodeAt(maxLength - 1);
+	const splitsPair = lastUnit >= 0xd800 && lastUnit <= 0xdbff;
+	return text.slice(0, splitsPair ? maxLength - 1 : maxLength);
+}
 
-	return output;
+/** The value of an environment variable without outer whitespace; `undefined` when empty. */
+export function readTrimmedEnv(name: string): string | undefined {
+	return process.env[name]?.trim() || undefined;
 }
 
 export function sanitizeToolCallId(raw: string): string {

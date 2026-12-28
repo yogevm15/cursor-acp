@@ -14,4 +14,9 @@ describe("settings modes", () => {
 		expect(normalizeModeId("yolo")).toBe("yolo");
 		expect(normalizeModeId("bypassPermissions")).toBeNull();
 	});
+
+	it("does not accept names that every object has", () => {
+		expect(normalizeModeId("constructor")).toBeNull();
+		expect(normalizeModeId("toString")).toBeNull();
+	});
 });
