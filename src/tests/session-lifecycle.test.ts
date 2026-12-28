@@ -308,34 +308,33 @@ describe("session/fork", () => {
 
 describe("session/delete", () => {
 	it("does not create the file again when the run ends after the deletion", async () => {
-		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-		try {
-			const { agent, sessionId, prompt, setLegacyPromptHandler, legacyPromptCalls } =
-				await startSession();
-			let finish!: () => void;
-			const finished = new Promise<void>((resolve) => {
-				finish = resolve;
-			});
-			setLegacyPromptHandler(async (_prompt, { onEvent }) => {
-				await onEvent?.(assistantText("late reply"));
-				await finished;
-				await onEvent?.({ type: "system", subtype: "init", session_id: "agent-late" });
-				return successResult();
-			});
-			const turn = prompt("one");
-			await vi.waitFor(() => expect(legacyPromptCalls).toHaveLength(1));
+		const { agent, sessionId, prompt, setLegacyPromptHandler, legacyPromptCalls } =
+			await startSession();
+		let finish!: () => void;
+		const finished = new Promise<void>((resolve) => {
+			finish = resolve;
+		});
+		setLegacyPromptHandler(async (_prompt, { onEvent }) => {
+			await onEvent?.(assistantText("late reply"));
+			await finished;
+			await onEvent?.({ type: "system", subtype: "init", session_id: "agent-late" });
+			return successResult();
+		});
+		const turn = prompt("one");
+		await vi.waitFor(() => expect(legacyPromptCalls).toHaveLength(1));
 
-			const deletion = agent.deleteSession({ sessionId });
-			await vi.advanceTimersByTimeAsync(3_000);
-			await deletion;
-			expect(await findSessionFile(sessionId, "/tmp/project")).toBeNull();
+		// Do not wait the full time that the session gives a cancelled run.
+		const { setTimeout } = globalThis;
+		const timers = vi
+			.spyOn(globalThis, "setTimeout")
+			.mockImplementation(((run: () => void) => setTimeout(run, 0)) as typeof setTimeout);
+		await agent.deleteSession({ sessionId });
+		timers.mockRestore();
+		expect(await findSessionFile(sessionId, "/tmp/project")).toBeNull();
 
-			finish();
-			await turn;
-			expect(await findSessionFile(sessionId, "/tmp/project")).toBeNull();
-		} finally {
-			vi.useRealTimers();
-		}
+		finish();
+		await turn;
+		expect(await findSessionFile(sessionId, "/tmp/project")).toBeNull();
 	});
 });
 
