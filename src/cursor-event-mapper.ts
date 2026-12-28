@@ -2,17 +2,20 @@ import { SessionNotification, ToolCallContent } from "@agentclientprotocol/sdk/u
 import type { CursorStreamEvent } from "./cursor-runner.js";
 import { Logger, isObject, sanitizeToolCallId } from "./utils.js";
 import {
-	CursorToolPayload,
+	type CursorToolPayload,
+	type ToolInfo,
+	baseToolName,
 	extractCursorToolPayload,
 	extractToolResultOutputText,
 	isRejectedToolResult,
-	baseToolName,
 	markdownEscape,
 	planEntriesFromCursorTodos,
 	provisionalDiffContentFromFileToolArgs,
 	shellToolPresentation,
+	stringArg,
 	toolInfoFromCursorToolCall,
 	toolUpdateFromCursorToolResult,
+	truncateResultText,
 } from "./tools.js";
 
 export interface CachedToolUse {
@@ -52,39 +55,42 @@ export interface MappingContext {
 	streamedShellOutput?: Set<string>;
 	/** True when the client advertised `clientCapabilities.plan`. */
 	supportsPlanUpdate?: boolean;
+	/** True when the client advertised `clientCapabilities.subagents`. */
+	supportsSubagents?: boolean;
 }
 
 export interface MappingResult {
 	notifications: SessionNotification[];
 	backendSessionId?: string;
-	currentModeId?: string;
 	rejectedToolCall?: RejectedToolCall;
+}
+
+function exitCodeText(result: Record<string, unknown> | undefined): string | undefined {
+	const exitCode = isObject(result?.success) ? result.success.exitCode : undefined;
+	return typeof exitCode === "number" && exitCode !== 0
+		? `Exited with code ${exitCode}`
+		: undefined;
+}
+
+/** The text for a shell command without output. */
+function noOutputText(result: Record<string, unknown> | undefined): string {
+	return exitCodeText(result) ?? "Command completed with no output.";
 }
 
 function formatShellToolResponse(
 	result: Record<string, unknown> | undefined,
 	outputText: string | null,
 ): string {
-	const text = outputText ?? "Command completed with no output.";
-	const success = result && isObject(result.success) ? result.success : null;
-	const exitCode = success && typeof success.exitCode === "number" ? success.exitCode : undefined;
-	const signal =
-		success && typeof success.signal === "string" && success.signal.length > 0
-			? success.signal
-			: undefined;
-
-	let prefix = "";
-	if (typeof exitCode === "number") {
-		prefix += `Exited with code ${exitCode}.`;
+	const text = outputText ?? noOutputText(result);
+	const success = isObject(result?.success) ? result.success : undefined;
+	const parts: string[] = [];
+	if (typeof success?.exitCode === "number") {
+		parts.push(`Exited with code ${success.exitCode}.`);
 	}
-	if (signal) {
-		prefix += `${prefix ? " " : ""}Signal \`${signal}\`. `;
+	if (typeof success?.signal === "string" && success.signal) {
+		parts.push(`Signal \`${success.signal}\`.`);
 	}
-	if (prefix) {
-		prefix += "Final output:\n\n";
-	}
-
-	return prefix ? `${prefix}${text}` : text;
+	return parts.length > 0 ? `${parts.join(" ")} Final output:\n\n${text}` : text;
 }
 
 function assistantTextChunks(event: CursorStreamEvent): string[] {
@@ -115,10 +121,30 @@ function shellTerminalId(toolCallId: string): string {
 	return `cursor-shell-${toolCallId}`;
 }
 
+function terminalOutputUpdate(
+	context: MappingContext,
+	toolCallId: string,
+	data: string,
+): SessionNotification {
+	const output = { terminal_id: shellTerminalId(toolCallId), data };
+	return {
+		sessionId: context.sessionId,
+		update: {
+			sessionUpdate: "tool_call_update",
+			toolCallId,
+			_meta:
+				context.terminalOutput === "delta"
+					? { terminal_output_delta: output }
+					: { terminal_output: output },
+		},
+	};
+}
+
 /** A `delta` client gets the output from the terminal output delta, so no content. */
 function shellResultContent(
 	toolCallId: string,
 	terminal: TerminalOutputMode,
+	result: Record<string, unknown> | undefined,
 	outputText: string | null,
 ): { content?: ToolCallContent[] } {
 	if (terminal === "terminal") {
@@ -128,19 +154,22 @@ function shellResultContent(
 		return {};
 	}
 	const output = outputText?.trimEnd();
-	return {
-		content: [
-			{
-				type: "content",
-				content: {
-					type: "text",
-					text: output
-						? markdownEscape(output, "console")
-						: "Command completed with no output.",
-				},
-			},
-		],
-	};
+	const exitCode = exitCodeText(result);
+	const text = output
+		? `${markdownEscape(output, "console")}${exitCode ? `\n${exitCode}` : ""}`
+		: noOutputText(result);
+	return { content: [{ type: "content", content: { type: "text", text } }] };
+}
+
+/** The error of a tool result, also when the tool was rejected. */
+function toolFailure(
+	result: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+	return [result?.error, result?.rejected].find(isObject);
+}
+
+function failureReason(failure: Record<string, unknown> | undefined): string | undefined {
+	return stringArg(failure?.message) ?? stringArg(failure?.reason) ?? stringArg(failure?.error);
 }
 
 function shellExitMeta(
@@ -151,28 +180,219 @@ function shellExitMeta(
 	exit_code: number;
 	signal: string | null;
 } {
-	const terminalId = shellTerminalId(toolCallId);
-	const success = result && isObject(result.success) ? result.success : null;
-	const error = result && isObject(result.error) ? result.error : null;
-	const exitCodeSource = success ?? error;
-	const exitCode =
-		exitCodeSource && typeof exitCodeSource.exitCode === "number"
-			? exitCodeSource.exitCode
-			: error
-				? 1
-				: 0;
-	const signal =
-		success && typeof success.signal === "string" && success.signal.length > 0
-			? success.signal
-			: error && typeof error.signal === "string" && error.signal.length > 0
-				? error.signal
-				: null;
-
+	const failure = toolFailure(result);
+	const source = isObject(result?.success) ? result.success : failure;
 	return {
-		terminal_id: terminalId,
-		exit_code: exitCode,
-		signal,
+		terminal_id: shellTerminalId(toolCallId),
+		exit_code: typeof source?.exitCode === "number" ? source.exitCode : failure ? 1 : 0,
+		signal: typeof source?.signal === "string" && source.signal ? source.signal : null,
 	};
+}
+
+const SHELL_OUTPUT_KEYS = new Set(["stdout", "stderr", "interleavedOutput"]);
+
+/** The exit code and similar fields; other parts of the update carry the output. */
+function withoutShellOutput(result: Record<string, unknown>): Record<string, unknown> {
+	return Object.fromEntries(
+		Object.entries(result)
+			.filter(([key]) => !SHELL_OUTPUT_KEYS.has(key))
+			.map(([key, value]) => [
+				key,
+				isObject(value) && !Array.isArray(value) ? withoutShellOutput(value) : value,
+			]),
+	);
+}
+
+/** What a client shows for a tool call that still runs. */
+function runningToolInfo(
+	toolCallId: string,
+	payload: CursorToolPayload,
+	context: MappingContext,
+): ToolInfo {
+	const info = toolInfoFromCursorToolCall(payload.toolName, payload.args);
+	if (baseToolName(payload.toolName) === "shell") {
+		const terminalId =
+			context.terminalOutput === "terminal" ? shellTerminalId(toolCallId) : undefined;
+		return { ...info, content: shellToolPresentation(payload.args, terminalId).content };
+	}
+	const diff = provisionalDiffContentFromFileToolArgs(payload.toolName, payload.args);
+	return diff.length > 0 ? { ...info, content: diff } : info;
+}
+
+function shellTerminalInfo(toolCallId: string, args: Record<string, unknown>) {
+	const { cwd } = shellToolPresentation(args);
+	return { terminal_id: shellTerminalId(toolCallId), ...(cwd ? { cwd } : {}) };
+}
+
+function mapToolCallStarted(
+	toolCallId: string,
+	payload: CursorToolPayload,
+	context: MappingContext,
+): MappingResult {
+	context.toolUseCache[toolCallId] = { toolCallId, payload };
+
+	const hasTerminal = baseToolName(payload.toolName) === "shell" && context.terminalOutput;
+	return {
+		notifications: [
+			{
+				sessionId: context.sessionId,
+				update: {
+					sessionUpdate: "tool_call",
+					toolCallId,
+					status: "in_progress",
+					rawInput: payload.args,
+					_meta: {
+						cursorCli: { toolName: payload.toolName },
+						...(hasTerminal
+							? { terminal_info: shellTerminalInfo(toolCallId, payload.args) }
+							: {}),
+					},
+					...runningToolInfo(toolCallId, payload, context),
+				},
+			},
+		],
+	};
+}
+
+/** The start of a tool call can have incomplete arguments; this shows the complete ones. */
+function mapToolCallUpdated(
+	toolCallId: string,
+	payload: CursorToolPayload,
+	context: MappingContext,
+): MappingResult {
+	context.toolUseCache[toolCallId] = { toolCallId, payload };
+
+	const { title, locations, content } = runningToolInfo(toolCallId, payload, context);
+	return {
+		notifications: [
+			{
+				sessionId: context.sessionId,
+				update: {
+					sessionUpdate: "tool_call_update",
+					toolCallId,
+					title,
+					rawInput: payload.args,
+					...(locations ? { locations } : {}),
+					...(content.length > 0 ? { content } : {}),
+				},
+			},
+		],
+	};
+}
+
+function mapToolCallCompleted(
+	toolCallId: string,
+	payload: CursorToolPayload,
+	context: MappingContext,
+): MappingResult {
+	const notifications: SessionNotification[] = [];
+	const { toolName, result } = payload;
+	const args = { ...context.toolUseCache[toolCallId]?.payload.args, ...payload.args };
+	delete context.toolUseCache[toolCallId];
+
+	const shortToolName = baseToolName(toolName);
+	const isShellTool = shortToolName === "shell";
+	const terminal = isShellTool ? context.terminalOutput : undefined;
+	const failure = toolFailure(result);
+	const isMcpError =
+		shortToolName === "mcp" && isObject(result?.success) && result.success.isError === true;
+	const status = failure || isMcpError ? "failed" : "completed";
+
+	const shellOutput = isShellTool ? extractToolResultOutputText(result) : null;
+	const shellOutputText = shellOutput === null ? null : truncateResultText(shellOutput);
+	const infoUpdate = isShellTool
+		? shellResultContent(toolCallId, terminal, result, shellOutputText)
+		: toolUpdateFromCursorToolResult(toolName, args, result, {
+				supportsSubagents: context.supportsSubagents,
+			});
+
+	const alreadyStreamedShell = context.streamedShellOutput?.delete(toolCallId) === true;
+	if (terminal && !alreadyStreamedShell) {
+		notifications.push(terminalOutputUpdate(context, toolCallId, shellOutputText ?? ""));
+	} else if (terminal) {
+		// The streamed output does not say why the command failed, for example at a timeout.
+		const reason = failureReason(failure);
+		if (reason) {
+			notifications.push(terminalOutputUpdate(context, toolCallId, `\n${reason}\n`));
+		}
+	}
+
+	// A client with terminal output deltas shows `rawOutput` as well, so it gets
+	// the raw result only when no other field shows the result.
+	const rawOutput = isShellTool
+		? terminal === "delta"
+			? undefined
+			: (shellOutputText ?? noOutputText(result))
+		: context.terminalOutput === "delta" && infoUpdate.content?.length
+			? undefined
+			: result;
+	notifications.push({
+		sessionId: context.sessionId,
+		update: {
+			sessionUpdate: "tool_call_update",
+			toolCallId,
+			status,
+			...(rawOutput !== undefined ? { rawOutput } : {}),
+			_meta: {
+				cursorCli: {
+					toolName,
+					...(isShellTool && result ? { rawResult: withoutShellOutput(result) } : {}),
+				},
+				...(terminal ? { terminal_exit: shellExitMeta(toolCallId, result) } : {}),
+				...(terminal === "terminal"
+					? {
+							claudeCode: {
+								toolName,
+								toolResponse: [
+									{
+										type: "text",
+										text: formatShellToolResponse(result, shellOutputText),
+									},
+								],
+							},
+						}
+					: {}),
+			},
+			...infoUpdate,
+		},
+	});
+
+	if (shortToolName === "updateTodos" && status === "completed") {
+		const entries = planEntriesFromCursorTodos(result, args);
+		if (entries) {
+			notifications.push({
+				sessionId: context.sessionId,
+				update: { sessionUpdate: "plan", entries },
+			});
+		}
+	}
+
+	if (
+		shortToolName === "createPlan" &&
+		context.supportsPlanUpdate &&
+		status === "completed" &&
+		typeof args.plan === "string" &&
+		args.plan.trim().length > 0
+	) {
+		notifications.push({
+			sessionId: context.sessionId,
+			update: {
+				sessionUpdate: "plan_update",
+				plan: { type: "markdown", planId: toolCallId, content: args.plan },
+			},
+		});
+	}
+
+	return isRejectedToolResult(result)
+		? {
+				notifications,
+				rejectedToolCall: {
+					toolCallId,
+					title: toolInfoFromCursorToolCall(toolName, args).title,
+					rawInput: args,
+				},
+			}
+		: { notifications };
 }
 
 export function mapCursorEventToAcp(
@@ -187,16 +407,7 @@ export function mapCursorEventToAcp(
 			typeof event.session_id === "string" && event.session_id.length > 0
 				? event.session_id
 				: undefined;
-		const permissionMode =
-			typeof event.permissionMode === "string" && event.permissionMode.length > 0
-				? event.permissionMode
-				: undefined;
-
-		return {
-			notifications,
-			backendSessionId,
-			currentModeId: permissionMode,
-		};
+		return { notifications, backendSessionId };
 	}
 
 	if (event.type === "thinking" && event.subtype === "delta") {
@@ -236,27 +447,12 @@ export function mapCursorEventToAcp(
 	if (event.type === "shell_output_delta") {
 		const rawCallId = typeof event.call_id === "string" ? event.call_id : "";
 		const content = typeof event.content === "string" ? event.content : "";
-		const terminal = context.terminalOutput;
-		if (!rawCallId || !content || !terminal) {
+		if (!rawCallId || !content || !context.terminalOutput) {
 			return { notifications };
 		}
 		const toolCallId = sanitizeToolCallId(rawCallId);
 		context.streamedShellOutput?.add(toolCallId);
-		const output = {
-			terminal_id: shellTerminalId(toolCallId),
-			data: content,
-		};
-		notifications.push({
-			sessionId: context.sessionId,
-			update: {
-				sessionUpdate: "tool_call_update",
-				toolCallId,
-				_meta:
-					terminal === "delta"
-						? { terminal_output_delta: output }
-						: { terminal_output: output },
-			},
-		});
+		notifications.push(terminalOutputUpdate(context, toolCallId, content));
 		return { notifications };
 	}
 
@@ -270,200 +466,13 @@ export function mapCursorEventToAcp(
 			return { notifications };
 		}
 
-		if (event.subtype === "started") {
-			context.toolUseCache[toolCallId] = {
-				toolCallId,
-				payload,
-			};
-
-			const shortToolName = baseToolName(payload.toolName);
-			const isShellTool = shortToolName === "shell";
-			const terminal = isShellTool ? context.terminalOutput : undefined;
-			const shellPresentation = isShellTool
-				? shellToolPresentation(
-						payload.args,
-						terminal === "terminal" ? shellTerminalId(toolCallId) : undefined,
-					)
-				: null;
-			const info = isShellTool
-				? {
-						...toolInfoFromCursorToolCall(payload.toolName, payload.args),
-						...shellPresentation,
-					}
-				: toolInfoFromCursorToolCall(payload.toolName, payload.args);
-			const isFileMutationTool = shortToolName === "edit" || shortToolName === "write";
-			const provisional = provisionalDiffContentFromFileToolArgs(
-				payload.toolName,
-				payload.args,
-			);
-			notifications.push({
-				sessionId: context.sessionId,
-				update: {
-					sessionUpdate: "tool_call",
-					toolCallId,
-					status: isFileMutationTool || isShellTool ? "in_progress" : "pending",
-					rawInput: payload.args,
-					_meta: {
-						cursorCli: {
-							toolName: payload.toolName,
-						},
-						...(terminal
-							? {
-									terminal_info: {
-										terminal_id: shellTerminalId(toolCallId),
-										...(shellPresentation?.cwd
-											? { cwd: shellPresentation.cwd }
-											: {}),
-									},
-								}
-							: {}),
-					},
-					...info,
-					...(provisional.length > 0 ? { content: provisional } : {}),
-				},
-			});
-			return { notifications };
-		}
-
-		if (event.subtype === "completed") {
-			const cached = context.toolUseCache[toolCallId] ?? {
-				toolCallId,
-				payload,
-			};
-
-			const result = payload.result;
-			const isShellTool = baseToolName(cached.payload.toolName) === "shell";
-			const terminal = isShellTool ? context.terminalOutput : undefined;
-			const status =
-				isRejectedToolResult(result) || (result && isObject(result.error))
-					? "failed"
-					: "completed";
-
-			const shellOutputText = isShellTool ? extractToolResultOutputText(result) : null;
-			const shellToolResponseText =
-				terminal === "terminal" ? formatShellToolResponse(result, shellOutputText) : null;
-			const infoUpdate = isShellTool
-				? shellResultContent(toolCallId, terminal, shellOutputText)
-				: toolUpdateFromCursorToolResult(
-						cached.payload.toolName,
-						cached.payload.args,
-						result,
-					);
-
-			const isTodoUpdate = baseToolName(cached.payload.toolName) === "updateTodos";
-			const isCreatePlan = baseToolName(cached.payload.toolName) === "createPlan";
-			const alreadyStreamedShell = context.streamedShellOutput?.has(toolCallId) === true;
-			context.streamedShellOutput?.delete(toolCallId);
-			if (terminal && !alreadyStreamedShell) {
-				const output = {
-					terminal_id: shellTerminalId(toolCallId),
-					data: shellOutputText ?? "",
-				};
-				notifications.push({
-					sessionId: context.sessionId,
-					update: {
-						sessionUpdate: "tool_call_update",
-						toolCallId,
-						_meta:
-							terminal === "delta"
-								? { terminal_output_delta: output }
-								: { terminal_output: output },
-					},
-				});
-			}
-			// A client with terminal output deltas shows `rawOutput` as well, so it gets
-			// the raw result only when no other field shows the result.
-			const rawOutput = isShellTool
-				? terminal === "delta"
-					? undefined
-					: (shellOutputText ?? "Command completed with no output.")
-				: context.terminalOutput === "delta" && infoUpdate.content?.length
-					? undefined
-					: result;
-			notifications.push({
-				sessionId: context.sessionId,
-				update: {
-					sessionUpdate: "tool_call_update",
-					toolCallId,
-					status,
-					...(rawOutput !== undefined ? { rawOutput } : {}),
-					_meta: {
-						cursorCli: {
-							toolName: cached.payload.toolName,
-							rawResult: isShellTool ? result : undefined,
-						},
-						...(terminal
-							? {
-									terminal_exit: shellExitMeta(toolCallId, result),
-								}
-							: {}),
-						...(shellToolResponseText
-							? {
-									claudeCode: {
-										toolName: cached.payload.toolName,
-										toolResponse: [
-											{
-												type: "text",
-												text: shellToolResponseText,
-											},
-										],
-									},
-								}
-							: {}),
-					},
-					...infoUpdate,
-				},
-			});
-
-			if (isTodoUpdate) {
-				const entries = planEntriesFromCursorTodos(result, cached.payload.args);
-				notifications.push({
-					sessionId: context.sessionId,
-					update: {
-						sessionUpdate: "plan",
-						entries,
-					},
-				});
-			}
-
-			if (
-				isCreatePlan &&
-				context.supportsPlanUpdate &&
-				status === "completed" &&
-				typeof cached.payload.args.plan === "string" &&
-				cached.payload.args.plan.trim().length > 0
-			) {
-				notifications.push({
-					sessionId: context.sessionId,
-					update: {
-						sessionUpdate: "plan_update",
-						plan: {
-							type: "markdown",
-							planId: toolCallId,
-							content: cached.payload.args.plan,
-						},
-					},
-				});
-			}
-
-			delete context.toolUseCache[toolCallId];
-
-			if (isRejectedToolResult(result)) {
-				const info = toolInfoFromCursorToolCall(
-					cached.payload.toolName,
-					cached.payload.args,
-				);
-				return {
-					notifications,
-					rejectedToolCall: {
-						toolCallId,
-						title: info.title,
-						rawInput: cached.payload.args,
-					},
-				};
-			}
-
-			return { notifications };
+		switch (event.subtype) {
+			case "started":
+				return mapToolCallStarted(toolCallId, payload, context);
+			case "updated":
+				return mapToolCallUpdated(toolCallId, payload, context);
+			case "completed":
+				return mapToolCallCompleted(toolCallId, payload, context);
 		}
 	}
 

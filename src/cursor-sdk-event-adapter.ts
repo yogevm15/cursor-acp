@@ -5,8 +5,11 @@ import { isObject } from "./utils.js";
 const INTERACTIVE_APPROVAL_MARKERS = [
 	"cannot request interactive approval",
 	"auto-approval boundary",
-	"approval required",
 ];
+
+/** The SDK has no result for a shell command that the permissions configuration blocked. */
+const MISSING_SHELL_RESULT =
+	"The command did not run: Cursor returned no result. The permissions configuration may block it.";
 
 export function sdkToolNameToStreamEventKey(name: string): string {
 	const trimmed = name.trim();
@@ -16,22 +19,40 @@ export function sdkToolNameToStreamEventKey(name: string): string {
 	return trimmed.endsWith("ToolCall") ? trimmed : `${trimmed}ToolCall`;
 }
 
-function normalizeToolArgs(args: unknown): Record<string, unknown> {
-	return isObject(args) ? args : {};
+/**
+ * Reads only the reason of a failed result, because its other fields can repeat the command
+ * or the output of the tool.
+ */
+function isApprovalDenial(failure: unknown): boolean {
+	const reasons = isObject(failure)
+		? [failure.message, failure.reason, failure.error]
+		: [failure];
+	return reasons.some(
+		(reason) =>
+			typeof reason === "string" &&
+			INTERACTIVE_APPROVAL_MARKERS.some((marker) => reason.toLowerCase().includes(marker)),
+	);
 }
 
-function containsApprovalDenial(value: unknown): boolean {
-	if (typeof value === "string") {
-		const normalized = value.toLowerCase();
-		return INTERACTIVE_APPROVAL_MARKERS.some((marker) => normalized.includes(marker));
+/** The SDK returns the images of MCP results as bytes, which JSON cannot carry. */
+function withBase64Images(value: unknown): unknown {
+	if (!isObject(value) || !Array.isArray(value.content)) {
+		return value;
 	}
-	if (Array.isArray(value)) {
-		return value.some(containsApprovalDenial);
-	}
-	if (isObject(value)) {
-		return Object.values(value).some(containsApprovalDenial);
-	}
-	return false;
+	return {
+		...value,
+		content: value.content.map((item: unknown) =>
+			isObject(item) && isObject(item.image) && item.image.data instanceof Uint8Array
+				? {
+						...item,
+						image: {
+							...item.image,
+							data: Buffer.from(item.image.data).toString("base64"),
+						},
+					}
+				: item,
+		),
+	};
 }
 
 /** The text of a tool result that is not an object. */
@@ -45,7 +66,7 @@ function unwrapSdkToolResult(result: unknown): { value: unknown; failed: boolean
 		return undefined;
 	}
 	if (result.status === "success" && "value" in result) {
-		return { value: result.value, failed: false };
+		return { value: withBase64Images(result.value), failed: false };
 	}
 	if (result.status === "error") {
 		return { value: "error" in result ? result.error : result, failed: true };
@@ -64,7 +85,7 @@ function normalizeToolResult(
 	if (value === undefined || value === null) {
 		return failed ? { error: { message: "Tool call failed" } } : undefined;
 	}
-	if (failed && containsApprovalDenial(value)) {
+	if (failed && isApprovalDenial(value)) {
 		return { rejected: isObject(value) ? value : { message: textOf(value) } };
 	}
 	if (!isObject(value)) {
@@ -80,14 +101,18 @@ function normalizeToolResult(
 }
 
 function buildToolCallPayload(message: Extract<SDKMessage, { type: "tool_call" }>) {
-	const node: Record<string, unknown> = {
-		args: normalizeToolArgs(message.args),
+	const toolKey = sdkToolNameToStreamEventKey(message.name);
+	const result =
+		normalizeToolResult(message.result, message.status) ??
+		(toolKey === "shellToolCall" && message.status === "completed"
+			? { error: { message: MISSING_SHELL_RESULT } }
+			: undefined);
+	return {
+		[toolKey]: {
+			args: isObject(message.args) ? message.args : {},
+			...(result ? { result } : {}),
+		},
 	};
-	const result = normalizeToolResult(message.result, message.status);
-	if (result) {
-		node.result = result;
-	}
-	return { [sdkToolNameToStreamEventKey(message.name)]: node };
 }
 
 export function sdkMessageToCursorStreamEvent(message: SDKMessage): CursorStreamEvent[] {
@@ -126,6 +151,12 @@ export function sdkMessageToCursorStreamEvent(message: SDKMessage): CursorStream
 					...(message.fallback ? { fallback: true } : {}),
 				},
 			];
+		case "status":
+			// The SDK reports an error status through the run result as well.
+			return message.message?.trim() &&
+				(message.status === "RUNNING" || message.status === "FINISHED")
+				? [{ type: "warning", text: message.message }]
+				: [];
 		default:
 			return [];
 	}

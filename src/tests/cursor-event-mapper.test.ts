@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { SessionNotification } from "@agentclientprotocol/sdk/unstable";
 import {
 	type CachedToolUse,
+	type MappingContext,
 	mapCursorEventToAcp,
 	terminalOutputMode,
 } from "../cursor-event-mapper.js";
@@ -513,6 +514,204 @@ describe("cursor event mapper", () => {
 					content: "# Plan\n- Step 1",
 				},
 			},
+		});
+	});
+
+	function toolEvent(
+		subtype: "started" | "updated" | "completed",
+		name: string,
+		args: Record<string, unknown>,
+		result?: Record<string, unknown>,
+	) {
+		return {
+			type: "tool_call",
+			subtype,
+			call_id: "call_1",
+			tool_call: { [`${name}ToolCall`]: { args, ...(result ? { result } : {}) } },
+		};
+	}
+
+	function completeTool(
+		name: string,
+		args: Record<string, unknown>,
+		result: Record<string, unknown>,
+		context: Partial<MappingContext> = {},
+	) {
+		const mapped = mapCursorEventToAcp(toolEvent("completed", name, args, result), {
+			sessionId: "s1",
+			toolUseCache: {},
+			...context,
+		});
+		return {
+			...mapped,
+			updates: mapped.notifications.map((n) => n.update as ToolCallNotificationUpdate),
+		};
+	}
+
+	it("uses the complete arguments of a call that started with partial ones", () => {
+		const context: MappingContext = {
+			sessionId: "s1",
+			toolUseCache: {},
+			supportsPlanUpdate: true,
+		};
+		mapCursorEventToAcp(toolEvent("started", "createPlan", { plan: "# P" }), context);
+		const { notifications } = mapCursorEventToAcp(
+			toolEvent("completed", "createPlan", { plan: "# Plan" }, { success: {} }),
+			context,
+		);
+
+		expect(notifications.map((n) => n.update)).toEqual([
+			expect.objectContaining({
+				content: [{ type: "content", content: { type: "text", text: "# Plan" } }],
+			}),
+			{
+				sessionUpdate: "plan_update",
+				plan: { type: "markdown", planId: "call_1", content: "# Plan" },
+			},
+		]);
+	});
+
+	it("updates the title, input, locations, and diff for better arguments", () => {
+		const context: MappingContext = { sessionId: "s1", toolUseCache: {} };
+		mapCursorEventToAcp(toolEvent("started", "edit", { path: "/a" }), context);
+		const args = { path: "/a.ts", oldText: "foo", newText: "bar" };
+		const { notifications } = mapCursorEventToAcp(toolEvent("updated", "edit", args), context);
+
+		expect(notifications).toEqual([
+			{
+				sessionId: "s1",
+				update: {
+					sessionUpdate: "tool_call_update",
+					toolCallId: "call_1",
+					title: "Edit /a.ts",
+					rawInput: args,
+					locations: [{ path: "/a.ts" }],
+					content: [{ type: "diff", path: "/a.ts", oldText: "foo", newText: "bar" }],
+				},
+			},
+		]);
+		expect(context.toolUseCache.call_1?.payload.args).toEqual(args);
+	});
+
+	it("reports every started tool as in progress", () => {
+		const { notifications } = mapCursorEventToAcp(
+			toolEvent("started", "task", { description: "Explore" }),
+			{ sessionId: "s1", toolUseCache: {} },
+		);
+		expect(notifications[0]?.update).toMatchObject({ status: "in_progress" });
+	});
+
+	it("reports an MCP tool error as failed and keeps its content", () => {
+		const { updates } = completeTool(
+			"mcp",
+			{},
+			{ success: { content: [{ text: { text: "DB down" } }], isError: true } },
+		);
+		expect(updates[0]).toMatchObject({
+			status: "failed",
+			content: [{ content: { text: "```\nDB down\n```" } }],
+		});
+	});
+
+	it("joins stdout and stderr, and prefers interleaved output", () => {
+		const outputOf = (success: Record<string, unknown>) =>
+			completeTool("shell", {}, { success }).updates[0]?.rawOutput;
+
+		expect(outputOf({ stdout: "line1\n", stderr: "warn\n" })).toBe("line1\nwarn\n");
+		expect(outputOf({ interleavedOutput: "hi\n", stdout: "", stderr: "" })).toBe("hi\n");
+	});
+
+	it("shows a non-zero exit code to a client without a terminal", () => {
+		const silent = completeTool("shell", {}, { success: { exitCode: 1, stdout: "" } });
+		expect(silent.updates[0]).toMatchObject({
+			status: "completed",
+			content: [{ content: { text: "Exited with code 1" } }],
+			rawOutput: "Exited with code 1",
+		});
+
+		const noisy = completeTool("shell", {}, { success: { exitCode: 2, stdout: "o\n" } });
+		expect(noisy.updates[0]?.content).toEqual([
+			{
+				type: "content",
+				content: { type: "text", text: "```console\no\n```\nExited with code 2" },
+			},
+		]);
+	});
+
+	it("separates the exit code and the output in the terminal tool response", () => {
+		const { updates } = completeTool(
+			"shell",
+			{},
+			{ success: { exitCode: 2, signal: "SIGTERM", stdout: "o" } },
+			{ terminalOutput: "terminal" },
+		);
+		expect(updates[1]?._meta).toMatchObject({
+			claudeCode: {
+				toolResponse: [
+					{ text: "Exited with code 2. Signal `SIGTERM`. Final output:\n\no" },
+				],
+			},
+		});
+	});
+
+	it("reports a rejected shell command with a failed exit code", () => {
+		const { updates, rejectedToolCall } = completeTool(
+			"shell",
+			{ command: "rm x" },
+			{ rejected: { message: "Not allowed" } },
+			{ terminalOutput: "terminal" },
+		);
+		expect(updates[1]).toMatchObject({
+			status: "failed",
+			_meta: { terminal_exit: { exit_code: 1 } },
+		});
+		expect(rejectedToolCall).toEqual({
+			toolCallId: "call_1",
+			title: "rm x",
+			rawInput: { command: "rm x" },
+		});
+	});
+
+	it("adds the reason of a failure after streamed shell output", () => {
+		const { updates } = completeTool(
+			"shell",
+			{},
+			{ error: { message: "Command timed out after 30000ms", stdout: "partial" } },
+			{ terminalOutput: "delta", streamedShellOutput: new Set(["call_1"]) },
+		);
+		expect(updates).toHaveLength(2);
+		expect(updates[0]?._meta).toEqual({
+			terminal_output_delta: {
+				terminal_id: "cursor-shell-call_1",
+				data: "\nCommand timed out after 30000ms\n",
+			},
+		});
+	});
+
+	it("limits the size of shell output in every field of the update", () => {
+		const { updates } = completeTool(
+			"shell",
+			{},
+			{ success: { exitCode: 0, stdout: "x".repeat(1_000_000) } },
+		);
+		expect(JSON.stringify(updates).length).toBeLessThan(201_000);
+		expect(updates[0]?.rawOutput).toContain("... 900000 more characters");
+		expect(updates[0]?._meta).toEqual({
+			cursorCli: { toolName: "shellToolCall", rawResult: { success: { exitCode: 0 } } },
+		});
+	});
+
+	it("sends a plan only for a todo update that was applied", () => {
+		const args = { todos: [{ content: "B", status: "completed" }] };
+		const planOf = (result: Record<string, unknown>, todoArgs: Record<string, unknown>) =>
+			completeTool("updateTodos", todoArgs, result).notifications[1]?.update;
+
+		expect(planOf({ error: { message: "nope" } }, args)).toBeUndefined();
+		expect(planOf({ success: {} }, {})).toBeUndefined();
+		expect(planOf({ success: {} }, args)).toMatchObject({ entries: [{ content: "B" }] });
+		expect(planOf({ success: { todos: [] } }, args)).toEqual({
+			sessionUpdate: "plan",
+			entries: [],
 		});
 	});
 });

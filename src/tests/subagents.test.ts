@@ -192,4 +192,57 @@ describe("SubagentTracker", () => {
 			},
 		]);
 	});
+
+	it("reports the last assistant step of an SDK result as the child reply", () => {
+		const tracker = new SubagentTracker("parent");
+		tracker.handleEvent(taskStarted("call-1", { description: "Explore" }));
+		const [, reply] = tracker.handleEvent(
+			taskCompleted("call-1", {
+				success: {
+					conversationSteps: [
+						{ assistantMessage: { text: "Looking" } },
+						{ assistantMessage: { text: "Answer 42" } },
+					],
+					agentId: "agent-9",
+					isBackground: false,
+				},
+			}),
+		);
+
+		expect(reply?.update).toMatchObject({
+			sessionUpdate: "session_message",
+			senderSessionId: "parent:subagent:call-1",
+			content: [{ type: "text", text: "Answer 42" }],
+		});
+	});
+
+	it("keeps a background child running after its tool call completes", () => {
+		const tracker = new SubagentTracker("parent");
+		tracker.handleEvent(taskStarted("call-1", { description: "Explore" }));
+		expect(
+			tracker.handleEvent(
+				taskCompleted("call-1", { success: { agentId: "agent-9", isBackground: true } }),
+			),
+		).toEqual([]);
+		expect(tracker.hasRunningChildren).toBe(true);
+
+		const late = tracker.handleEvent({
+			type: "subagent_delta",
+			call_id: "call-1",
+			task_update: { type: "text-delta", text: "Still here" },
+		});
+		expect(late.at(-1)?.update).toMatchObject({
+			sessionUpdate: "session_message_chunk",
+			content: { type: "text", text: "Still here" },
+		});
+
+		tracker.handleEvent(taskStarted("call-2", { resume: "agent-9" }));
+		expect(tracker.stopAll({ state: "unknown" }).map((n) => n.update)).toEqual([
+			{
+				sessionUpdate: "subagent_update",
+				sessionId: "parent:subagent:call-1",
+				state: { state: "unknown" },
+			},
+		]);
+	});
 });

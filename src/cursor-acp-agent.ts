@@ -2865,14 +2865,6 @@ export class CursorAcpAgent {
 					}
 				}
 
-				if (mapped.currentModeId) {
-					const translated = normalizeModeId(mapped.currentModeId);
-					if (translated) {
-						this.setSessionModeState(session, translated);
-						await this.persistSessionMeta(session);
-					}
-				}
-
 				if (mapped.rejectedToolCall) {
 					rejectedToolCalls.push(mapped.rejectedToolCall);
 				}
